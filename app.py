@@ -12752,7 +12752,7 @@ import urllib.parse
 import urllib.request
 from concurrent.futures import ThreadPoolExecutor, as_completed
 from pathlib import Path
-from typing import Optional, Tuple
+from typing import Callable, Optional, Tuple
 from urllib.parse import parse_qs, unquote, urlparse
 
 try:
@@ -12901,6 +12901,7 @@ def _gr_load_ddg_flight() -> dict:
         "passed": [],
         "failed": [],
         "failure_summary": {},
+        "trace_log": [],
         "updated_at": "",
         "source_filter": "all",
         "results": [],
@@ -13140,12 +13141,18 @@ def _gr_matches_proxy_source(raw_entry: str, source_filter: str) -> bool:
     return True
 
 
-def _gr_collect_proxy_candidates(domain: str = "", source_filter: str = "all", default_scheme: str = "http") -> list:
+def _gr_collect_proxy_candidates(
+    domain: str = "",
+    source_filter: str = "all",
+    default_scheme: str = "http",
+    max_candidates: int = 200,
+) -> list:
     candidates = []
     seen = set()
+    target_n = max(1, min(200, int(max_candidates or 200)))
 
     def _add(val):
-        if not val:
+        if not val or len(candidates) >= target_n:
             return
         if isinstance(val, str):
             raw_str = val.strip()
@@ -13171,7 +13178,12 @@ def _gr_collect_proxy_candidates(domain: str = "", source_filter: str = "all", d
 
     sampler = globals().get("sample_alive_proxy")
     if callable(sampler):
-        for _ in range(12):
+        sample_attempts = max(24, min(600, target_n * 3))
+        stale_rounds = 0
+        for _ in range(sample_attempts):
+            if len(candidates) >= target_n or stale_rounds >= 30:
+                break
+            before = len(candidates)
             try:
                 px = sampler(domain=domain) if domain else sampler()
             except TypeError:
@@ -13182,14 +13194,19 @@ def _gr_collect_proxy_candidates(domain: str = "", source_filter: str = "all", d
             except Exception:
                 px = None
             _add(px)
+            stale_rounds = 0 if len(candidates) > before else stale_rounds + 1
 
     for pool_name in ("live", "alive_proxies", "proxy_pool", "proxies"):
+        if len(candidates) >= target_n:
+            break
         pool_obj = globals().get(pool_name)
         if isinstance(pool_obj, (list, tuple, set)):
-            for item in list(pool_obj)[:40]:
+            for item in list(pool_obj):
                 _add(item)
+                if len(candidates) >= target_n:
+                    break
 
-    return candidates
+    return candidates[:target_n]
 
 
 def _gr_pick_proxy_for_attempt(
@@ -13572,11 +13589,13 @@ def _gr_probe_single_proxy_ddg(
     timeout: float = 9.0,
 ) -> dict:
     """
-    Test-flight check for a single proxy against DDG HTML/Lite.
-    Returns dict: {proxy_url, masked, passed, status, results_count, ms, reason, failure_category}
+    Test-flight check for a single proxy against DDG HTML, falling back to DDG Lite.
+    Returns dict with proxy details and per-probe trace lines.
     """
     t0 = time.perf_counter()
     masked = _gr_mask_proxy_url(proxy_url)
+    ts = datetime.now().strftime("%H:%M:%S")
+    steps = []
     ddg_headers = {
         "Origin": "https://html.duckduckgo.com",
         "Referer": "https://html.duckduckgo.com/",
@@ -13598,7 +13617,9 @@ def _gr_probe_single_proxy_ddg(
         code, body = _gr_extract_resp_code_and_body(resp, max_bytes=262144)
         ms = round((time.perf_counter() - t0) * 1000)
         snippets = _gr_parse_ddg_snippets(body, limit=6) if code == 200 else []
+        steps.append(f"{ts} HTML  {masked} -> HTTP {code} ({len(snippets)} res, {ms}ms)")
         if code == 200 and snippets:
+            steps.append(f"{ts} PASS  {masked} -> passed via HTML ({len(snippets)} results, {ms}ms)")
             return {
                 "proxy_url": proxy_url,
                 "masked": masked,
@@ -13608,7 +13629,10 @@ def _gr_probe_single_proxy_ddg(
                 "ms": ms,
                 "reason": f"HTTP 200 ({len(snippets)} results)",
                 "failure_category": "",
+                "trace_lines": steps,
             }
+
+        lite_t0 = time.perf_counter()
         lite_resp = _gr_single_http_call(
             "POST",
             "https://lite.duckduckgo.com/lite/",
@@ -13622,9 +13646,12 @@ def _gr_probe_single_proxy_ddg(
             proxy_url=proxy_url,
         )
         l_code, l_body = _gr_extract_resp_code_and_body(lite_resp, max_bytes=262144)
+        l_ms = round((time.perf_counter() - lite_t0) * 1000)
         ms = round((time.perf_counter() - t0) * 1000)
         l_snips = _gr_parse_ddg_lite_snippets(l_body, limit=8) if l_code == 200 else []
+        steps.append(f"{ts} LITE  {masked} -> HTTP {l_code} ({len(l_snips)} res, {l_ms}ms)")
         if l_code == 200 and l_snips:
+            steps.append(f"{ts} PASS  {masked} -> passed via LITE ({len(l_snips)} results, {ms}ms)")
             return {
                 "proxy_url": proxy_url,
                 "masked": masked,
@@ -13634,11 +13661,15 @@ def _gr_probe_single_proxy_ddg(
                 "ms": ms,
                 "reason": f"HTTP 200 via lite ({len(l_snips)} results)",
                 "failure_category": "",
+                "trace_lines": steps,
             }
+
         chosen_code = code if code != 200 else l_code
         chosen_body = body if code != 200 else l_body
         chosen_snips = len(snippets) + len(l_snips)
         fail_cat = _gr_classify_flight_failure(chosen_code, chosen_snips, chosen_body)
+        reason_str = f"{fail_cat} [html={code}/{len(snippets)}res, lite={l_code}/{len(l_snips)}res]"
+        steps.append(f"{ts} FAIL  {masked} -> {reason_str} ({ms}ms)")
         return {
             "proxy_url": proxy_url,
             "masked": masked,
@@ -13646,14 +13677,17 @@ def _gr_probe_single_proxy_ddg(
             "status": chosen_code,
             "results_count": chosen_snips,
             "ms": ms,
-            "reason": f"{fail_cat} [html={code}/{len(snippets)}res, lite={l_code}/{len(l_snips)}res]",
+            "reason": reason_str,
             "failure_category": fail_cat,
+            "trace_lines": steps,
         }
     except Exception as exc:
         ms = round((time.perf_counter() - t0) * 1000)
         err_code = getattr(exc, "code", None)
         fail_cat = _gr_classify_flight_failure(err_code, 0, "", exc=exc)
         raw_detail = f"HTTP {err_code}" if err_code is not None else f"{type(exc).__name__}: {str(exc)[:60]}"
+        reason_str = f"{fail_cat} ({raw_detail})"
+        steps.append(f"{ts} ERR   {masked} -> {reason_str} ({ms}ms)")
         return {
             "proxy_url": proxy_url,
             "masked": masked,
@@ -13661,8 +13695,9 @@ def _gr_probe_single_proxy_ddg(
             "status": err_code,
             "results_count": 0,
             "ms": ms,
-            "reason": f"{fail_cat} ({raw_detail})",
+            "reason": reason_str,
             "failure_category": fail_cat,
+            "trace_lines": steps,
         }
 
 
@@ -13670,10 +13705,11 @@ def run_ddg_proxy_test_flight(
     cfg: Optional[dict] = None,
     max_candidates: Optional[int] = None,
     delay_sec: Optional[float] = None,
+    progress_cb: Optional[Callable[[int, int, dict, int, int], None]] = None,
 ) -> dict:
     """
-    Runs a sequential paced DDG test flight across matching proxies and persists passing
-    and failing ones along with all failure reasons.
+    Runs a sequential paced DDG test flight across up to `max_candidates` matching proxies,
+    reports progress per proxy, records a full trace log, and persists results.
     """
     active_cfg = _gr_normalize_cfg(cfg or _gr_get_settings())
     limit_n = max(1, min(200, int(max_candidates or active_cfg.get("ddg_flight_max_test") or 12)))
@@ -13682,13 +13718,35 @@ def run_ddg_proxy_test_flight(
         domain="",
         source_filter=active_cfg["proxy_sources"],
         default_scheme="http",
-    )[:limit_n]
+        max_candidates=limit_n,
+    )
 
     results = []
-    for idx, px in enumerate(candidates):
+    trace_log = [
+        f"{datetime.now().strftime('%H:%M:%S')} START Flight started: "
+        f"collected={len(candidates)}/{limit_n} proxy(ies), "
+        f"source='{active_cfg['proxy_sources']}', pace={pace_s:g}s"
+    ]
+    passed_so_far = 0
+    failed_so_far = 0
+
+    for idx, px in enumerate(candidates, start=1):
         res = _gr_probe_single_proxy_ddg(px)
         results.append(res)
-        if pace_s > 0 and idx < len(candidates) - 1:
+        if res.get("passed"):
+            passed_so_far += 1
+        else:
+            failed_so_far += 1
+        for tl in (res.get("trace_lines") or []):
+            trace_log.append(tl)
+
+        if callable(progress_cb):
+            try:
+                progress_cb(idx, len(candidates), res, passed_so_far, failed_so_far)
+            except Exception:
+                pass
+
+        if pace_s > 0 and idx < len(candidates):
             time.sleep(pace_s)
 
     passed_sorted = sorted(
@@ -13702,6 +13760,11 @@ def run_ddg_proxy_test_flight(
         failure_summary[cat] = int(failure_summary.get(cat, 0)) + 1
     failure_summary = dict(sorted(failure_summary.items(), key=lambda kv: (-kv[1], kv[0])))
 
+    trace_log.append(
+        f"{datetime.now().strftime('%H:%M:%S')} DONE  Flight complete: "
+        f"tested={len(results)}, passed={len(passed_sorted)}, failed={len(failed_items)}"
+    )
+
     payload = {
         "updated_at": datetime.now().strftime("%Y-%m-%d %H:%M:%S"),
         "source_filter": active_cfg["proxy_sources"],
@@ -13709,6 +13772,7 @@ def run_ddg_proxy_test_flight(
         "passed_count": len(passed_sorted),
         "failed_count": len(failed_items),
         "failure_summary": failure_summary,
+        "trace_log": trace_log[-1000:],
         "passed": [
             {
                 "proxy_url": r["proxy_url"],
@@ -15766,24 +15830,23 @@ else:
                 _cat = str(_fr.get("failure_category") or _fr.get("reason") or "Unknown failure")
                 _tmp_sum[_cat] = int(_tmp_sum.get(_cat, 0)) + 1
             _fail_summary = dict(sorted(_tmp_sum.items(), key=lambda kv: (-kv[1], kv[0])))
+        _flight_trace = list(_flight_data.get("trace_log") or [])
+        if not _flight_trace and (_flight_data.get("results") or []):
+            for _r in (_flight_data.get("results") or []):
+                if _r.get("trace_lines"):
+                    _flight_trace.extend(_r["trace_lines"])
+                else:
+                    _tag = "PASS" if _r.get("passed") else "FAIL"
+                    _flight_trace.append(
+                        f"{_tag} {_r.get('masked') or _r.get('proxy_url')} -> "
+                        f"{_r.get('reason')} ({_r.get('ms', 0)}ms)"
+                    )
 
         _fl_b1, _fl_b2, _fl_b3 = str_lit.columns([0.38, 0.42, 0.20])
         with _fl_b1:
-            if str_lit.button("✈️ Run DDG Test Flight", key="cs_gr_run_flight", width="stretch"):
-                _gr_snapshot_settings()
-                with str_lit.spinner(f"Testing up to {int(_gr_ddg_max)} proxy(ies) on DuckDuckGo..."):
-                    _fl_res = run_ddg_proxy_test_flight(
-                        cfg=_new_gr,
-                        max_candidates=int(_gr_ddg_max),
-                        delay_sec=float(_gr_ddg_delay),
-                    )
-                str_lit.session_state["_cs_flash"] = (
-                    "success" if _fl_res.get("passed_count") else "warning",
-                    f"DDG Test Flight: **{_fl_res.get('passed_count', 0)}** passed, "
-                    f"**{_fl_res.get('failed_count', 0)}** failed of "
-                    f"**{_fl_res.get('tested_count', 0)}** tested.",
-                )
-                str_lit.rerun()
+            _run_flight_clicked = str_lit.button(
+                "✈️ Run DDG Test Flight", key="cs_gr_run_flight", width="stretch"
+            )
         with _fl_b2:
             if _flight_data.get("updated_at"):
                 str_lit.caption(
@@ -15793,17 +15856,56 @@ else:
             else:
                 str_lit.caption("No DDG test flight run yet.")
         with _fl_b3:
-            if _passed_list or _failed_list:
+            if _passed_list or _failed_list or _flight_trace:
                 if str_lit.button("🧹 Clear", key="cs_gr_clear_flight", width="stretch"):
                     _gr_save_ddg_flight({
                         "passed": [],
                         "failed": [],
                         "failure_summary": {},
+                        "trace_log": [],
                         "updated_at": "",
                         "source_filter": _new_gr["proxy_sources"],
                         "results": [],
                     })
                     str_lit.rerun()
+
+        if _run_flight_clicked:
+            _gr_snapshot_settings()
+            _fl_target_n = int(_gr_ddg_max)
+            _fl_bar = str_lit.progress(
+                0.0,
+                text=f"0/{_fl_target_n} - collecting & testing proxies on DDG HTML/Lite...",
+            )
+            _fl_t0 = time.time()
+
+            def _on_flight_prog(_done, _total, _res_item, _p_cnt, _f_cnt):
+                _frac = min(1.0, _done / max(1, _total))
+                _el = max(0.001, time.time() - _fl_t0)
+                _eta = int((_total - _done) / (_done / _el)) if _done else 0
+                _icon = "✅" if _res_item.get("passed") else "❌"
+                _fl_bar.progress(
+                    _frac,
+                    text=(
+                        f"{int(_frac * 100)}% ({_done}/{_total}) · {_icon} "
+                        f"{_res_item.get('masked')} [{_res_item.get('ms', 0)}ms] · "
+                        f"pass={_p_cnt} fail={_f_cnt} · ~{max(0, _eta)}s left"
+                    ),
+                )
+
+            _fl_res = run_ddg_proxy_test_flight(
+                cfg=_new_gr,
+                max_candidates=_fl_target_n,
+                delay_sec=float(_gr_ddg_delay),
+                progress_cb=_on_flight_prog,
+            )
+            _fl_bar.empty()
+            str_lit.session_state["_cs_flash"] = (
+                "success" if _fl_res.get("passed_count") else "warning",
+                f"DDG Test Flight: **{_fl_res.get('passed_count', 0)}** passed, "
+                f"**{_fl_res.get('failed_count', 0)}** failed of "
+                f"**{_fl_res.get('tested_count', 0)}** tested.",
+            )
+            str_lit.rerun()
 
         if _passed_list:
             str_lit.code(
@@ -15864,6 +15966,19 @@ else:
                     )
 
                 str_lit.code(_copy_blob, language="text")
+
+        if _flight_trace:
+            with str_lit.expander(
+                f"📜 DDG Test Flight Full Trace Log ({len(_flight_trace)} line(s))",
+                expanded=True,
+            ):
+                str_lit.caption(
+                    "Shows each proxy probe against DDG HTML (html.duckduckgo.com/html/) "
+                    "and fallback DDG Lite (lite.duckduckgo.com/lite/), HTTP codes, "
+                    "snippet counts, latency, and pass/fail outcome."
+                )
+                with str_lit.container(height=240):
+                    str_lit.code("\n".join(reversed(_flight_trace)), language="text")
 
     _cs_b1, _cs_b2, _cs_b3, _cs_b4 = str_lit.columns(4)
     with _cs_b1:
