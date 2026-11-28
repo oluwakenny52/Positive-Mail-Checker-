@@ -12785,6 +12785,13 @@ _GR_STICKY_PROXY = None
 _GR_ACTIVE_RUN_ID = None
 _GR_SNAPSHOT_SETTINGS = None
 _GR_SETTINGS_FILE = "gr_settings.json"
+_GR_DDG_FLIGHT_FILE = "gr_ddg_flight.json"
+_GR_DDG_MODES = ("test_flight_only", "prefer_test_flight", "all_proxies")
+_GR_DDG_MODE_LABELS = {
+    "test_flight_only": "Test-flight passed only",
+    "prefer_test_flight": "Prefer test-flight passed",
+    "all_proxies": "All matching proxies",
+}
 
 _GR_DEFAULT_SETTINGS = {
     "proxy_tries": 5,
@@ -12798,6 +12805,9 @@ _GR_DEFAULT_SETTINGS = {
     "cache_mode": "on",
     "use_ddg": "on",
     "use_bing": "on",
+    "ddg_proxy_mode": "prefer_test_flight",
+    "ddg_flight_max_test": 12,
+    "ddg_flight_delay_sec": 1.2,
 }
 
 _GR_CCTLD_TO_COUNTRY = {
@@ -12849,6 +12859,13 @@ def _gr_settings_path() -> Path:
         return Path(_GR_SETTINGS_FILE)
 
 
+def _gr_ddg_flight_path() -> Path:
+    try:
+        return Path(user_file(_GR_DDG_FLIGHT_FILE))
+    except Exception:
+        return Path(_GR_DDG_FLIGHT_FILE)
+
+
 def _gr_load_saved_settings() -> dict:
     p = _gr_settings_path()
     if p.exists():
@@ -12869,6 +12886,46 @@ def _gr_save_settings(cfg: dict) -> None:
             _atomic_write_text(str(p), json.dumps(cfg or {}, indent=2, sort_keys=True))
     except Exception:
         pass
+
+
+def _gr_load_ddg_flight() -> dict:
+    p = _gr_ddg_flight_path()
+    if p.exists():
+        try:
+            data = json.loads(p.read_text(encoding="utf-8"))
+            if isinstance(data, dict):
+                return data
+        except Exception:
+            pass
+    return {"passed": [], "updated_at": "", "source_filter": "all", "results": []}
+
+
+def _gr_save_ddg_flight(payload: dict) -> None:
+    p = _gr_ddg_flight_path()
+    try:
+        with file_write_lock:
+            p.parent.mkdir(parents=True, exist_ok=True)
+            _atomic_write_text(str(p), json.dumps(payload or {}, indent=2, sort_keys=True))
+    except Exception:
+        pass
+
+
+def _gr_get_ddg_passed_proxies() -> list:
+    data = _gr_load_ddg_flight()
+    passed = data.get("passed")
+    if not isinstance(passed, list):
+        return []
+    out = []
+    seen = set()
+    for item in passed:
+        if isinstance(item, dict):
+            u = _gr_normalize_proxy_url(item.get("proxy_url") or item.get("url"), default_scheme="http")
+        else:
+            u = _gr_normalize_proxy_url(item, default_scheme="http")
+        if u and u not in seen:
+            seen.add(u)
+            out.append(u)
+    return out
 
 
 def _gr_normalize_cfg(raw_cfg: Optional[dict]) -> dict:
@@ -12892,6 +12949,13 @@ def _gr_normalize_cfg(raw_cfg: Optional[dict]) -> dict:
     cfg["cache_mode"] = "off" if str(cfg.get("cache_mode") or "on").strip().lower() == "off" else "on"
     cfg["use_ddg"] = "off" if str(cfg.get("use_ddg") or "on").strip().lower() == "off" else "on"
     cfg["use_bing"] = "off" if str(cfg.get("use_bing") or "on").strip().lower() == "off" else "on"
+    ddg_mode = str(cfg.get("ddg_proxy_mode") or "prefer_test_flight").strip().lower()
+    cfg["ddg_proxy_mode"] = ddg_mode if ddg_mode in _GR_DDG_MODES else "prefer_test_flight"
+    cfg["ddg_flight_max_test"] = max(1, min(50, int(cfg.get("ddg_flight_max_test") or 12)))
+    try:
+        cfg["ddg_flight_delay_sec"] = max(0.0, min(10.0, float(cfg.get("ddg_flight_delay_sec", 1.2))))
+    except Exception:
+        cfg["ddg_flight_delay_sec"] = 1.2
     return cfg
 
 
@@ -13100,7 +13164,7 @@ def _gr_collect_proxy_candidates(domain: str = "", source_filter: str = "all", d
 
     sampler = globals().get("sample_alive_proxy")
     if callable(sampler):
-        for _ in range(8):
+        for _ in range(12):
             try:
                 px = sampler(domain=domain) if domain else sampler()
             except TypeError:
@@ -13115,7 +13179,7 @@ def _gr_collect_proxy_candidates(domain: str = "", source_filter: str = "all", d
     for pool_name in ("live", "alive_proxies", "proxy_pool", "proxies"):
         pool_obj = globals().get(pool_name)
         if isinstance(pool_obj, (list, tuple, set)):
-            for item in list(pool_obj)[:30]:
+            for item in list(pool_obj)[:40]:
                 _add(item)
 
     return candidates
@@ -13125,19 +13189,40 @@ def _gr_pick_proxy_for_attempt(
     domain: str,
     tried: set,
     cfg: dict,
+    preferred_list: Optional[list] = None,
+    strict_preferred: bool = False,
 ) -> Tuple[Optional[str], bool, str]:
     """
-    Selects next proxy using sticky preference -> non-skipped eligible -> timed reuse.
+    Selects next proxy using optional DDG test-flight pool + sticky preference ->
+    non-skipped eligible -> timed reuse.
     Returns: (proxy_url_or_None, reused_from_skip, note)
     """
     if not globals().get("use_proxy"):
         return None, False, "proxy disabled"
 
-    candidates = _gr_collect_proxy_candidates(
+    pool_candidates = _gr_collect_proxy_candidates(
         domain=domain,
         source_filter=cfg["proxy_sources"],
         default_scheme="http",
     )
+    pref_norm = []
+    seen_pref = set()
+    for p in (preferred_list or []):
+        np = _gr_normalize_proxy_url(p, default_scheme="http")
+        if np and _gr_matches_proxy_source(np, cfg["proxy_sources"]) and np not in seen_pref:
+            seen_pref.add(np)
+            pref_norm.append(np)
+
+    if strict_preferred:
+        candidates = pref_norm
+        if not candidates:
+            return None, False, "0 DDG test-flight passed proxies"
+    elif pref_norm:
+        rest = [c for c in pool_candidates if c not in seen_pref]
+        candidates = pref_norm + rest
+    else:
+        candidates = pool_candidates
+
     if not candidates:
         return None, False, f"no candidates for source='{cfg['proxy_sources']}'"
 
@@ -13159,15 +13244,18 @@ def _gr_pick_proxy_for_attempt(
             elif reuse_on and (now - skip_ts) >= wait_secs:
                 cooldown_ready.append(c)
 
+        flight_tag = " [DDG-FLIGHT]" if pref_norm else ""
         if _GR_STICKY_PROXY and _GR_STICKY_PROXY in eligible:
-            return _GR_STICKY_PROXY, False, "sticky"
+            return _GR_STICKY_PROXY, False, f"sticky{flight_tag}"
         if eligible:
-            return random.choice(eligible), False, f"pool({len(eligible)} alive)"
+            # Preserve test-flight order when preferred list is used; otherwise random choice
+            chosen = eligible[0] if (pref_norm and eligible[0] in seen_pref) else random.choice(eligible)
+            return chosen, False, f"pool({len(eligible)} alive){flight_tag}"
         if cooldown_ready:
             chosen = random.choice(cooldown_ready)
             _GR_SKIPPED_IPS.pop(chosen, None)
             _GR_IP_FAIL_COUNTS[chosen] = 0
-            return chosen, True, f"reused after {cfg['reuse_wait_value']:g}{cfg['reuse_wait_unit']}"
+            return chosen, True, f"reused after {cfg['reuse_wait_value']:g}{cfg['reuse_wait_unit']}{flight_tag}"
 
         return None, False, f"all {len(candidates)} candidate(s) skipped"
 
@@ -13263,6 +13351,9 @@ def _gr_http_request(
     domain: str = "",
     is_site_probe: bool = False,
     fail_on_codes: Tuple[int, ...] = (401, 403, 407, 429),
+    preferred_proxies: Optional[list] = None,
+    strict_preferred: bool = False,
+    allow_direct_override: Optional[bool] = None,
 ):
     """
     Executes an HTTP request using up to `proxy_tries` proxy attempts with fail-counting,
@@ -13270,13 +13361,20 @@ def _gr_http_request(
     """
     cfg = _gr_get_settings()
     use_px = bool(globals().get("use_proxy"))
+    direct_ok = cfg["direct_fallback"] if allow_direct_override is None else bool(allow_direct_override)
     last_exc = None
 
     if use_px:
         tried = set()
         max_tries = min(2, cfg["proxy_tries"]) if is_site_probe else cfg["proxy_tries"]
         for _ in range(max_tries):
-            px_url, _, _ = _gr_pick_proxy_for_attempt(domain=domain, tried=tried, cfg=cfg)
+            px_url, _, _ = _gr_pick_proxy_for_attempt(
+                domain=domain,
+                tried=tried,
+                cfg=cfg,
+                preferred_list=preferred_proxies,
+                strict_preferred=strict_preferred,
+            )
             if not px_url:
                 break
             tried.add(px_url)
@@ -13305,10 +13403,10 @@ def _gr_http_request(
                 if not (is_site_probe and err_code in (401, 403)):
                     _gr_record_proxy_outcome(px_url, succeeded=False, cfg=cfg)
 
-        if not cfg["direct_fallback"]:
+        if not direct_ok:
             if last_exc is not None:
                 raise last_exc
-            raise RuntimeError("All proxy attempts exhausted and direct fallback is disabled")
+            raise RuntimeError("No eligible proxy available and direct fallback is disabled")
 
     return _gr_single_http_call(
         method=method,
@@ -13408,6 +13506,139 @@ def _gr_parse_ddg_lite_snippets(raw_body: str, limit: int = 8) -> list:
     return snippets
 
 
+def _gr_probe_single_proxy_ddg(proxy_url: str, test_query: str = '"alditra.com" OR "alditra" country', timeout: float = 9.0) -> dict:
+    """
+    Test-flight check for a single proxy against DDG HTML/Lite.
+    Returns dict: {proxy_url, masked, passed, status, results_count, ms, reason}
+    """
+    t0 = time.perf_counter()
+    masked = _gr_mask_proxy_url(proxy_url)
+    ddg_headers = {
+        "Origin": "https://html.duckduckgo.com",
+        "Referer": "https://html.duckduckgo.com/",
+        "Sec-Fetch-Dest": "document",
+        "Sec-Fetch-Mode": "navigate",
+        "Sec-Fetch-Site": "same-origin",
+        "Sec-Fetch-User": "?1",
+        "Upgrade-Insecure-Requests": "1",
+    }
+    try:
+        resp = _gr_single_http_call(
+            "POST",
+            "https://html.duckduckgo.com/html/",
+            data={"q": test_query, "b": ""},
+            extra_headers=ddg_headers,
+            timeout=timeout,
+            proxy_url=proxy_url,
+        )
+        code, body = _gr_extract_resp_code_and_body(resp, max_bytes=262144)
+        ms = round((time.perf_counter() - t0) * 1000)
+        snippets = _gr_parse_ddg_snippets(body, limit=6) if code == 200 else []
+        if code == 200 and snippets:
+            return {
+                "proxy_url": proxy_url,
+                "masked": masked,
+                "passed": True,
+                "status": code,
+                "results_count": len(snippets),
+                "ms": ms,
+                "reason": f"HTTP 200 ({len(snippets)} results)",
+            }
+        # Quick try on DDG Lite if HTML gave 0 snippets or non-200
+        lite_resp = _gr_single_http_call(
+            "POST",
+            "https://lite.duckduckgo.com/lite/",
+            data={"q": test_query},
+            extra_headers={
+                "Origin": "https://lite.duckduckgo.com",
+                "Referer": "https://lite.duckduckgo.com/lite/",
+                "Upgrade-Insecure-Requests": "1",
+            },
+            timeout=timeout,
+            proxy_url=proxy_url,
+        )
+        l_code, l_body = _gr_extract_resp_code_and_body(lite_resp, max_bytes=262144)
+        ms = round((time.perf_counter() - t0) * 1000)
+        l_snips = _gr_parse_ddg_lite_snippets(l_body, limit=8) if l_code == 200 else []
+        if l_code == 200 and l_snips:
+            return {
+                "proxy_url": proxy_url,
+                "masked": masked,
+                "passed": True,
+                "status": l_code,
+                "results_count": len(l_snips),
+                "ms": ms,
+                "reason": f"HTTP 200 via lite ({len(l_snips)} results)",
+            }
+        return {
+            "proxy_url": proxy_url,
+            "masked": masked,
+            "passed": False,
+            "status": code if code != 200 else l_code,
+            "results_count": len(snippets) + len(l_snips),
+            "ms": ms,
+            "reason": f"html=HTTP {code} ({len(snippets)} res), lite=HTTP {l_code} ({len(l_snips)} res)",
+        }
+    except Exception as exc:
+        ms = round((time.perf_counter() - t0) * 1000)
+        err_code = getattr(exc, "code", None)
+        reason = f"HTTP {err_code}" if err_code is not None else f"{type(exc).__name__}: {str(exc)[:60]}"
+        return {
+            "proxy_url": proxy_url,
+            "masked": masked,
+            "passed": False,
+            "status": err_code,
+            "results_count": 0,
+            "ms": ms,
+            "reason": reason,
+        }
+
+
+def run_ddg_proxy_test_flight(cfg: Optional[dict] = None, max_candidates: Optional[int] = None, delay_sec: Optional[float] = None) -> dict:
+    """
+    Runs a sequential paced DDG test flight across matching proxies and persists passing ones
+    ordered by fastest latency.
+    """
+    active_cfg = _gr_normalize_cfg(cfg or _gr_get_settings())
+    limit_n = max(1, min(50, int(max_candidates or active_cfg.get("ddg_flight_max_test") or 12)))
+    pace_s = float(active_cfg.get("ddg_flight_delay_sec", 1.2) if delay_sec is None else delay_sec)
+    candidates = _gr_collect_proxy_candidates(
+        domain="",
+        source_filter=active_cfg["proxy_sources"],
+        default_scheme="http",
+    )[:limit_n]
+
+    results = []
+    for idx, px in enumerate(candidates):
+        res = _gr_probe_single_proxy_ddg(px)
+        results.append(res)
+        if pace_s > 0 and idx < len(candidates) - 1:
+            time.sleep(pace_s)
+
+    passed_sorted = sorted(
+        [r for r in results if r.get("passed")],
+        key=lambda r: (int(r.get("ms") or 999999), -int(r.get("results_count") or 0)),
+    )
+    payload = {
+        "updated_at": datetime.now().strftime("%Y-%m-%d %H:%M:%S"),
+        "source_filter": active_cfg["proxy_sources"],
+        "tested_count": len(results),
+        "passed_count": len(passed_sorted),
+        "passed": [
+            {
+                "proxy_url": r["proxy_url"],
+                "masked": r["masked"],
+                "ms": r["ms"],
+                "results_count": r["results_count"],
+            }
+            for r in passed_sorted
+        ],
+        "results": results,
+    }
+    _gr_save_ddg_flight(payload)
+    return payload
+
+
 def _gr_pace_ddg_locked() -> Tuple[bool, str]:
     global _GR_LAST_DDG_CALL, _GR_DDG_COOLDOWN_UNTIL
     with _GR_DDG_LOCK:
@@ -13437,8 +13668,28 @@ def _gr_record_ddg_status(status_code: int) -> Optional[str]:
     return None
 
 
+def _gr_ddg_proxy_kwargs(cfg: dict) -> dict:
+    mode = cfg.get("ddg_proxy_mode", "prefer_test_flight")
+    if mode == "all_proxies":
+        return {"preferred_proxies": None, "strict_preferred": False, "allow_direct_override": None}
+    passed_list = _gr_get_ddg_passed_proxies()
+    if mode == "test_flight_only":
+        return {
+            "preferred_proxies": passed_list,
+            "strict_preferred": True,
+            "allow_direct_override": False,
+        }
+    return {
+        "preferred_proxies": passed_list,
+        "strict_preferred": False,
+        "allow_direct_override": None,
+    }
+
+
 def _gr_search_ddg_lite(query: str, domain: str = "") -> Tuple[Optional[str], str]:
     """Fallback DDG endpoint via lite.duckduckgo.com/lite/."""
+    cfg = _gr_get_settings()
+    px_kw = _gr_ddg_proxy_kwargs(cfg)
     lite_headers = {
         "Origin": "https://lite.duckduckgo.com",
         "Referer": "https://lite.duckduckgo.com/lite/",
@@ -13456,6 +13707,7 @@ def _gr_search_ddg_lite(query: str, domain: str = "") -> Tuple[Optional[str], st
             timeout=10.0,
             domain=domain,
             fail_on_codes=(202, 401, 403, 407, 429),
+            **px_kw,
         )
         status_code, raw_body = _gr_extract_resp_code_and_body(resp, max_bytes=262144)
         streak_note = _gr_record_ddg_status(status_code)
@@ -13480,6 +13732,8 @@ def _gr_search_ddg_lite(query: str, domain: str = "") -> Tuple[Optional[str], st
 
 def _gr_search_ddg_html(query: str, domain: str = "") -> Tuple[Optional[str], str]:
     """Uses POST + Referer on html.duckduckgo.com/html/ and falls through to ddg_lite on 202/403/429 or 0-signal."""
+    cfg = _gr_get_settings()
+    px_kw = _gr_ddg_proxy_kwargs(cfg)
     ok, skip_note = _gr_pace_ddg_locked()
     if not ok:
         lite_c, lite_n = _gr_search_ddg_lite(query, domain=domain)
@@ -13506,6 +13760,7 @@ def _gr_search_ddg_html(query: str, domain: str = "") -> Tuple[Optional[str], st
             timeout=10.0,
             domain=domain,
             fail_on_codes=(202, 401, 403, 407, 429),
+            **px_kw,
         )
         status_code, raw_body = _gr_extract_resp_code_and_body(resp, max_bytes=262144)
         streak_note = _gr_record_ddg_status(status_code)
@@ -15161,7 +15416,8 @@ if str_lit.session_state.get(_CS_OWNER_KEY) != _cs_owner:
                "_cs_flash", "cs_hide_empty", "cs_lookup_trace", "cs_gr_settings",
                "cs_gr_tries", "cs_gr_max_fails", "cs_gr_sources", "cs_gr_reuse",
                "cs_gr_wait_val", "cs_gr_wait_unit", "cs_gr_scheme",
-               "cs_gr_cache_mode", "cs_gr_use_ddg", "cs_gr_use_bing", "cs_gr_direct_fb"):
+               "cs_gr_cache_mode", "cs_gr_use_ddg", "cs_gr_use_bing", "cs_gr_direct_fb",
+               "cs_gr_ddg_mode", "cs_gr_ddg_max", "cs_gr_ddg_delay"):
         str_lit.session_state.pop(_k, None)
     str_lit.session_state[_CS_OWNER_KEY] = _cs_owner
 if "cs_gr_settings" not in str_lit.session_state:
@@ -15349,6 +15605,31 @@ else:
                 help="On: query Bing search fallback. Off: skip Bing.",
             )
 
+        _gr_f1, _gr_f2, _gr_f3 = str_lit.columns([0.48, 0.26, 0.26])
+        with _gr_f1:
+            _gr_ddg_mode = str_lit.selectbox(
+                "DDG proxy mode",
+                list(_GR_DDG_MODES),
+                index=_GR_DDG_MODES.index(_cur_gr["ddg_proxy_mode"]) if _cur_gr["ddg_proxy_mode"] in _GR_DDG_MODES else 1,
+                format_func=lambda _m: _GR_DDG_MODE_LABELS.get(_m, _m),
+                key="cs_gr_ddg_mode",
+                help="Test-flight passed only: use only proxies that passed the DDG test flight. "
+                     "Prefer test-flight passed: try DDG test-flight winners first, then other matching proxies. "
+                     "All matching proxies: skip test-flight preference.",
+            )
+        with _gr_f2:
+            _gr_ddg_max = str_lit.number_input(
+                "Flight candidates", min_value=1, max_value=50,
+                value=int(_cur_gr["ddg_flight_max_test"]), key="cs_gr_ddg_max",
+                help="Max proxies tested in one DDG test-flight run.",
+            )
+        with _gr_f3:
+            _gr_ddg_delay = str_lit.number_input(
+                "Flight pace (s)", min_value=0.0, max_value=10.0, step=0.2,
+                value=float(_cur_gr["ddg_flight_delay_sec"]), key="cs_gr_ddg_delay",
+                help="Delay between DDG test-flight proxy probes.",
+            )
+
         _gr_direct_fb = str_lit.checkbox(
             "Allow direct fallback if proxies fail/exhausted",
             value=bool(_cur_gr["direct_fallback"]),
@@ -15366,12 +15647,51 @@ else:
             "cache_mode": str(_gr_cache_mode),
             "use_ddg": str(_gr_use_ddg),
             "use_bing": str(_gr_use_bing),
+            "ddg_proxy_mode": str(_gr_ddg_mode),
+            "ddg_flight_max_test": int(_gr_ddg_max),
+            "ddg_flight_delay_sec": float(_gr_ddg_delay),
             "direct_fallback": bool(_gr_direct_fb),
         })
         if _new_gr != _gr_normalize_cfg(str_lit.session_state.get("cs_gr_settings")):
             str_lit.session_state["cs_gr_settings"] = _new_gr
             _gr_save_settings(_new_gr)
             _gr_snapshot_settings()
+
+        _flight_data = _gr_load_ddg_flight()
+        _passed_list = _flight_data.get("passed") or []
+        _fl_b1, _fl_b2 = str_lit.columns([0.42, 0.58])
+        with _fl_b1:
+            if str_lit.button("✈️ Run DDG Test Flight", key="cs_gr_run_flight", width="stretch"):
+                _gr_snapshot_settings()
+                with str_lit.spinner(f"Testing up to {int(_gr_ddg_max)} proxy(ies) on DuckDuckGo..."):
+                    _fl_res = run_ddg_proxy_test_flight(
+                        cfg=_new_gr,
+                        max_candidates=int(_gr_ddg_max),
+                        delay_sec=float(_gr_ddg_delay),
+                    )
+                str_lit.session_state["_cs_flash"] = (
+                    "success" if _fl_res.get("passed_count") else "warning",
+                    f"DDG Test Flight: **{_fl_res.get('passed_count', 0)}**/"
+                    f"**{_fl_res.get('tested_count', 0)}** proxy(ies) passed.",
+                )
+                str_lit.rerun()
+        with _fl_b2:
+            if _flight_data.get("updated_at"):
+                str_lit.caption(
+                    f"Last flight: **{_flight_data.get('updated_at')}** · "
+                    f"**{len(_passed_list)}** passed"
+                )
+            else:
+                str_lit.caption("No DDG test flight run yet.")
+
+        if _passed_list:
+            str_lit.code(
+                "\n".join(
+                    f"✅ {p.get('masked')} | {p.get('ms')}ms | {p.get('results_count')} res"
+                    for p in _passed_list
+                ),
+                language="text",
+            )
 
     _cs_b1, _cs_b2, _cs_b3, _cs_b4 = str_lit.columns(4)
     with _cs_b1:
