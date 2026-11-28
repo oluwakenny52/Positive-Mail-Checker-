@@ -13294,13 +13294,14 @@ def _gr_http_request(
                 if code in fail_on_codes or code >= 500:
                     if not (is_site_probe and code in (401, 403)):
                         _gr_record_proxy_outcome(px_url, succeeded=False, cfg=cfg)
-                    last_exc = RuntimeError(f"HTTP_{code}_via_{_gr_mask_proxy_url(px_url)}")
+                    last_exc = RuntimeError(f"HTTP {code} ({_gr_mask_proxy_url(px_url)})")
                     continue
                 _gr_record_proxy_outcome(px_url, succeeded=True, cfg=cfg)
                 return resp
             except Exception as exc:
                 err_code = getattr(exc, "code", None)
-                last_exc = exc
+                detail = f"HTTP {err_code}" if err_code is not None else f"{type(exc).__name__}: {str(exc)[:60]}"
+                last_exc = RuntimeError(f"{detail} ({_gr_mask_proxy_url(px_url)})")
                 if not (is_site_probe and err_code in (401, 403)):
                     _gr_record_proxy_outcome(px_url, succeeded=False, cfg=cfg)
 
@@ -13472,7 +13473,9 @@ def _gr_search_ddg_lite(query: str, domain: str = "") -> Tuple[Optional[str], st
     except Exception as exc:
         with _GR_DDG_LOCK:
             _GR_LAST_DDG_CALL = time.time()
-        return None, f"WEB(ddg_lite):ERR {type(exc).__name__}"
+        err_code = getattr(exc, "code", None)
+        msg = f"HTTP {err_code}" if err_code is not None else str(exc)[:80]
+        return None, f"WEB(ddg_lite):ERR {msg}"
 
 
 def _gr_search_ddg_html(query: str, domain: str = "") -> Tuple[Optional[str], str]:
@@ -13535,10 +13538,12 @@ def _gr_search_ddg_html(query: str, domain: str = "") -> Tuple[Optional[str], st
     except Exception as exc:
         with _GR_DDG_LOCK:
             _GR_LAST_DDG_CALL = time.time()
+        err_code = getattr(exc, "code", None)
+        msg = f"HTTP {err_code}" if err_code is not None else str(exc)[:80]
         lite_c, lite_n = _gr_search_ddg_lite(query, domain=domain)
         if lite_c:
-            return lite_c, f"WEB(ddg_html):ERR {type(exc).__name__} -> {lite_n}"
-        return None, f"WEB(ddg_html):ERR {type(exc).__name__} -> {lite_n}"
+            return lite_c, f"WEB(ddg_html):ERR {msg} -> {lite_n}"
+        return None, f"WEB(ddg_html):ERR {msg} -> {lite_n}"
 
 
 def _gr_search_bing_html(query: str, domain: str = "") -> Tuple[Optional[str], str]:
@@ -13597,7 +13602,9 @@ def _gr_search_bing_html(query: str, domain: str = "") -> Tuple[Optional[str], s
     except Exception as exc:
         with _GR_BING_LOCK:
             _GR_LAST_BING_CALL = time.time()
-        return None, f"WEB(bing):ERR {type(exc).__name__}"
+        err_code = getattr(exc, "code", None)
+        msg = f"HTTP {err_code}" if err_code is not None else str(exc)[:80]
+        return None, f"WEB(bing):ERR {msg}"
 
 
 def _gr_probe_site_direct(domain: str) -> Tuple[Optional[str], str]:
