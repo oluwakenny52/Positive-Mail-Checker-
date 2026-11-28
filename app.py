@@ -12897,7 +12897,14 @@ def _gr_load_ddg_flight() -> dict:
                 return data
         except Exception:
             pass
-    return {"passed": [], "updated_at": "", "source_filter": "all", "results": []}
+    return {
+        "passed": [],
+        "failed": [],
+        "failure_summary": {},
+        "updated_at": "",
+        "source_filter": "all",
+        "results": [],
+    }
 
 
 def _gr_save_ddg_flight(payload: dict) -> None:
@@ -12951,7 +12958,7 @@ def _gr_normalize_cfg(raw_cfg: Optional[dict]) -> dict:
     cfg["use_bing"] = "off" if str(cfg.get("use_bing") or "on").strip().lower() == "off" else "on"
     ddg_mode = str(cfg.get("ddg_proxy_mode") or "prefer_test_flight").strip().lower()
     cfg["ddg_proxy_mode"] = ddg_mode if ddg_mode in _GR_DDG_MODES else "prefer_test_flight"
-    cfg["ddg_flight_max_test"] = max(1, min(50, int(cfg.get("ddg_flight_max_test") or 12)))
+    cfg["ddg_flight_max_test"] = max(1, min(200, int(cfg.get("ddg_flight_max_test") or 12)))
     try:
         cfg["ddg_flight_delay_sec"] = max(0.0, min(10.0, float(cfg.get("ddg_flight_delay_sec", 1.2))))
     except Exception:
@@ -13248,7 +13255,6 @@ def _gr_pick_proxy_for_attempt(
         if _GR_STICKY_PROXY and _GR_STICKY_PROXY in eligible:
             return _GR_STICKY_PROXY, False, f"sticky{flight_tag}"
         if eligible:
-            # Preserve test-flight order when preferred list is used; otherwise random choice
             chosen = eligible[0] if (pref_norm and eligible[0] in seen_pref) else random.choice(eligible)
             return chosen, False, f"pool({len(eligible)} alive){flight_tag}"
         if cooldown_ready:
@@ -13506,10 +13512,68 @@ def _gr_parse_ddg_lite_snippets(raw_body: str, limit: int = 8) -> list:
     return snippets
 
 
-def _gr_probe_single_proxy_ddg(proxy_url: str, test_query: str = '"alditra.com" OR "alditra" country', timeout: float = 9.0) -> dict:
+def _gr_classify_flight_failure(
+    code: Optional[int],
+    snippets_count: int,
+    body: str = "",
+    exc: Optional[Exception] = None,
+) -> str:
+    if exc is not None:
+        err_code = getattr(exc, "code", None)
+        if err_code is not None:
+            return f"HTTP {err_code}"
+        ename = type(exc).__name__
+        emsg = re.sub(r"\s+", " ", str(exc) or "").strip()
+        low_msg = f"{ename} {emsg}".lower()
+        if "timeout" in low_msg or "timed out" in low_msg:
+            return f"Timeout ({ename})"
+        if "407" in low_msg or "proxy authentication" in low_msg:
+            return "HTTP 407 (Proxy Auth)"
+        if "402" in low_msg or "payment" in low_msg or "bandwidth" in low_msg:
+            return "HTTP 402 (Plan/Quota)"
+        if "ssl" in low_msg or "tls" in low_msg or "certificate" in low_msg:
+            return f"TLS/SSL Error ({ename})"
+        if (
+            "connect" in low_msg
+            or "reset" in low_msg
+            or "refused" in low_msg
+            or "unreachable" in low_msg
+            or "proxy" in low_msg
+        ):
+            return f"Proxy/Conn Error ({ename})"
+        return f"{ename}: {emsg[:50]}" if emsg else ename
+
+    if code in (202, 403, 429, 407, 402, 500, 502, 503, 504):
+        labels = {
+            202: "HTTP 202 (DDG Challenge/Block)",
+            403: "HTTP 403 (Forbidden/WAF)",
+            429: "HTTP 429 (Rate Limited)",
+            407: "HTTP 407 (Proxy Auth)",
+            402: "HTTP 402 (Plan/Quota)",
+            500: "HTTP 500 (Server Error)",
+            502: "HTTP 502 (Bad Gateway)",
+            503: "HTTP 503 (Service Unavailable)",
+            504: "HTTP 504 (Gateway Timeout)",
+        }
+        return labels[code]
+    if code == 200 and snippets_count == 0:
+        low_b = str(body or "").lower()
+        if "anomaly" in low_b or "bots" in low_b or "challenge" in low_b or "captcha" in low_b:
+            return "HTTP 200 (Bot Challenge / 0 results)"
+        return "HTTP 200 (0 results)"
+    if code is not None and code != 200:
+        return f"HTTP {code}"
+    return "0 results"
+
+
+def _gr_probe_single_proxy_ddg(
+    proxy_url: str,
+    test_query: str = '"alditra.com" OR "alditra" country',
+    timeout: float = 9.0,
+) -> dict:
     """
     Test-flight check for a single proxy against DDG HTML/Lite.
-    Returns dict: {proxy_url, masked, passed, status, results_count, ms, reason}
+    Returns dict: {proxy_url, masked, passed, status, results_count, ms, reason, failure_category}
     """
     t0 = time.perf_counter()
     masked = _gr_mask_proxy_url(proxy_url)
@@ -13543,8 +13607,8 @@ def _gr_probe_single_proxy_ddg(proxy_url: str, test_query: str = '"alditra.com" 
                 "results_count": len(snippets),
                 "ms": ms,
                 "reason": f"HTTP 200 ({len(snippets)} results)",
+                "failure_category": "",
             }
-        # Quick try on DDG Lite if HTML gave 0 snippets or non-200
         lite_resp = _gr_single_http_call(
             "POST",
             "https://lite.duckduckgo.com/lite/",
@@ -13569,20 +13633,27 @@ def _gr_probe_single_proxy_ddg(proxy_url: str, test_query: str = '"alditra.com" 
                 "results_count": len(l_snips),
                 "ms": ms,
                 "reason": f"HTTP 200 via lite ({len(l_snips)} results)",
+                "failure_category": "",
             }
+        chosen_code = code if code != 200 else l_code
+        chosen_body = body if code != 200 else l_body
+        chosen_snips = len(snippets) + len(l_snips)
+        fail_cat = _gr_classify_flight_failure(chosen_code, chosen_snips, chosen_body)
         return {
             "proxy_url": proxy_url,
             "masked": masked,
             "passed": False,
-            "status": code if code != 200 else l_code,
-            "results_count": len(snippets) + len(l_snips),
+            "status": chosen_code,
+            "results_count": chosen_snips,
             "ms": ms,
-            "reason": f"html=HTTP {code} ({len(snippets)} res), lite=HTTP {l_code} ({len(l_snips)} res)",
+            "reason": f"{fail_cat} [html={code}/{len(snippets)}res, lite={l_code}/{len(l_snips)}res]",
+            "failure_category": fail_cat,
         }
     except Exception as exc:
         ms = round((time.perf_counter() - t0) * 1000)
         err_code = getattr(exc, "code", None)
-        reason = f"HTTP {err_code}" if err_code is not None else f"{type(exc).__name__}: {str(exc)[:60]}"
+        fail_cat = _gr_classify_flight_failure(err_code, 0, "", exc=exc)
+        raw_detail = f"HTTP {err_code}" if err_code is not None else f"{type(exc).__name__}: {str(exc)[:60]}"
         return {
             "proxy_url": proxy_url,
             "masked": masked,
@@ -13590,17 +13661,22 @@ def _gr_probe_single_proxy_ddg(proxy_url: str, test_query: str = '"alditra.com" 
             "status": err_code,
             "results_count": 0,
             "ms": ms,
-            "reason": reason,
+            "reason": f"{fail_cat} ({raw_detail})",
+            "failure_category": fail_cat,
         }
 
 
-def run_ddg_proxy_test_flight(cfg: Optional[dict] = None, max_candidates: Optional[int] = None, delay_sec: Optional[float] = None) -> dict:
+def run_ddg_proxy_test_flight(
+    cfg: Optional[dict] = None,
+    max_candidates: Optional[int] = None,
+    delay_sec: Optional[float] = None,
+) -> dict:
     """
-    Runs a sequential paced DDG test flight across matching proxies and persists passing ones
-    ordered by fastest latency.
+    Runs a sequential paced DDG test flight across matching proxies and persists passing
+    and failing ones along with all failure reasons.
     """
     active_cfg = _gr_normalize_cfg(cfg or _gr_get_settings())
-    limit_n = max(1, min(50, int(max_candidates or active_cfg.get("ddg_flight_max_test") or 12)))
+    limit_n = max(1, min(200, int(max_candidates or active_cfg.get("ddg_flight_max_test") or 12)))
     pace_s = float(active_cfg.get("ddg_flight_delay_sec", 1.2) if delay_sec is None else delay_sec)
     candidates = _gr_collect_proxy_candidates(
         domain="",
@@ -13619,19 +13695,40 @@ def run_ddg_proxy_test_flight(cfg: Optional[dict] = None, max_candidates: Option
         [r for r in results if r.get("passed")],
         key=lambda r: (int(r.get("ms") or 999999), -int(r.get("results_count") or 0)),
     )
+    failed_items = [r for r in results if not r.get("passed")]
+    failure_summary = {}
+    for fr in failed_items:
+        cat = str(fr.get("failure_category") or fr.get("reason") or "Unknown failure")
+        failure_summary[cat] = int(failure_summary.get(cat, 0)) + 1
+    failure_summary = dict(sorted(failure_summary.items(), key=lambda kv: (-kv[1], kv[0])))
+
     payload = {
         "updated_at": datetime.now().strftime("%Y-%m-%d %H:%M:%S"),
         "source_filter": active_cfg["proxy_sources"],
         "tested_count": len(results),
         "passed_count": len(passed_sorted),
+        "failed_count": len(failed_items),
+        "failure_summary": failure_summary,
         "passed": [
             {
                 "proxy_url": r["proxy_url"],
                 "masked": r["masked"],
                 "ms": r["ms"],
                 "results_count": r["results_count"],
+                "reason": r.get("reason") or "HTTP 200",
             }
             for r in passed_sorted
+        ],
+        "failed": [
+            {
+                "proxy_url": r["proxy_url"],
+                "masked": r["masked"],
+                "status": r.get("status"),
+                "ms": r.get("ms", 0),
+                "failure_category": r.get("failure_category") or r.get("reason") or "Unknown failure",
+                "reason": r.get("reason") or "Failed",
+            }
+            for r in failed_items
         ],
         "results": results,
     }
@@ -15619,8 +15716,8 @@ else:
             )
         with _gr_f2:
             _gr_ddg_max = str_lit.number_input(
-                "Flight candidates", min_value=1, max_value=50,
-                value=int(_cur_gr["ddg_flight_max_test"]), key="cs_gr_ddg_max",
+                "Flight candidates", min_value=1, max_value=200,
+                value=min(200, int(_cur_gr["ddg_flight_max_test"])), key="cs_gr_ddg_max",
                 help="Max proxies tested in one DDG test-flight run.",
             )
         with _gr_f3:
@@ -15659,7 +15756,18 @@ else:
 
         _flight_data = _gr_load_ddg_flight()
         _passed_list = _flight_data.get("passed") or []
-        _fl_b1, _fl_b2 = str_lit.columns([0.42, 0.58])
+        _failed_list = _flight_data.get("failed") or []
+        if not _failed_list and (_flight_data.get("results") or []):
+            _failed_list = [r for r in (_flight_data.get("results") or []) if not r.get("passed")]
+        _fail_summary = _flight_data.get("failure_summary") or {}
+        if not _fail_summary and _failed_list:
+            _tmp_sum = {}
+            for _fr in _failed_list:
+                _cat = str(_fr.get("failure_category") or _fr.get("reason") or "Unknown failure")
+                _tmp_sum[_cat] = int(_tmp_sum.get(_cat, 0)) + 1
+            _fail_summary = dict(sorted(_tmp_sum.items(), key=lambda kv: (-kv[1], kv[0])))
+
+        _fl_b1, _fl_b2, _fl_b3 = str_lit.columns([0.38, 0.42, 0.20])
         with _fl_b1:
             if str_lit.button("✈️ Run DDG Test Flight", key="cs_gr_run_flight", width="stretch"):
                 _gr_snapshot_settings()
@@ -15671,18 +15779,31 @@ else:
                     )
                 str_lit.session_state["_cs_flash"] = (
                     "success" if _fl_res.get("passed_count") else "warning",
-                    f"DDG Test Flight: **{_fl_res.get('passed_count', 0)}**/"
-                    f"**{_fl_res.get('tested_count', 0)}** proxy(ies) passed.",
+                    f"DDG Test Flight: **{_fl_res.get('passed_count', 0)}** passed, "
+                    f"**{_fl_res.get('failed_count', 0)}** failed of "
+                    f"**{_fl_res.get('tested_count', 0)}** tested.",
                 )
                 str_lit.rerun()
         with _fl_b2:
             if _flight_data.get("updated_at"):
                 str_lit.caption(
                     f"Last flight: **{_flight_data.get('updated_at')}** · "
-                    f"**{len(_passed_list)}** passed"
+                    f"**{len(_passed_list)}** passed · **{len(_failed_list)}** failed"
                 )
             else:
                 str_lit.caption("No DDG test flight run yet.")
+        with _fl_b3:
+            if _passed_list or _failed_list:
+                if str_lit.button("🧹 Clear", key="cs_gr_clear_flight", width="stretch"):
+                    _gr_save_ddg_flight({
+                        "passed": [],
+                        "failed": [],
+                        "failure_summary": {},
+                        "updated_at": "",
+                        "source_filter": _new_gr["proxy_sources"],
+                        "results": [],
+                    })
+                    str_lit.rerun()
 
         if _passed_list:
             str_lit.code(
@@ -15692,6 +15813,57 @@ else:
                 ),
                 language="text",
             )
+
+        if _failed_list:
+            _sum_str = " · ".join(f"**{_cat}**: {_cnt}" for _cat, _cnt in _fail_summary.items())
+            str_lit.caption(f"Failed (**{len(_failed_list)}**): {_sum_str}")
+            with str_lit.expander(f"❌ Failed proxies & reasons ({len(_failed_list)})", expanded=True):
+                _fv1, _fv2 = str_lit.columns([0.5, 0.5])
+                with _fv1:
+                    _show_raw_px = str_lit.checkbox(
+                        "Show full proxy URLs (for copying)",
+                        value=False,
+                        key="cs_gr_failed_show_raw",
+                    )
+                with _fv2:
+                    _include_reason_copy = str_lit.checkbox(
+                        "Include failure reason in copy list",
+                        value=False,
+                        key="cs_gr_failed_copy_reason",
+                    )
+
+                _copy_lines = []
+                for _f in _failed_list:
+                    _px_txt = (
+                        str(_f.get("proxy_url") or _f.get("masked") or "").strip()
+                        if _show_raw_px
+                        else str(_f.get("masked") or _f.get("proxy_url") or "").strip()
+                    )
+                    if _include_reason_copy:
+                        _copy_lines.append(f"{_px_txt} | {_f.get('reason') or 'Failed'}")
+                    else:
+                        _copy_lines.append(_px_txt)
+                _copy_blob = "\n".join(_l for _l in _copy_lines if _l)
+
+                _fc1, _fc2 = str_lit.columns([0.65, 0.35])
+                with _fc1:
+                    str_lit.caption("Use the copy icon on the box below to copy failed proxies:")
+                with _fc2:
+                    _raw_only_blob = "\n".join(
+                        str(_f.get("proxy_url") or _f.get("masked") or "").strip()
+                        for _f in _failed_list
+                        if str(_f.get("proxy_url") or _f.get("masked") or "").strip()
+                    )
+                    str_lit.download_button(
+                        f"⬇️ Download failed ({len(_failed_list)})",
+                        data=_raw_only_blob.encode("utf-8"),
+                        file_name="ddg_flight_failed_proxies.txt",
+                        mime="text/plain",
+                        width="stretch",
+                        key="cs_gr_dl_failed_px",
+                    )
+
+                str_lit.code(_copy_blob, language="text")
 
     _cs_b1, _cs_b2, _cs_b3, _cs_b4 = str_lit.columns(4)
     with _cs_b1:
