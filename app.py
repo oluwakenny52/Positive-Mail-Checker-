@@ -12734,7 +12734,7 @@ def process_accounts(text, previous_valid, progress=None):
 # @@END 086 PROCESS_ACCOUNTS
 
 # @@BLOCK 087 INPUT_UI deps=019,034,035,039,055,082,083,085,086
-# v13.87 GLOBAL COUNTRY RESOLVER: normalized email/domain inputs, structured
+# v13.88 GLOBAL COUNTRY RESOLVER: normalized email/domain inputs, structured
 # company-address extraction, bounded multi-query search, and shared country cache.
 # v13.86 FIX KW-5: mailsearch IS IMPORTED HERE, not only in block 109.
 # keyword_hits_wanted() and run_keyword_scan() below read this name, and block
@@ -12823,6 +12823,7 @@ _GR_DEFAULT_SETTINGS = {
     "use_rdap": "on",
     "use_ddg": "on",
     "use_bing": "on",
+    "use_brave": "on",
     "ddg_proxy_mode": "prefer_test_flight",
     "ddg_flight_max_test": 12,
     "ddg_flight_delay_sec": 1.2,
@@ -12986,6 +12987,7 @@ def _gr_normalize_cfg(raw_cfg: Optional[dict]) -> dict:
     cfg["use_rdap"] = "off" if str(cfg.get("use_rdap") or "on").strip().lower() == "off" else "on"
     cfg["use_ddg"] = "off" if str(cfg.get("use_ddg") or "on").strip().lower() == "off" else "on"
     cfg["use_bing"] = "off" if str(cfg.get("use_bing") or "on").strip().lower() == "off" else "on"
+    cfg["use_brave"] = "off" if str(cfg.get("use_brave") or "on").strip().lower() == "off" else "on"
     ddg_mode = str(cfg.get("ddg_proxy_mode") or "prefer_test_flight").strip().lower()
     cfg["ddg_proxy_mode"] = ddg_mode if ddg_mode in _GR_DDG_MODES else "prefer_test_flight"
     cfg["ddg_flight_max_test"] = max(1, min(200, int(cfg.get("ddg_flight_max_test") or 12)))
@@ -14822,6 +14824,345 @@ def resolve_global_domain(
 
     return "Global", f"MISS {clean_domain:<28} -> Global [{' | '.join(traces)}]"
 
+
+# ---------------------------------------------------------------------------
+# v13.88 VERIFIED GLOBAL COUNTRY INTELLIGENCE (replacement resolver layer)
+# Main result = company/operating country. Registrant and hosting are separate.
+# Search APIs are official APIs; no search-engine HTML scraping is used here.
+# ---------------------------------------------------------------------------
+
+def _gr_get_microsoft_web_iq_key() -> str:
+    key = str(os.environ.get("MICROSOFT_WEB_IQ_API_KEY", "") or "").strip()
+    if key:
+        return key
+    try:
+        key = str(str_lit.secrets.get("MICROSOFT_WEB_IQ_API_KEY", "") or "").strip()
+    except Exception:
+        key = ""
+    return key
+
+
+def _gr_details_path() -> Path:
+    try:
+        return Path(user_file("global_country_details_v2.json"))
+    except Exception:
+        return Path("global_country_details_v2.json")
+
+
+def _gr_load_details_cache() -> dict:
+    try:
+        p = _gr_details_path()
+        data = json.loads(p.read_text(encoding="utf-8")) if p.exists() else {}
+        return data if isinstance(data, dict) else {}
+    except Exception:
+        return {}
+
+
+def _gr_save_details_cache(data: dict) -> None:
+    try:
+        p = _gr_details_path()
+        with file_write_lock:
+            p.parent.mkdir(parents=True, exist_ok=True)
+            _atomic_write_text(str(p), json.dumps(data or {}, indent=2, sort_keys=True))
+    except Exception:
+        pass
+
+
+def _gr_extract_org_country_from_text(text: str) -> Optional[str]:
+    """Only accept country names tied to explicit company-location language."""
+    raw = re.sub(r"\s+", " ", str(text or ""))
+    if not raw:
+        return None
+    low = raw.lower()
+    for name in sorted(_CS_BY_NAME, key=len, reverse=True):
+        nm = re.escape(name.lower())
+        patterns = (
+            rf"\b(?:headquartered|headquarters|based|located|incorporated|registered|principal office|registered office)\b[^.\n;]{{0,110}}\b{nm}\b",
+            rf"\b(?:country|country of registration|registered country|company address|business address|office address)\s*[:=\-]?\s*(?:in\s+|at\s+|the\s+)?{nm}\b",
+            rf"\b(?:address|office|contact address)\b[^.\n;]{{0,110}}\b{nm}\b",
+        )
+        if any(re.search(pt, low, flags=re.I) for pt in patterns):
+            return name
+    return None
+
+
+def _gr_result_country(item: dict, domain: str, provider: str):
+    title = str(item.get("title") or "")
+    content = str(item.get("content") or item.get("description") or item.get("snippet") or "")
+    url = str(item.get("url") or item.get("link") or "")
+    host = ""
+    try:
+        host = (urllib.parse.urlsplit(url).hostname or "").lower().rstrip(".")
+    except Exception:
+        pass
+    same_site = bool(host and (host == domain or host.endswith("." + domain)))
+    combined = " ".join((title, content))
+    anchored = same_site or bool(re.search(r"(?<![a-z0-9.-])" + re.escape(domain) + r"(?![a-z0-9.-])", combined.lower()))
+    country = _gr_extract_structured_country_from_html(content)
+    if not country:
+        country = _gr_extract_org_country_from_text(combined)
+    if not country or not anchored:
+        return None
+    # Third-party pages must name the searched domain and use explicit company-location wording.
+    explicit_company_context = bool(re.search(
+        r"\b(headquartered|headquarters|based in|registered office|principal office|company address|business address|incorporated in)\b",
+        combined, flags=re.I))
+    if not same_site and not explicit_company_context:
+        return None
+    return {"country": country, "provider": provider, "host": host or "unknown",
+            "url": url[:500], "same_site": same_site, "excerpt": content[:500]}
+
+
+def _gr_brave_api_evidence(query: str, domain: str = ""):
+    key = _gr_get_brave_api_key()
+    if not key:
+        return [], "BRAVE_API:skipped(no key)"
+    endpoint = "https://api.search.brave.com/res/v1/web/search"
+    params = urllib.parse.urlencode({"q": query, "count": 10, "country": "ALL"})
+    req = urllib.request.Request(endpoint + "?" + params, headers={
+        "Accept": "application/json", "X-Subscription-Token": key,
+        "User-Agent": "GlobalCountryResolver/2.0"}, method="GET")
+    try:
+        with urllib.request.urlopen(req, timeout=15) as response:
+            status = int(getattr(response, "status", 200))
+            payload = json.loads(response.read(1_500_000).decode("utf-8", "replace"))
+        if status != 200:
+            return [], f"BRAVE_API:HTTP {status}"
+        results = ((payload.get("web") or {}).get("results") or [])
+        hits = [h for h in (_gr_result_country(x, domain, "Brave") for x in results if isinstance(x, dict)) if h]
+        return hits, f"BRAVE_API:HTTP 200 ({len(results)} results, {len(hits)} anchored evidence)"
+    except urllib.error.HTTPError as exc:
+        return [], f"BRAVE_API:HTTP {getattr(exc, 'code', 'error')}"
+    except Exception as exc:
+        return [], f"BRAVE_API:ERR {type(exc).__name__}"
+
+
+def _gr_microsoft_web_iq_evidence(query: str, domain: str = ""):
+    key = _gr_get_microsoft_web_iq_key()
+    if not key:
+        return [], "MICROSOFT_WEB_IQ:skipped(no MICROSOFT_WEB_IQ_API_KEY secret)"
+    endpoint = "https://api.microsoft.ai/v3/search/web"
+    body = json.dumps({"query": query, "maxResults": 10, "language": "en",
+                       "maxLength": 3000, "contentFormat": "passage",
+                       "safeSearch": "strict"}).encode("utf-8")
+    req = urllib.request.Request(endpoint, data=body, headers={
+        "Content-Type": "application/json", "Accept": "application/json",
+        "x-apikey": key, "User-Agent": "GlobalCountryResolver/2.0"}, method="POST")
+    try:
+        with urllib.request.urlopen(req, timeout=18) as response:
+            status = int(getattr(response, "status", 200))
+            payload = json.loads(response.read(1_500_000).decode("utf-8", "replace"))
+        if status != 200:
+            return [], f"MICROSOFT_WEB_IQ:HTTP {status}"
+        results = payload.get("webResults") or []
+        hits = [h for h in (_gr_result_country(x, domain, "Microsoft Web IQ") for x in results if isinstance(x, dict)) if h]
+        return hits, f"MICROSOFT_WEB_IQ:HTTP 200 ({len(results)} results, {len(hits)} anchored evidence)"
+    except urllib.error.HTTPError as exc:
+        return [], f"MICROSOFT_WEB_IQ:HTTP {getattr(exc, 'code', 'error')}"
+    except Exception as exc:
+        return [], f"MICROSOFT_WEB_IQ:ERR {type(exc).__name__}"
+
+
+def _gr_company_site_evidence(domain: str):
+    """Read structured organization address or explicit HQ language from own site."""
+    notes = []
+    for base in (f"https://{domain}", f"https://www.{domain}"):
+        for path in ("/", "/contact", "/contact-us", "/about", "/about-us", "/imprint", "/impressum"):
+            url = base + path
+            try:
+                resp = _gr_http_get(url, timeout=8.0, domain=domain, is_site_probe=True)
+                code, html_txt = _gr_extract_resp_code_and_body(resp, max_bytes=180_000)
+                if code != 200:
+                    notes.append(f"{urlparse(url).netloc}{path}:HTTP {code}")
+                    continue
+                structured = _gr_extract_structured_country_from_html(html_txt)
+                if structured:
+                    return structured, f"OFFICIAL_SITE:structured_address({structured})", "high"
+                text = _gr_extract_text_from_html(html_txt, cap=18000)
+                explicit = _gr_extract_org_country_from_text(text)
+                if explicit:
+                    return explicit, f"OFFICIAL_SITE:explicit_company_location({explicit})", "high"
+            except Exception as exc:
+                notes.append(f"{urlparse(url).netloc}{path}:ERR {type(exc).__name__}")
+    return None, "OFFICIAL_SITE:no_verified_company_address(" + ",".join(notes[:8]) + ")", "unknown"
+
+
+def _gr_lookup_hosting_country(domain: str):
+    """IP geolocation is reported only as hosting/network location, never HQ."""
+    try:
+        infos = socket.getaddrinfo(domain, None, type=socket.SOCK_STREAM)
+        ips = []
+        for info in infos:
+            ip = info[4][0]
+            try:
+                obj = ipaddress.ip_address(ip)
+                if obj.is_global and ip not in ips:
+                    ips.append(ip)
+            except ValueError:
+                pass
+        if not ips:
+            return None, "HOSTING:no_public_A_or_AAAA"
+        # One representative public IP; anycast/CDN means this is only an observed edge location.
+        ip = ips[0]
+        req = urllib.request.Request(f"https://ipwho.is/{urllib.parse.quote(ip)}",
+                                     headers={"Accept": "application/json"})
+        with urllib.request.urlopen(req, timeout=8) as response:
+            payload = json.loads(response.read(200_000).decode("utf-8", "replace"))
+        if payload.get("success") is False:
+            return None, f"HOSTING:geo_api_unavailable({payload.get('message','unknown')})"
+        country = _gr_country_from_code_or_name(payload.get("country_code") or payload.get("country"))
+        return country, f"HOSTING:ip_geo({ip}; {country or 'unknown'})"
+    except Exception as exc:
+        return None, f"HOSTING:ERR {type(exc).__name__}"
+
+
+def _gr_lookup_tld_namespace_country(domain: str):
+    for suffix, country in sorted(_GR_CCTLD_TO_COUNTRY.items(), key=lambda item: -len(item[0])):
+        if domain.endswith(suffix):
+            return country
+    label = domain.rsplit(".", 1)[-1].upper()
+    return _CS_BY_CODE.get(label)
+
+
+def _gr_lookup_rdap_registrant(domain: str, timeout: float = 7.0):
+    """Return only the RDAP entity explicitly tagged registrant; do not confuse registrar/admin with owner."""
+    url = f"https://rdap.org/domain/{urllib.parse.quote(domain)}"
+    try:
+        resp = _gr_single_http_call("GET", url,
+            extra_headers={"Accept": "application/rdap+json, application/json"},
+            timeout=timeout, proxy_url=None, is_search_engine=False)
+        code, body = _gr_extract_resp_code_and_body(resp, max_bytes=160000)
+        if code != 200 or not body:
+            return None, f"RDAP_REGISTRANT:HTTP {code}"
+        payload = json.loads(body)
+        def walk(entities):
+            for ent in entities or []:
+                if not isinstance(ent, dict):
+                    continue
+                roles = [str(x).lower() for x in (ent.get("roles") or [])]
+                if "registrant" in roles:
+                    hit = _gr_extract_country_from_vcard(ent.get("vcardArray"))
+                    if hit:
+                        return hit
+                hit = walk(ent.get("entities") or [])
+                if hit:
+                    return hit
+            return None
+        country = walk(payload.get("entities") or [])
+        return country, (f"RDAP_REGISTRANT:matched({country})" if country else "RDAP_REGISTRANT:hidden_or_unavailable")
+    except Exception as exc:
+        code = getattr(exc, "code", None)
+        return None, f"RDAP_REGISTRANT:{'HTTP '+str(code) if code else 'ERR '+type(exc).__name__}"
+
+
+def resolve_global_domain_details(domain: str, force_refresh: bool = False) -> dict:
+    """Return separate company, registrant, hosting and TLD-namespace locations."""
+    clean = _gr_normalize_domain_input(domain)
+    empty = {"domain": clean, "company_country": None, "registrant_country": None,
+             "hosting_country": None, "tld_namespace_country": None,
+             "confidence": "unknown", "evidence": [], "trace": []}
+    if not clean:
+        empty["trace"] = ["INPUT:invalid email/domain/URL"]
+        return empty
+    cache = _gr_load_details_cache()
+    if not force_refresh:
+        cached = cache.get(clean)
+        if isinstance(cached, dict) and cached.get("company_country") in _CS_BY_NAME:
+            cached = dict(cached)
+            cached["trace"] = list(cached.get("trace") or []) + ["DETAIL_CACHE:hit"]
+            return cached
+
+    details = dict(empty)
+    trace, evidence = [], []
+    details["tld_namespace_country"] = _gr_lookup_tld_namespace_country(clean)
+    if details["tld_namespace_country"]:
+        trace.append(f"TLD_NAMESPACE:{details['tld_namespace_country']} (not company proof)")
+
+    if _gr_get_settings().get("use_rdap", "on") == "on":
+        reg, note = _gr_lookup_rdap_registrant(clean)
+        trace.append(note)
+        if reg in _CS_BY_NAME:
+            details["registrant_country"] = reg
+            evidence.append({"type": "registrant", "source": "RDAP", "country": reg})
+    else:
+        trace.append("RDAP:off")
+
+    hosting, hosting_note = _gr_lookup_hosting_country(clean)
+    details["hosting_country"] = hosting
+    trace.append(hosting_note)
+
+    company, site_note, confidence = _gr_company_site_evidence(clean)
+    trace.append(site_note)
+    if company in _CS_BY_NAME:
+        details["company_country"] = company
+        details["confidence"] = confidence
+        evidence.append({"type": "company", "source": "official_site", "country": company})
+
+    if not details["company_country"]:
+        labels = clean.split(".")
+        brand = labels[-2] if len(labels) > 1 else labels[0]
+        query = f'"{clean}" company headquarters country registered office address'
+        cfg = _gr_get_settings()
+        provider_hits = []
+        if cfg.get("use_brave", "on") == "on":
+            hits, note = _gr_brave_api_evidence(query, clean)
+            provider_hits.extend(hits)
+            trace.append(note)
+        else:
+            trace.append("BRAVE_API:off")
+        if cfg.get("use_bing", "on") == "on":
+            hits, note = _gr_microsoft_web_iq_evidence(query, clean)
+            provider_hits.extend(hits)
+            trace.append(note)
+        else:
+            trace.append("MICROSOFT_WEB_IQ:off")
+        for hit in provider_hits:
+            evidence.append({"type": "company_search", **hit})
+        by_country = {}
+        for hit in provider_hits:
+            by_country.setdefault(hit["country"], set()).add(hit["provider"])
+        ranked = sorted(by_country.items(), key=lambda pair: len(pair[1]), reverse=True)
+        if ranked and len(ranked[0][1]) >= 2 and (len(ranked) == 1 or len(ranked[0][1]) > len(ranked[1][1])):
+            details["company_country"] = ranked[0][0]
+            details["confidence"] = "medium"
+        elif ranked:
+            # One search index alone is not sufficient to claim verified company country.
+            details["company_candidate"] = ranked[0][0]
+            details["confidence"] = "low"
+            trace.append("COMPANY:single-provider evidence is provisional, not assigned")
+        else:
+            trace.append("COMPANY:no corroborated country evidence")
+
+    details["evidence"] = evidence
+    details["trace"] = trace
+    details["checked_at"] = datetime.utcnow().replace(microsecond=0).isoformat() + "Z"
+    # Cache detailed results, including negative/unknown results, for a short-lived retry window.
+    cache[clean] = details
+    _gr_save_details_cache(cache)
+    if details.get("company_country") in _CS_BY_NAME:
+        _gr_sync_cache_entry(clean, details["company_country"])
+    return details
+
+
+def resolve_global_domain(domain: str, rdap_country: Optional[str] = None,
+                          force_refresh: bool = False) -> Tuple[str, str]:
+    """Compatibility wrapper: returns verified company country, never TLD or host country."""
+    clean = _gr_normalize_domain_input(domain)
+    if not clean:
+        return _CS_GLOBAL, f"MISS {str(domain or '')[:28]:<28} -> Global [INPUT:invalid email/domain/URL]"
+    details = resolve_global_domain_details(clean, force_refresh=force_refresh)
+    company = details.get("company_country")
+    trace = list(details.get("trace") or [])
+    # Caller-supplied RDAP is retained as registrant-only evidence, not company evidence.
+    supplied = _gr_country_from_code_or_name(rdap_country)
+    if supplied and not details.get("registrant_country"):
+        details["registrant_country"] = supplied
+        trace.append(f"RDAP:provided_registrant({supplied})")
+    if company in _CS_BY_NAME:
+        return company, f"HIT  {clean:<28} -> {company} [CONFIDENCE:{details.get('confidence','unknown')} | {' | '.join(trace)}]"
+    return _CS_GLOBAL, f"MISS {clean:<28} -> Global [company country unverified | {' | '.join(trace)}]"
+
+
 # === END: GLOBAL_RESOLVER ===
 
 # ---- single BUCKET table (was RESULT_INSPECT + RESULT_ACTION_MODES duplicated) ----
@@ -16077,25 +16418,110 @@ def _cs_discover_batch(domains, progress_cb=None, workers=None, force_refresh=Fa
     return _results, _found, _traces
 
 
+
+def _cs_manual_path():
+    try:
+        return user_file("domain_country_manual_overrides.json")
+    except Exception:
+        return "domain_country_manual_overrides.json"
+
+
+def _cs_load_manual_overrides():
+    try:
+        p = _cs_manual_path()
+        if not os.path.exists(p):
+            return {}
+        with open(p, encoding="utf-8") as f:
+            data = json.load(f)
+        if not isinstance(data, dict):
+            return {}
+        out = {}
+        for domain, country in data.items():
+            d = _gr_normalize_domain_input(domain)
+            if d and isinstance(country, str) and (country in _CS_BY_NAME or country in (_CS_GLOBAL, _CS_PROVIDERS_GROUP)):
+                out[d] = country
+        return out
+    except Exception:
+        return {}
+
+
+def _cs_save_manual_overrides(mapping):
+    try:
+        with file_write_lock:
+            _atomic_write_text(_cs_manual_path(), json.dumps(mapping or {}, indent=2, sort_keys=True))
+        return True
+    except Exception as exc:
+        warnings.warn(f"could not save manual domain overrides: {exc}")
+        return False
+
+
+def _cs_set_manual_override(domain, country):
+    d = _gr_normalize_domain_input(domain)
+    if not d or country not in _CS_COUNTRY_NAMES:
+        return False
+    overrides = _cs_load_manual_overrides()
+    overrides[d] = country
+    if not _cs_save_manual_overrides(overrides):
+        return False
+    try:
+        str_lit.session_state["cs_manual_overrides"] = overrides
+        str_lit.session_state["cs_manual_override_ver"] = int(str_lit.session_state.get("cs_manual_override_ver") or 0) + 1
+        str_lit.session_state["_cs_rows_cache"] = {}
+    except Exception:
+        pass
+    return True
+
+
+def _cs_remove_manual_override(domain):
+    d = _gr_normalize_domain_input(domain)
+    overrides = _cs_load_manual_overrides()
+    if d not in overrides:
+        return False
+    overrides.pop(d, None)
+    if not _cs_save_manual_overrides(overrides):
+        return False
+    try:
+        str_lit.session_state["cs_manual_overrides"] = overrides
+        str_lit.session_state["cs_manual_override_ver"] = int(str_lit.session_state.get("cs_manual_override_ver") or 0) + 1
+        str_lit.session_state["_cs_rows_cache"] = {}
+    except Exception:
+        pass
+    return True
+
+
 def _cs_country_of(domain, mapping):
     _d = _gr_normalize_domain_input(domain)
     if not _d:
         return _CS_GLOBAL
 
-    # A manually taught country wins. A stale "Global" bucket is only a fallback:
-    # a verified country in the resolver cache must be allowed to update the map.
+    # Explicit manual overrides ALWAYS win, including a deliberate Global choice.
+    try:
+        _manual = str_lit.session_state.get("cs_manual_overrides")
+        if not isinstance(_manual, dict):
+            _manual = _cs_load_manual_overrides()
+        _manual_hit = _manual.get(_d)
+        if _manual_hit in _CS_COUNTRY_NAMES:
+            return _manual_hit
+    except Exception:
+        _manual_hit = _cs_load_manual_overrides().get(_d)
+        if _manual_hit in _CS_COUNTRY_NAMES:
+            return _manual_hit
+
     _hit = (mapping or {}).get(_d)
     if _hit in _CS_BY_NAME:
         return _hit
 
+    # Only trust the v2 cache when its detailed record explicitly verifies the company country.
     try:
-        _cache_hit = _gr_load_cache().get(_d)
-        if _cache_hit in _CS_BY_NAME:
-            return _cache_hit
+        _detail = _gr_load_details_cache().get(_d) or {}
+        _verified = _detail.get("company_country")
+        if _verified in _CS_BY_NAME:
+            return _verified
     except Exception:
         pass
 
-    if _hit in (_CS_GLOBAL, _CS_PROVIDERS_GROUP):
+    # Legacy Global is a fallback, not a manual override.
+    if _hit == _CS_PROVIDERS_GROUP:
         return _hit
 
     _root = _cs_provider_root(_d)
@@ -16106,6 +16532,8 @@ def _cs_country_of(domain, mapping):
         return _reg_isp
     if _d in DOMAIN_COUNTRY_HINTS:
         return DOMAIN_COUNTRY_HINTS[_d]
+    # TLD hints are registration namespace only; retained for legacy sorter display,
+    # but resolver evidence never promotes them to verified company-country results.
     for _part in reversed(_d.split(".")):
         if _part in TLD_COUNTRY:
             return TLD_COUNTRY[_part]
@@ -16148,7 +16576,7 @@ def _cs_source_count(source):
 
 def _cs_rows(source, mapping, ver):
     _lines = _cs_source_lines(source)
-    _key = (source, len(_lines), int(ver), _input_owner)
+    _key = (source, len(_lines), int(ver), int(str_lit.session_state.get("cs_manual_override_ver") or 0), _input_owner)
     _cache = str_lit.session_state.get("_cs_rows_cache") or {}
     if _cache.get("key") == _key:
         return list(_cache.get("rows") or [])
@@ -16260,13 +16688,26 @@ if str_lit.session_state.get(_CS_OWNER_KEY) != _cs_owner:
                "cs_gr_wait_val", "cs_gr_wait_unit", "cs_gr_scheme",
                "cs_gr_cache_mode", "cs_gr_use_rdap", "cs_gr_use_ddg", "cs_gr_use_bing",
                "cs_gr_direct_fb", "cs_gr_ddg_mode", "cs_gr_ddg_max", "cs_gr_ddg_delay",
-               "cs_gr_flight_workers", "cs_gr_global_workers"):
+               "cs_gr_flight_workers", "cs_gr_global_workers",
+               "cs_manual_overrides", "cs_manual_override_ver", "cs_last_domain_intel"):
         str_lit.session_state.pop(_k, None)
     str_lit.session_state[_CS_OWNER_KEY] = _cs_owner
 if "cs_gr_settings" not in str_lit.session_state:
     str_lit.session_state["cs_gr_settings"] = _gr_normalize_cfg(_gr_load_saved_settings())
 if "cs_map" not in str_lit.session_state:
     str_lit.session_state["cs_map"] = _cs_load_map()
+if "cs_manual_overrides" not in str_lit.session_state:
+    _legacy_manual = _cs_load_manual_overrides()
+    # In the prior Block 087, automatic discovery and auto-assign never wrote Global
+    # into domain_countries.json; Global entries there came from an explicit user action.
+    for _legacy_dom, _legacy_country in (str_lit.session_state.get("cs_map") or {}).items():
+        if _legacy_country == _CS_GLOBAL:
+            _legacy_manual.setdefault(_gr_normalize_domain_input(_legacy_dom), _CS_GLOBAL)
+    str_lit.session_state["cs_manual_overrides"] = _legacy_manual
+    if _legacy_manual:
+        _cs_save_manual_overrides(_legacy_manual)
+if "cs_manual_override_ver" not in str_lit.session_state:
+    str_lit.session_state["cs_manual_override_ver"] = 0
 if "cs_map_ver" not in str_lit.session_state:
     str_lit.session_state["cs_map_ver"] = 0
 if not str_lit.session_state.get("_cs_sel_loaded"):
@@ -16442,18 +16883,27 @@ else:
             )
         with _gr_e3:
             _gr_use_ddg = str_lit.selectbox(
-                "DuckDuckGo", ["on", "off"],
-                index=0 if _cur_gr["use_ddg"] == "on" else 1,
+                "DuckDuckGo legacy test-flight", ["off", "on"],
+                index=0 if _cur_gr["use_ddg"] == "off" else 1,
                 key="cs_gr_use_ddg",
-                help="On: query cookie-warmed DuckDuckGo HTML/Lite fallback. Off: skip DuckDuckGo.",
+                help="Legacy proxy diagnostic only. The country resolver does not scrape DDG; curl_cffi is not required for Brave or Microsoft API calls.",
             )
         with _gr_e4:
             _gr_use_bing = str_lit.selectbox(
-                "Bing", ["on", "off"],
+                "Microsoft Web IQ API", ["on", "off"],
                 index=0 if _cur_gr["use_bing"] == "on" else 1,
                 key="cs_gr_use_bing",
-                help="On: query cookie-warmed Bing search fallback. Off: skip Bing.",
+                help="Uses Microsoft's supported Web IQ REST API. Add MICROSOFT_WEB_IQ_API_KEY to Streamlit Secrets. This is not the retired Bing Search API or Bing HTML scraping.",
             )
+        _gr_use_brave = str_lit.selectbox(
+            "Brave Search API", ["on", "off"],
+            index=0 if _cur_gr.get("use_brave", "on") == "on" else 1,
+            key="cs_gr_use_brave",
+            help="Uses Brave's official Web Search API with BRAVE_SEARCH_API_KEY from Streamlit Secrets.",
+        )
+        _brave_ready = bool(_gr_get_brave_api_key())
+        _ms_ready = bool(_gr_get_microsoft_web_iq_key())
+        str_lit.caption(f"API credentials: Brave {'configured' if _brave_ready else 'missing'} · Microsoft Web IQ {'configured' if _ms_ready else 'missing'}. Missing credentials cause a clear skip, not a crash.")
 
         _gr_f1, _gr_f2, _gr_f3 = str_lit.columns([0.48, 0.26, 0.26])
         with _gr_f1:
@@ -16512,6 +16962,7 @@ else:
             "use_rdap": str(_gr_use_rdap),
             "use_ddg": str(_gr_use_ddg),
             "use_bing": str(_gr_use_bing),
+            "use_brave": str(_gr_use_brave),
             "ddg_proxy_mode": str(_gr_ddg_mode),
             "ddg_flight_max_test": int(_gr_ddg_max),
             "ddg_flight_delay_sec": float(_gr_ddg_delay),
@@ -16717,8 +17168,9 @@ else:
                                "the rest stay under Global."):
             _m = dict(_cs_map)
             _added = 0
+            _manual_now = _cs_load_manual_overrides()
             for _dom in sorted({_r[1] for _r in _cs_all_rows}):
-                if _dom in _m:
+                if _dom in _manual_now or _dom in _m:
                     continue
                 _c = _cs_country_of(_dom, {})
                 if _c != _CS_GLOBAL:
@@ -16738,17 +17190,17 @@ else:
                                "already taught.")
             str_lit.rerun()
     with _cs_b4:
+        _manual_now = _cs_load_manual_overrides()
         _global_unmapped = sorted({
             _r[1] for _r in _cs_all_rows
             if _r[2] == _CS_GLOBAL and _cs_map.get(_r[1], _CS_GLOBAL) == _CS_GLOBAL
+            and _r[1] not in _manual_now
         })
         _active_gw = _cs_get_global_workers()
         if str_lit.button(
             f"🔍 Search {_CS_GLOBAL_FLAG} Global ({len(_global_unmapped)})",
             width="stretch",
-            help=f"Looks up up to {_CS_LOOKUP_CAP} unique unresolved Global domains "
-                 f"via live RDAP JSON, official-site address metadata/text, and optional Brave Search API. "
-                 "This lookup does not depend on the proxy test flight.",
+            help=f"Looks up up to {_CS_LOOKUP_CAP} unresolved domains using RDAP registrant data, official-site company evidence, Brave Search API and Microsoft's Web IQ API. Hosting IP country is reported separately. Search does not depend on proxy test flight.",
         ):
             if not _global_unmapped:
                 str_lit.session_state["_cs_flash"] = (
@@ -16774,10 +17226,11 @@ else:
                     workers=_batch_workers,
                     force_refresh=True,
                 )
+                _manual_after_search = _cs_load_manual_overrides()
                 for _dom, (_ctry, _) in zip(_batch, _results):
-                    _clean_dom = str(_dom or "").strip().lower()
-                    if _clean_dom.startswith("www."):
-                        _clean_dom = _clean_dom[4:]
+                    _clean_dom = _gr_normalize_domain_input(_dom)
+                    if _clean_dom in _manual_after_search:
+                        continue
                     if _ctry in _CS_BY_NAME:
                         _m[_clean_dom] = _ctry
                         if _run_cache_on:
@@ -16836,10 +17289,7 @@ else:
                         f"in the Inspector below and in the Engine Action Mode.")
 
 with str_lit.expander("🏷 Teach a domain its country", expanded=False):
-    str_lit.caption("The domain is matched exactly, lower-cased, and only for THIS "
-                    "user. A taught domain always wins over the provider set, "
-                    "regional/ISP map, hints and TLD, and both Global and Global "
-                    "providers are real answers, not blanks.")
+    str_lit.caption("Manual overrides are stored separately from automatic discoveries and always win, including an explicit Global assignment. Reset the override to resume automatic resolution.")
     _cs_t1, _cs_t2 = str_lit.columns([0.55, 0.45])
     with _cs_t1:
         _cs_teach_dom = str_lit.text_input("Domain (e.g. example.com)",
@@ -16858,6 +17308,7 @@ with str_lit.expander("🏷 Teach a domain its country", expanded=False):
                 str_lit.session_state["_cs_flash"] = (
                     "warning", "That is not a domain - it needs a dot and no spaces.")
             else:
+                _cs_set_manual_override(_dom, _cs_teach_ctry)
                 _m = dict(_cs_map)
                 _m[_dom] = _cs_teach_ctry
                 str_lit.session_state["cs_map"] = _m
@@ -16874,6 +17325,7 @@ with str_lit.expander("🏷 Teach a domain its country", expanded=False):
                                "Global."):
             _dom = str(_cs_teach_dom or "").lower().strip().lstrip("@")
             _m = dict(_cs_map)
+            _cs_remove_manual_override(_dom)
             if _dom in _m:
                 _m.pop(_dom, None)
                 str_lit.session_state["cs_map"] = _m
@@ -16960,15 +17412,43 @@ if _cs_map_on:
         with _cs_e2:
             str_lit.caption("")
             if str_lit.button("💾 Move it", width="stretch"):
-                _m = dict(_cs_map)
-                _m[str(_cs_edit_dom).lower()] = _cs_edit_ctry
-                str_lit.session_state["cs_map"] = _m
-                str_lit.session_state["cs_map_ver"] = _cs_ver + 1
-                _cs_save_map(_m)
-                str_lit.session_state["_cs_flash"] = (
-                    "success", f"Moved **{_cs_edit_dom}** to "
-                               f"**{_cs_flag(_cs_edit_ctry)} {_cs_edit_ctry}**.")
+                _dom_to_move = _gr_normalize_domain_input(_cs_edit_dom)
+                if not _cs_set_manual_override(_dom_to_move, _cs_edit_ctry):
+                    str_lit.session_state["_cs_flash"] = ("error", "Could not persist the manual override. Check the app's writable user-data storage.")
+                else:
+                    _m = dict(_cs_map)
+                    _m[_dom_to_move] = _cs_edit_ctry
+                    str_lit.session_state["cs_map"] = _m
+                    str_lit.session_state["cs_map_ver"] = _cs_ver + 1
+                    _cs_save_map(_m)
+                    str_lit.session_state["_cs_flash"] = (
+                        "success", f"Moved **{_dom_to_move}** to "
+                                   f"**{_cs_flag(_cs_edit_ctry)} {_cs_edit_ctry}**. Manual override saved separately and protected from automatic lookup.")
                 str_lit.rerun()
+            if _cs_edit_dom in _cs_load_manual_overrides():
+                if str_lit.button("↩️ Reset manual override", key="cs_reset_manual_override", width="stretch"):
+                    _cs_remove_manual_override(_cs_edit_dom)
+                    _m = dict(_cs_map)
+                    _m.pop(_gr_normalize_domain_input(_cs_edit_dom), None)
+                    str_lit.session_state["cs_map"] = _m
+                    str_lit.session_state["cs_map_ver"] = _cs_ver + 1
+                    _cs_save_map(_m)
+                    str_lit.session_state["_cs_flash"] = ("success", f"Manual override cleared for **{_cs_edit_dom}**. Automatic evidence will be used again.")
+                    str_lit.rerun()
+            if str_lit.button("🔎 Inspect country evidence", key="cs_inspect_country_evidence", width="stretch"):
+                _intel = resolve_global_domain_details(_cs_edit_dom, force_refresh=True)
+                str_lit.session_state["cs_last_domain_intel"] = _intel
+                str_lit.rerun()
+            _last_intel = str_lit.session_state.get("cs_last_domain_intel") or {}
+            if _last_intel.get("domain") == _gr_normalize_domain_input(_cs_edit_dom):
+                str_lit.markdown("**Country intelligence (separate dimensions)**")
+                _i1, _i2, _i3 = str_lit.columns(3)
+                _i1.metric("Company", _last_intel.get("company_country") or "Unverified")
+                _i2.metric("RDAP registrant", _last_intel.get("registrant_country") or "Hidden / unknown")
+                _i3.metric("Hosting", _last_intel.get("hosting_country") or "Unknown")
+                str_lit.caption(f"TLD namespace: {_last_intel.get('tld_namespace_country') or 'Generic / unknown'} · Confidence: {_last_intel.get('confidence', 'unknown')}")
+                with str_lit.expander("Evidence and trace", expanded=False):
+                    str_lit.json({"evidence": _last_intel.get("evidence", []), "trace": _last_intel.get("trace", [])})
     else:
         str_lit.caption("No domains in this source to move.")
 
