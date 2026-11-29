@@ -14134,6 +14134,39 @@ def run_ddg_proxy_test_flight(
     reports progress per proxy, records a full trace log, and persists results.
     """
     active_cfg = _gr_normalize_cfg(cfg or _gr_get_settings())
+
+    # This legacy DDG proxy diagnostic requires its optional browser transport.
+    # If absent, report "skipped" rather than falsely marking every proxy bad.
+    # The independent Global Country Resolver does not call this test flight.
+    if not (_HAS_CFFI and _cffi_requests is not None):
+        _now = datetime.now().strftime("%Y-%m-%d %H:%M:%S")
+        _trace = [
+            f"{datetime.now().strftime('%H:%M:%S')} SKIP  DDG Test Flight skipped: "
+            "optional curl_cffi transport is unavailable. No proxies were tested; "
+            "this is a dependency status, not a proxy failure.",
+            f"{datetime.now().strftime('%H:%M:%S')} INFO  Global Country Resolver "
+            "uses RDAP, official-site evidence, and optional Brave Search API independently.",
+        ]
+        _payload = {
+            "updated_at": _now,
+            "source_filter": active_cfg.get("proxy_sources", "all"),
+            "tested_count": 0,
+            "passed_count": 0,
+            "failed_count": 0,
+            "skipped_count": 1,
+            "status": "skipped",
+            "failure_summary": {},
+            "trace_log": _trace,
+            "passed": [],
+            "failed": [],
+            "results": [],
+        }
+        try:
+            _gr_save_ddg_flight(_payload)
+        except Exception:
+            pass
+        return _payload
+
     limit_n = max(1, min(200, int(max_candidates or active_cfg.get("ddg_flight_max_test") or 12)))
     pace_s = float(active_cfg.get("ddg_flight_delay_sec", 1.2) if delay_sec is None else delay_sec)
     worker_n = max(1, min(16, int(workers or active_cfg.get("ddg_flight_workers") or 1)))
@@ -14598,39 +14631,128 @@ def _gr_probe_site_direct(domain: str) -> Tuple[Optional[str], str]:
     return None, "SITE[" + ", ".join(notes) + "]"
 
 
+
+def _gr_get_brave_api_key() -> str:
+    """Read an optional Brave Search API key from Streamlit secrets or env."""
+    key = str(os.environ.get("BRAVE_SEARCH_API_KEY", "") or "").strip()
+    if key:
+        return key
+    try:
+        key = str(str_lit.secrets.get("BRAVE_SEARCH_API_KEY", "") or "").strip()
+    except Exception:
+        key = ""
+    return key
+
+
+def _gr_brave_search_country(query: str, domain: str = "") -> Tuple[Optional[str], str]:
+    """Use the official Brave Search API; no browser scraping or proxy dependency."""
+    api_key = _gr_get_brave_api_key()
+    if not api_key:
+        return None, "BRAVE_API:skipped(no BRAVE_SEARCH_API_KEY secret)"
+    endpoint = "https://api.search.brave.com/res/v1/web/search"
+    params = urllib.parse.urlencode({"q": query, "count": 8, "country": "ALL"})
+    req = urllib.request.Request(
+        endpoint + "?" + params,
+        headers={
+            "Accept": "application/json",
+            "X-Subscription-Token": api_key,
+            "User-Agent": "GlobalDomainCountryResolver/1.0",
+        },
+        method="GET",
+    )
+    try:
+        with urllib.request.urlopen(req, timeout=12) as response:
+            status = int(getattr(response, "status", 200))
+            body = response.read(1_000_000).decode("utf-8", "replace")
+        if status != 200:
+            return None, f"BRAVE_API:HTTP {status}"
+        payload = json.loads(body)
+        results = ((payload.get("web") or {}).get("results") or [])
+        if not isinstance(results, list):
+            return None, "BRAVE_API:invalid results"
+
+        domain_l = str(domain or "").lower()
+        evidence = []
+        for item in results[:8]:
+            if not isinstance(item, dict):
+                continue
+            title = str(item.get("title") or "")
+            desc = str(item.get("description") or "")
+            url = str(item.get("url") or "")
+            host = ""
+            try:
+                host = (urllib.parse.urlsplit(url).hostname or "").lower()
+            except Exception:
+                pass
+            text_blob = " ".join((title, desc, url))
+            country = _gr_extract_structured_country_from_html(desc)
+            if not country:
+                country = _gr_extract_country_from_text(text_blob)
+            if country:
+                # An official-domain result is strong evidence. A third-party
+                # result is accepted only when its text explicitly references
+                # the searched domain; the query itself is domain-anchored.
+                same_site = bool(
+                    domain_l and (host == domain_l or host.endswith("." + domain_l))
+                )
+                mentions_domain = bool(domain_l and domain_l in text_blob.lower())
+                evidence.append((country, same_site or mentions_domain, text_blob[:300]))
+
+        if not evidence:
+            return None, f"BRAVE_API:HTTP 200 ({len(results)} results, no country evidence)"
+
+        # Prefer a result hosted on the domain itself. Otherwise require two
+        # independent domain-anchored snippets agreeing on the same country.
+        for country, strong, _snippet in evidence:
+            if strong:
+                return country, f"BRAVE_API:matched({country}, domain-anchored)"
+        counts = {}
+        for country, _strong, _snippet in evidence:
+            counts[country] = counts.get(country, 0) + 1
+        ranked = sorted(counts.items(), key=lambda pair: pair[1], reverse=True)
+        if ranked and ranked[0][1] >= 2 and (len(ranked) == 1 or ranked[0][1] > ranked[1][1]):
+            return ranked[0][0], f"BRAVE_API:matched({ranked[0][0]}, corroborated)"
+        return None, "BRAVE_API:ambiguous country evidence"
+    except urllib.error.HTTPError as exc:
+        return None, f"BRAVE_API:HTTP {getattr(exc, 'code', 'error')}"
+    except urllib.error.URLError as exc:
+        return None, f"BRAVE_API:network error({type(exc.reason).__name__})"
+    except Exception as exc:
+        return None, f"BRAVE_API:error({type(exc).__name__})"
+
+
 def resolve_global_domain(
     domain: str,
     rdap_country: Optional[str] = None,
     force_refresh: bool = False,
 ) -> Tuple[str, str]:
-    """Resolve a domain/email to an organisation-country signal with bounded fallbacks.
+    """
+    Independent organisation-country resolver for an email/domain input.
 
-    Evidence order: explicit cache -> supplied/live RDAP -> official site structured
-    address/text -> a small set of independent search queries. Generic TLDs and
-    hosting/IP geography are never treated as the organisation's country.
+    Search transport is deliberately independent of the proxy/DDG test-flight
+    subsystem. Evidence order: valid cache, country-code TLD, supplied/live RDAP,
+    official-site structured address/text, then optional Brave Search API.
+    Generic TLDs and hosting/IP geography are never used as company-country proof.
     """
     clean_domain = _gr_normalize_domain_input(domain)
     if not clean_domain:
-        return "Global", f"MISS {str(domain or '')[:28]:<28} -> Global [INPUT:invalid domain/email]"
+        return "Global", f"MISS {str(domain or '')[:28]:<28} -> Global [INPUT:invalid email/domain/URL]"
 
     traces = []
     cfg = _gr_get_settings()
     cache_enabled = cfg.get("cache_mode", "on") == "on"
-    rdap_enabled = cfg.get("use_rdap", "on") == "on"
-    ddg_enabled = cfg.get("use_ddg", "on") == "on"
-    bing_enabled = cfg.get("use_bing", "on") == "on"
-
     cache = _gr_load_cache() if cache_enabled else {}
     prior_cached = cache.get(clean_domain) if cache_enabled else None
+
     if not cache_enabled:
         traces.append("CACHE:off")
     elif not force_refresh and prior_cached in _CS_BY_NAME:
         return prior_cached, f"HIT  {clean_domain:<28} -> {prior_cached} [CACHE]"
-    elif force_refresh and prior_cached:
+    elif force_refresh and prior_cached in _CS_BY_NAME:
         traces.append(f"CACHE:bypassed({prior_cached})")
 
-    # A country-code suffix is direct domain evidence (unlike generic .com/.net).
-    # This is deliberately not used for generic TLDs or for server/IP geography.
+    # Country-code TLDs are evidence about the domain registration namespace,
+    # not proof of the company's headquarters. Keep this result source-labelled.
     tld_country = None
     for suffix, suffix_country in sorted(_GR_CCTLD_TO_COUNTRY.items(), key=lambda x: -len(x[0])):
         if clean_domain.endswith(suffix) and suffix_country in _CS_BY_NAME:
@@ -14645,7 +14767,7 @@ def resolve_global_domain(
         if cache_enabled:
             cache[clean_domain] = tld_country
             _gr_save_cache(cache)
-        return tld_country, f"HIT  {clean_domain:<28} -> {tld_country} [TLD:country-code]"
+        return tld_country, f"HIT  {clean_domain:<28} -> {tld_country} [TLD:ccTLD namespace; not verified HQ]"
 
     supplied = _gr_country_from_code_or_name(rdap_country)
     if supplied:
@@ -14654,67 +14776,46 @@ def resolve_global_domain(
             _gr_save_cache(cache)
         return supplied, f"HIT  {clean_domain:<28} -> {supplied} [RDAP:provided]"
 
-    if rdap_enabled:
-        live_rdap_ctry, rdap_note = _gr_lookup_rdap_live(clean_domain)
+    if cfg.get("use_rdap", "on") == "on":
+        live_rdap, rdap_note = _gr_lookup_rdap_live(clean_domain)
         traces.append(rdap_note)
-        if live_rdap_ctry in _CS_BY_NAME:
+        if live_rdap in _CS_BY_NAME:
             if cache_enabled:
-                cache[clean_domain] = live_rdap_ctry
+                cache[clean_domain] = live_rdap
                 _gr_save_cache(cache)
-            return live_rdap_ctry, f"HIT  {clean_domain:<28} -> {live_rdap_ctry} [{' | '.join(traces)}]"
+            return live_rdap, f"HIT  {clean_domain:<28} -> {live_rdap} [{' | '.join(traces)}]"
     else:
         traces.append("RDAP:off")
 
-    # Direct website probe first: official structured company address is stronger
-    # than search snippets and does not depend on generic .com/.net TLDs.
-    country, site_note = _gr_probe_site_direct(clean_domain)
+    # The official-site probe uses ordinary HTTP(S) only for the target website;
+    # it does not require curl_cffi, DDG cookies, browser impersonation or proxies.
+    site_country, site_note = _gr_probe_site_direct(clean_domain)
     traces.append(site_note)
-    if country in _CS_BY_NAME:
+    if site_country in _CS_BY_NAME:
         if cache_enabled:
-            cache[clean_domain] = country
+            cache[clean_domain] = site_country
             _gr_save_cache(cache)
-        return country, f"HIT  {clean_domain:<28} -> {country} [{' | '.join(traces)}]"
-
-    # TLS SANs can expose a country-specific alias, but not hosting geography.
-    country, tls_note = _gr_check_tls_sans(clean_domain)
-    traces.append(tls_note)
-    if country in _CS_BY_NAME:
-        if cache_enabled:
-            cache[clean_domain] = country
-            _gr_save_cache(cache)
-        return country, f"HIT  {clean_domain:<28} -> {country} [{' | '.join(traces)}]"
+        return site_country, f"HIT  {clean_domain:<28} -> {site_country} [{' | '.join(traces)}]"
 
     labels = clean_domain.split(".")
     brand = labels[-2] if len(labels) >= 2 else labels[0]
-    queries = _gr_build_natural_queries(clean_domain, brand)
+    queries = (
+        f'"{clean_domain}" official company headquarters country',
+        f'"{clean_domain}" contact address registered office',
+        f'"{brand}" "{clean_domain}" company location',
+        f'site:{clean_domain} contact OR about OR address',
+    )
+    for idx, query in enumerate(queries, 1):
+        country, search_note = _gr_brave_search_country(query, domain=clean_domain)
+        traces.append(f"SEARCH{idx}:{search_note}")
+        if country in _CS_BY_NAME:
+            if cache_enabled:
+                cache[clean_domain] = country
+                _gr_save_cache(cache)
+            return country, f"HIT  {clean_domain:<28} -> {country} [{' | '.join(traces)}]"
 
-    # Run a maximum of three query variants per engine. This avoids an unbounded
-    # retry loop and reduces rate limiting while improving recall over random one-shot search.
-    if ddg_enabled:
-        for idx, query in enumerate(queries[:3], 1):
-            country, ddg_note = _gr_search_ddg_html(query, domain=clean_domain)
-            traces.append(f"DDG{idx}:{ddg_note}")
-            if country in _CS_BY_NAME:
-                if cache_enabled:
-                    cache[clean_domain] = country
-                    _gr_save_cache(cache)
-                return country, f"HIT  {clean_domain:<28} -> {country} [{' | '.join(traces)}]"
-    else:
-        traces.append("WEB(ddg):off")
-
-    if bing_enabled:
-        for idx, query in enumerate(queries[:3], 1):
-            country, bing_note = _gr_search_bing_html(query, domain=clean_domain)
-            traces.append(f"BING{idx}:{bing_note}")
-            if country in _CS_BY_NAME:
-                if cache_enabled:
-                    cache[clean_domain] = country
-                    _gr_save_cache(cache)
-                return country, f"HIT  {clean_domain:<28} -> {country} [{' | '.join(traces)}]"
-    else:
-        traces.append("WEB(bing):off")
-
-    # Preserve a known previous answer if refresh providers are temporarily down.
+    # Preserve a previously verified country when a temporary network failure
+    # occurs during a forced refresh. Do not preserve unverified "Global".
     if cache_enabled and prior_cached in _CS_BY_NAME:
         traces.append(f"CACHE:preserved({prior_cached})")
         return prior_cached, f"HIT  {clean_domain:<28} -> {prior_cached} [{' | '.join(traces)}]"
@@ -15981,18 +16082,21 @@ def _cs_country_of(domain, mapping):
     if not _d:
         return _CS_GLOBAL
 
-    # Explicit user teaching wins over automatic discovery, including an explicit Global.
+    # A manually taught country wins. A stale "Global" bucket is only a fallback:
+    # a verified country in the resolver cache must be allowed to update the map.
     _hit = (mapping or {}).get(_d)
-    if _hit in _CS_BY_NAME or _hit in (_CS_GLOBAL, _CS_PROVIDERS_GROUP):
+    if _hit in _CS_BY_NAME:
         return _hit
 
-    # Share the resolver's verified cache with the map; previously the map ignored it.
     try:
         _cache_hit = _gr_load_cache().get(_d)
         if _cache_hit in _CS_BY_NAME:
             return _cache_hit
     except Exception:
         pass
+
+    if _hit in (_CS_GLOBAL, _CS_PROVIDERS_GROUP):
+        return _hit
 
     _root = _cs_provider_root(_d)
     if _root in _CS_PROVIDERS:
@@ -16643,8 +16747,8 @@ else:
             f"🔍 Search {_CS_GLOBAL_FLAG} Global ({len(_global_unmapped)})",
             width="stretch",
             help=f"Looks up up to {_CS_LOOKUP_CAP} unique unresolved Global domains "
-                 f"via live RDAP JSON, TLS SANs, site root + /contact|/about|/imprint, "
-                 f"and cookie-warmed DDG HTML/Lite + Bing across {_active_gw} worker(s).",
+                 f"via live RDAP JSON, official-site address metadata/text, and optional Brave Search API. "
+                 "This lookup does not depend on the proxy test flight.",
         ):
             if not _global_unmapped:
                 str_lit.session_state["_cs_flash"] = (
@@ -16716,8 +16820,8 @@ else:
             _tl1, _tl2 = str_lit.columns([0.75, 0.25])
             with _tl1:
                 str_lit.caption(
-                    "Shows live RDAP JSON, TLS SAN, site root + /contact|/about|/imprint, "
-                    "and cookie-warmed DDG HTML/Lite + Bing status for every domain queried."
+                    "Shows RDAP, official-site evidence, and optional Brave Search API status. "
+                    "Search is independent of proxy test-flight availability."
                 )
             with _tl2:
                 if str_lit.button("🧹 Clear trace", key="cs_clear_trace", width="stretch"):
