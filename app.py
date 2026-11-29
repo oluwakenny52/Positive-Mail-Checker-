@@ -12744,12 +12744,22 @@ try:
 except Exception:
     mailsearch = None
 
+from collections import defaultdict, deque
+from datetime import datetime
+import glob
 import html as _html_mod
+import ipaddress
+import json
+import os
 import random
+import re
 import socket
 import ssl
+import threading
+import time
 import urllib.parse
 import urllib.request
+import warnings
 from concurrent.futures import ThreadPoolExecutor, as_completed
 from pathlib import Path
 from typing import Callable, Optional, Tuple
@@ -12949,7 +12959,7 @@ def _gr_get_ddg_passed_proxies() -> list:
         if u and u not in seen:
             seen.add(u)
             out.append(u)
-    return out
+    return _gr_sort_proxies_silently(out)
 
 
 def _gr_normalize_cfg(raw_cfg: Optional[dict]) -> dict:
@@ -13340,6 +13350,35 @@ def _gr_mask_proxy_url(proxy_url: Optional[str]) -> str:
     return re.sub(r"^([a-zA-Z0-9+.-]+://)?[^/@]+@", r"\1***@", u)
 
 
+def _gr_ip_port_sort_key(proxy_url: str):
+    """Sort numerically by IPv4/IPv6 integer value, then by integer port."""
+    raw = str(proxy_url or "").strip()
+    body = raw.split("://", 1)[1] if "://" in raw else raw
+    if "@" in body:
+        body = body.rsplit("@", 1)[1]
+    if body.startswith("[") and "]:" in body:
+        host, port_str = body[1:].split("]:", 1)
+    elif ":" in body:
+        host, port_str = body.rsplit(":", 1)
+    else:
+        host, port_str = body, "0"
+    try:
+        port = int(port_str)
+    except ValueError:
+        port = 0
+    try:
+        ip_obj = ipaddress.ip_address(host)
+        return (0, ip_obj.version, int(ip_obj), port, raw)
+    except ValueError:
+        return (1, 0, 0, port, host, raw)
+
+
+def _gr_sort_proxies_silently(proxies: list) -> list:
+    """Silently deduplicates and sorts proxy URLs numerically by IP and port."""
+    deduped = list(dict.fromkeys(p for p in (proxies or []) if p))
+    return sorted(deduped, key=_gr_ip_port_sort_key)
+
+
 def _gr_matches_proxy_source(raw_entry: str, source_filter: str) -> bool:
     src = (source_filter or "all").strip().lower()
     if src in {"", "all"}:
@@ -13429,7 +13468,7 @@ def _gr_collect_proxy_candidates(
                 if len(candidates) >= target_n:
                     break
 
-    return candidates[:target_n]
+    return _gr_sort_proxies_silently(candidates[:target_n])
 
 
 def _gr_pick_proxy_for_attempt(
@@ -13441,7 +13480,7 @@ def _gr_pick_proxy_for_attempt(
 ) -> Tuple[Optional[str], bool, str]:
     """
     Selects next proxy using optional DDG test-flight pool + sticky preference ->
-    non-skipped eligible -> timed reuse.
+    non-skipped eligible -> timed reuse, keeping candidates in numeric IP+port order.
     Returns: (proxy_url_or_None, reused_from_skip, note)
     """
     if not globals().get("use_proxy"):
@@ -13454,7 +13493,7 @@ def _gr_pick_proxy_for_attempt(
     )
     pref_norm = []
     seen_pref = set()
-    for p in (preferred_list or []):
+    for p in _gr_sort_proxies_silently(preferred_list or []):
         np = _gr_normalize_proxy_url(p, default_scheme="http")
         if np and _gr_matches_proxy_source(np, cfg["proxy_sources"]) and np not in seen_pref:
             seen_pref.add(np)
@@ -13495,10 +13534,9 @@ def _gr_pick_proxy_for_attempt(
         if _GR_STICKY_PROXY and _GR_STICKY_PROXY in eligible:
             return _GR_STICKY_PROXY, False, f"sticky{flight_tag}"
         if eligible:
-            chosen = eligible[0] if (pref_norm and eligible[0] in seen_pref) else random.choice(eligible)
-            return chosen, False, f"pool({len(eligible)} alive){flight_tag}"
+            return eligible[0], False, f"pool({len(eligible)} alive){flight_tag}"
         if cooldown_ready:
-            chosen = random.choice(cooldown_ready)
+            chosen = cooldown_ready[0]
             _GR_SKIPPED_IPS.pop(chosen, None)
             _GR_IP_FAIL_COUNTS[chosen] = 0
             return chosen, True, f"reused after {cfg['reuse_wait_value']:g}{cfg['reuse_wait_unit']}{flight_tag}"
@@ -13962,24 +14000,27 @@ def run_ddg_proxy_test_flight(
     progress_cb: Optional[Callable[[int, int, dict, int, int], None]] = None,
 ) -> dict:
     """
-    Runs a paced DDG test flight across up to `max_candidates` matching proxies using
-    `workers` threads, reports progress per proxy, records a full trace log, and persists results.
+    Silently sorts matching proxy candidates numerically by IP + port, runs a paced DDG
+    test flight top-to-bottom across up to `max_candidates` proxies using `workers` threads,
+    reports progress per proxy, records a full trace log, and persists results.
     """
     active_cfg = _gr_normalize_cfg(cfg or _gr_get_settings())
     limit_n = max(1, min(200, int(max_candidates or active_cfg.get("ddg_flight_max_test") or 12)))
     pace_s = float(active_cfg.get("ddg_flight_delay_sec", 1.2) if delay_sec is None else delay_sec)
     worker_n = max(1, min(16, int(workers or active_cfg.get("ddg_flight_workers") or 1)))
-    candidates = _gr_collect_proxy_candidates(
-        domain="",
-        source_filter=active_cfg["proxy_sources"],
-        default_scheme="http",
-        max_candidates=limit_n,
+    candidates = _gr_sort_proxies_silently(
+        _gr_collect_proxy_candidates(
+            domain="",
+            source_filter=active_cfg["proxy_sources"],
+            default_scheme="http",
+            max_candidates=limit_n,
+        )
     )
 
     results = []
     trace_log = [
         f"{datetime.now().strftime('%H:%M:%S')} START Flight started: "
-        f"collected={len(candidates)}/{limit_n} proxy(ies), workers={worker_n}, "
+        f"collected={len(candidates)}/{limit_n} proxy(ies) [sorted IP:port], workers={worker_n}, "
         f"source='{active_cfg['proxy_sources']}', pace={pace_s:g}s, cffi={_HAS_CFFI}"
     ]
     passed_so_far = 0
@@ -14054,7 +14095,7 @@ def run_ddg_proxy_test_flight(
 
     passed_sorted = sorted(
         [r for r in results if r.get("passed")],
-        key=lambda r: (int(r.get("ms") or 999999), -int(r.get("results_count") or 0)),
+        key=lambda r: _gr_ip_port_sort_key(r.get("proxy_url") or ""),
     )
     failed_items = [r for r in results if not r.get("passed")]
     failure_summary = {}
@@ -16260,7 +16301,7 @@ else:
             _fl_workers_n = int(_gr_flight_workers)
             _fl_bar = str_lit.progress(
                 0.0,
-                text=f"0/{_fl_target_n} - collecting & testing proxies ({_fl_workers_n} worker(s)) on DDG HTML/Lite...",
+                text=f"0/{_fl_target_n} - sorting, collecting & testing proxies ({_fl_workers_n} worker(s)) on DDG HTML/Lite...",
             )
             _fl_t0 = time.time()
 
