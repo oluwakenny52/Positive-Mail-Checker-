@@ -12779,6 +12779,11 @@ _GR_DDG_COOLDOWN_UNTIL = 0.0
 _GR_DDG_COOLDOWN_SECS = 45.0
 
 _GR_PROXY_LOCK = threading.Lock()
+_GR_SESSION_LOCK = threading.Lock()
+_GR_PROXY_SESSIONS = {}
+_GR_WARMED_ENDPOINTS = set()
+_GR_MAX_SESSIONS = 96
+
 _GR_IP_FAIL_COUNTS = {}
 _GR_SKIPPED_IPS = {}
 _GR_STICKY_PROXY = None
@@ -12803,11 +12808,14 @@ _GR_DEFAULT_SETTINGS = {
     "default_scheme": "http",
     "direct_fallback": True,
     "cache_mode": "on",
+    "use_rdap": "on",
     "use_ddg": "on",
     "use_bing": "on",
     "ddg_proxy_mode": "prefer_test_flight",
     "ddg_flight_max_test": 12,
     "ddg_flight_delay_sec": 1.2,
+    "ddg_flight_workers": 1,
+    "global_search_workers": 3,
 }
 
 _GR_CCTLD_TO_COUNTRY = {
@@ -12850,6 +12858,14 @@ _GR_TEXT_SIGNALS = [
     (r"\b(?:dubai|abu dhabi|united arab emirates|uae|\+971[\s\-]?\d{1,3})\b", "United Arab Emirates"),
     (r"\b(?:johannesburg|cape town|pretoria|durban|south africa|\+27[\s\-]?\d{2,3})\b", "South Africa"),
 ]
+
+_GR_QUERY_TEMPLATES = (
+    '"{domain}" "{brand}" headquarters OR country',
+    '"{domain}" contact address country',
+    '"{brand}" "{domain}" office location',
+    '"{domain}" registered office OR address',
+    'site:{domain} contact OR about OR address',
+)
 
 
 def _gr_settings_path() -> Path:
@@ -12955,6 +12971,7 @@ def _gr_normalize_cfg(raw_cfg: Optional[dict]) -> dict:
     cfg["default_scheme"] = "http"
     cfg["direct_fallback"] = bool(cfg.get("direct_fallback", True))
     cfg["cache_mode"] = "off" if str(cfg.get("cache_mode") or "on").strip().lower() == "off" else "on"
+    cfg["use_rdap"] = "off" if str(cfg.get("use_rdap") or "on").strip().lower() == "off" else "on"
     cfg["use_ddg"] = "off" if str(cfg.get("use_ddg") or "on").strip().lower() == "off" else "on"
     cfg["use_bing"] = "off" if str(cfg.get("use_bing") or "on").strip().lower() == "off" else "on"
     ddg_mode = str(cfg.get("ddg_proxy_mode") or "prefer_test_flight").strip().lower()
@@ -12964,6 +12981,8 @@ def _gr_normalize_cfg(raw_cfg: Optional[dict]) -> dict:
         cfg["ddg_flight_delay_sec"] = max(0.0, min(10.0, float(cfg.get("ddg_flight_delay_sec", 1.2))))
     except Exception:
         cfg["ddg_flight_delay_sec"] = 1.2
+    cfg["ddg_flight_workers"] = max(1, min(16, int(cfg.get("ddg_flight_workers") or 1)))
+    cfg["global_search_workers"] = max(1, min(16, int(cfg.get("global_search_workers") or 3)))
     return cfg
 
 
@@ -13002,10 +13021,104 @@ def _gr_get_settings() -> dict:
     return _gr_normalize_cfg(raw)
 
 
+def _gr_reset_proxy_sessions() -> None:
+    """Closes and clears all per-proxy curl_cffi sessions so IP state never leaks across runs."""
+    with _GR_SESSION_LOCK:
+        for _, sess in list(_GR_PROXY_SESSIONS.items()):
+            try:
+                sess.close()
+            except Exception:
+                pass
+        _GR_PROXY_SESSIONS.clear()
+        _GR_WARMED_ENDPOINTS.clear()
+
+
+def _gr_drop_proxy_session(proxy_url: Optional[str]) -> None:
+    key = str(proxy_url or "__direct__")
+    with _GR_SESSION_LOCK:
+        sess = _GR_PROXY_SESSIONS.pop(key, None)
+        if sess is not None:
+            try:
+                sess.close()
+            except Exception:
+                pass
+        for ep in [k for k in _GR_WARMED_ENDPOINTS if k[0] == key]:
+            _GR_WARMED_ENDPOINTS.discard(ep)
+
+
+def _gr_get_cffi_session(proxy_url: Optional[str]):
+    """
+    Returns a dedicated curl_cffi.Session(impersonate='chrome') bound strictly to one proxy IP.
+    Never shares cookies or TLS state across different proxies.
+    """
+    if not (_HAS_CFFI and _cffi_requests is not None):
+        return None
+    key = str(proxy_url or "__direct__")
+    with _GR_SESSION_LOCK:
+        sess = _GR_PROXY_SESSIONS.get(key)
+        if sess is not None:
+            return sess
+        if len(_GR_PROXY_SESSIONS) >= _GR_MAX_SESSIONS:
+            oldest_key = next(iter(_GR_PROXY_SESSIONS))
+            old_sess = _GR_PROXY_SESSIONS.pop(oldest_key, None)
+            if old_sess is not None:
+                try:
+                    old_sess.close()
+                except Exception:
+                    pass
+            for ep in [k for k in _GR_WARMED_ENDPOINTS if k[0] == oldest_key]:
+                _GR_WARMED_ENDPOINTS.discard(ep)
+        sess = _cffi_requests.Session(impersonate="chrome")
+        if proxy_url:
+            sess.proxies = {"http": proxy_url, "https": proxy_url}
+        _GR_PROXY_SESSIONS[key] = sess
+        return sess
+
+
+def _gr_warmup_session_endpoint(sess, proxy_url: Optional[str], endpoint_tag: str, timeout: float = 7.0) -> None:
+    """
+    Performs a one-time GET warm-up per (proxy, search_endpoint) so cookies and Sec-Fetch
+    session state match a real browser before sending a POST search query.
+    """
+    if sess is None:
+        return
+    key = (str(proxy_url or "__direct__"), endpoint_tag)
+    with _GR_SESSION_LOCK:
+        if key in _GR_WARMED_ENDPOINTS:
+            return
+        _GR_WARMED_ENDPOINTS.add(key)
+
+    warm_targets = {
+        "ddg_html": ("https://html.duckduckgo.com/", "https://duckduckgo.com/"),
+        "ddg_lite": ("https://lite.duckduckgo.com/lite/", "https://duckduckgo.com/"),
+        "bing": ("https://www.bing.com/", None),
+    }
+    target = warm_targets.get(endpoint_tag)
+    if not target:
+        return
+    warm_url, ref_url = target
+    hdrs = {
+        "Sec-Fetch-Dest": "document",
+        "Sec-Fetch-Mode": "navigate",
+        "Sec-Fetch-Site": "same-site" if ref_url else "none",
+        "Sec-Fetch-User": "?1",
+        "Upgrade-Insecure-Requests": "1",
+    }
+    if ref_url:
+        hdrs["Referer"] = ref_url
+    try:
+        sess.get(warm_url, headers=hdrs, timeout=timeout, allow_redirects=True)
+        time.sleep(random.uniform(0.25, 0.65))
+    except Exception:
+        with _GR_SESSION_LOCK:
+            _GR_WARMED_ENDPOINTS.discard(key)
+
+
 def gr_begin_run(run_id: Optional[str] = None) -> dict:
-    """Resets per-run proxy failure counts and skip list at the start of a Global search batch."""
+    """Resets per-run proxy failure counts, skip list, and per-proxy sessions at the start of a Global search batch."""
     global _GR_IP_FAIL_COUNTS, _GR_SKIPPED_IPS, _GR_STICKY_PROXY, _GR_ACTIVE_RUN_ID
     snap = _gr_snapshot_settings()
+    _gr_reset_proxy_sessions()
     with _GR_PROXY_LOCK:
         _GR_IP_FAIL_COUNTS = {}
         _GR_SKIPPED_IPS = {}
@@ -13073,6 +13186,116 @@ def _gr_extract_country_from_text(text: str) -> Optional[str]:
     if re.search(r"\b(?:EC1|EC2|EC3|EC4|WC1|WC2|SW1|SE1|W1|NW1|N1|E1|M1|B1|LS1|G1|EH1)\d?[A-Z]?\s*\d[A-Z]{2}\b", raw):
         return "United Kingdom"
     return None
+
+
+def _gr_country_from_code_or_name(raw_val: Optional[str]) -> Optional[str]:
+    val = str(raw_val or "").strip()
+    if not val:
+        return None
+    up = val.upper()
+    if up in ("UK", "GREAT BRITAIN"):
+        return "United Kingdom"
+    if up in ("USA", "U.S.A.", "U.S."):
+        return "United States"
+    if up in _CS_BY_CODE:
+        return _CS_BY_CODE[up]
+    for name in _CS_BY_NAME:
+        if name.lower() == val.lower():
+            return name
+    return None
+
+
+def _gr_extract_country_from_vcard(vcard_node) -> Optional[str]:
+    if not isinstance(vcard_node, list) or len(vcard_node) < 2:
+        return None
+    entries = vcard_node[1]
+    if not isinstance(entries, list):
+        return None
+    for prop in entries:
+        if not isinstance(prop, list) or len(prop) < 4:
+            continue
+        pname = str(prop[0] or "").lower()
+        params = prop[1] if isinstance(prop[1], dict) else {}
+        val = prop[3]
+        if pname == "adr":
+            cc = params.get("cc")
+            hit = _gr_country_from_code_or_name(cc)
+            if hit:
+                return hit
+            if isinstance(val, list) and val:
+                hit = _gr_country_from_code_or_name(val[-1]) or _gr_extract_country_from_text(" ".join(str(x) for x in val))
+                if hit:
+                    return hit
+            elif isinstance(val, str):
+                hit = _gr_extract_country_from_text(val)
+                if hit:
+                    return hit
+        elif pname in ("tel", "label") and isinstance(val, str):
+            hit = _gr_extract_country_from_text(val)
+            if hit:
+                return hit
+    return None
+
+
+def _gr_walk_rdap_entities(entities: list) -> Optional[str]:
+    if not isinstance(entities, list):
+        return None
+    prioritized = []
+    fallback = []
+    for ent in entities:
+        if not isinstance(ent, dict):
+            continue
+        roles = [str(r).lower() for r in (ent.get("roles") or [])]
+        if any(r in roles for r in ("registrant", "administrative", "technical", "billing")):
+            prioritized.append(ent)
+        else:
+            fallback.append(ent)
+    for ent in prioritized + fallback:
+        hit = _gr_extract_country_from_vcard(ent.get("vcardArray"))
+        if hit:
+            return hit
+        nested = _gr_walk_rdap_entities(ent.get("entities") or [])
+        if nested:
+            return nested
+    return None
+
+
+def _gr_lookup_rdap_live(domain: str, timeout: float = 6.5) -> Tuple[Optional[str], str]:
+    """
+    Free zero-scrape JSON lookup via rdap.org/domain/{domain}.
+    Extracts registrant/entity country codes from RDAP vCard structures.
+    """
+    url = f"https://rdap.org/domain/{urllib.parse.quote(domain)}"
+    try:
+        resp = _gr_single_http_call(
+            "GET",
+            url,
+            extra_headers={"Accept": "application/rdap+json, application/json"},
+            timeout=timeout,
+            proxy_url=None,
+            is_search_engine=False,
+        )
+        code, body = _gr_extract_resp_code_and_body(resp, max_bytes=131072)
+        if code != 200 or not body:
+            return None, f"RDAP:HTTP {code}"
+        payload = json.loads(body)
+        if not isinstance(payload, dict):
+            return None, "RDAP:invalid json"
+
+        hit = _gr_country_from_code_or_name(payload.get("country"))
+        if hit:
+            return hit, f"RDAP:matched({hit})"
+
+        hit = _gr_walk_rdap_entities(payload.get("entities") or [])
+        if hit:
+            return hit, f"RDAP:matched({hit})"
+
+        return None, "RDAP:no country"
+    except Exception as exc:
+        err_code = getattr(exc, "code", None)
+        if err_code is not None:
+            return None, f"RDAP:HTTP {err_code}"
+        return None, f"RDAP:ERR {type(exc).__name__}"
 
 
 def _gr_check_tls_sans(domain: str, timeout: float = 4.0) -> Tuple[Optional[str], str]:
@@ -13301,6 +13524,7 @@ def _gr_record_proxy_outcome(proxy_url: Optional[str], succeeded: bool, cfg: dic
             _GR_STICKY_PROXY = None
         if fails >= max_fails:
             _GR_SKIPPED_IPS[proxy_url] = time.monotonic()
+            _gr_drop_proxy_session(proxy_url)
             reuse_note = (
                 f"reuse in {cfg['reuse_wait_value']:g}{cfg['reuse_wait_unit']}"
                 if cfg["reuse_skipped"] == "on"
@@ -13318,37 +13542,49 @@ def _gr_single_http_call(
     extra_headers: dict = None,
     timeout: float = 8.0,
     proxy_url: Optional[str] = None,
+    warmup_tag: Optional[str] = None,
+    is_search_engine: bool = False,
 ):
+    """
+    Zero-leak HTTP transport:
+    - Uses per-proxy curl_cffi.Session(impersonate='chrome') so TLS JA4, HTTP/2 SETTINGS,
+      User-Agent, and Sec-CH-UA client hints are 100% consistent (no manual User-Agent override).
+    - Performs one-time GET cookie warm-up per (proxy, search_endpoint) before search POSTs.
+    - Blocks urllib fallback on search engines so Python's stdlib TLS fingerprint is never leaked.
+    """
     verb = str(method or "GET").upper()
     headers = {
-        "User-Agent": (
-            "Mozilla/5.0 (Windows NT 10.0; Win64; x64) "
-            "AppleWebKit/537.36 (KHTML, like Gecko) Chrome/131.0.0.0 Safari/537.36"
-        ),
         "Accept": "text/html,application/xhtml+xml,application/xml;q=0.9,image/avif,image/webp,*/*;q=0.8",
         "Accept-Language": "en-US,en;q=0.9",
-        "DNT": "1",
-        "Connection": "keep-alive",
     }
     if extra_headers:
-        headers.update(extra_headers)
+        for hk, hv in extra_headers.items():
+            if _HAS_CFFI and str(hk).lower() in ("user-agent", "sec-ch-ua", "sec-ch-ua-mobile", "sec-ch-ua-platform"):
+                continue
+            headers[hk] = hv
 
     if _HAS_CFFI and _cffi_requests is not None:
+        sess = _gr_get_cffi_session(proxy_url)
+        if warmup_tag:
+            _gr_warmup_session_endpoint(sess, proxy_url, warmup_tag, timeout=min(7.0, timeout))
         kwargs = {
             "params": params,
             "headers": headers,
-            "impersonate": "chrome",
             "timeout": timeout,
             "allow_redirects": True,
         }
         if verb == "POST":
             kwargs["data"] = data or {}
-        if proxy_url:
-            kwargs["proxies"] = {"http": proxy_url, "https": proxy_url}
-        if verb == "POST":
-            return _cffi_requests.post(url, **kwargs)
-        return _cffi_requests.get(url, **kwargs)
+            return sess.post(url, **kwargs)
+        return sess.get(url, **kwargs)
 
+    if is_search_engine:
+        raise RuntimeError("curl_cffi required for search engines (urllib blocked to prevent TLS leak)")
+
+    headers["User-Agent"] = (
+        "Mozilla/5.0 (Windows NT 10.0; Win64; x64) "
+        "AppleWebKit/537.36 (KHTML, like Gecko) Chrome/136.0.0.0 Safari/537.36"
+    )
     target_url = f"{url}?{urllib.parse.urlencode(params)}" if params else url
     encoded_body = None
     if verb == "POST":
@@ -13377,6 +13613,8 @@ def _gr_http_request(
     preferred_proxies: Optional[list] = None,
     strict_preferred: bool = False,
     allow_direct_override: Optional[bool] = None,
+    warmup_tag: Optional[str] = None,
+    is_search_engine: bool = False,
 ):
     """
     Executes an HTTP request using up to `proxy_tries` proxy attempts with fail-counting,
@@ -13410,10 +13648,12 @@ def _gr_http_request(
                     extra_headers=extra_headers,
                     timeout=timeout,
                     proxy_url=px_url,
+                    warmup_tag=warmup_tag,
+                    is_search_engine=is_search_engine,
                 )
                 code, _ = _gr_extract_resp_code_and_body(resp, max_bytes=1024)
                 if code in fail_on_codes or code >= 500:
-                    if not (is_site_probe and code in (401, 403)):
+                    if not (is_site_probe and code in (401, 403, 404)):
                         _gr_record_proxy_outcome(px_url, succeeded=False, cfg=cfg)
                     last_exc = RuntimeError(f"HTTP {code} ({_gr_mask_proxy_url(px_url)})")
                     continue
@@ -13423,7 +13663,7 @@ def _gr_http_request(
                 err_code = getattr(exc, "code", None)
                 detail = f"HTTP {err_code}" if err_code is not None else f"{type(exc).__name__}: {str(exc)[:60]}"
                 last_exc = RuntimeError(f"{detail} ({_gr_mask_proxy_url(px_url)})")
-                if not (is_site_probe and err_code in (401, 403)):
+                if not (is_site_probe and err_code in (401, 403, 404)):
                     _gr_record_proxy_outcome(px_url, succeeded=False, cfg=cfg)
 
         if not direct_ok:
@@ -13439,6 +13679,8 @@ def _gr_http_request(
         extra_headers=extra_headers,
         timeout=timeout,
         proxy_url=None,
+        warmup_tag=warmup_tag,
+        is_search_engine=is_search_engine,
     )
 
 
@@ -13449,6 +13691,8 @@ def _gr_http_get(
     timeout: float = 8.0,
     domain: str = "",
     is_site_probe: bool = False,
+    warmup_tag: Optional[str] = None,
+    is_search_engine: bool = False,
 ):
     return _gr_http_request(
         "GET",
@@ -13458,6 +13702,8 @@ def _gr_http_get(
         timeout=timeout,
         domain=domain,
         is_site_probe=is_site_probe,
+        warmup_tag=warmup_tag,
+        is_search_engine=is_search_engine,
     )
 
 
@@ -13590,7 +13836,7 @@ def _gr_probe_single_proxy_ddg(
 ) -> dict:
     """
     Test-flight check for a single proxy against DDG HTML, falling back to DDG Lite.
-    Returns dict with proxy details and per-probe trace lines.
+    Warms up the per-proxy session with a real GET before POSTing.
     """
     t0 = time.perf_counter()
     masked = _gr_mask_proxy_url(proxy_url)
@@ -13613,6 +13859,8 @@ def _gr_probe_single_proxy_ddg(
             extra_headers=ddg_headers,
             timeout=timeout,
             proxy_url=proxy_url,
+            warmup_tag="ddg_html",
+            is_search_engine=True,
         )
         code, body = _gr_extract_resp_code_and_body(resp, max_bytes=262144)
         ms = round((time.perf_counter() - t0) * 1000)
@@ -13640,10 +13888,15 @@ def _gr_probe_single_proxy_ddg(
             extra_headers={
                 "Origin": "https://lite.duckduckgo.com",
                 "Referer": "https://lite.duckduckgo.com/lite/",
+                "Sec-Fetch-Dest": "document",
+                "Sec-Fetch-Mode": "navigate",
+                "Sec-Fetch-Site": "same-origin",
                 "Upgrade-Insecure-Requests": "1",
             },
             timeout=timeout,
             proxy_url=proxy_url,
+            warmup_tag="ddg_lite",
+            is_search_engine=True,
         )
         l_code, l_body = _gr_extract_resp_code_and_body(lite_resp, max_bytes=262144)
         l_ms = round((time.perf_counter() - lite_t0) * 1000)
@@ -13705,15 +13958,17 @@ def run_ddg_proxy_test_flight(
     cfg: Optional[dict] = None,
     max_candidates: Optional[int] = None,
     delay_sec: Optional[float] = None,
+    workers: Optional[int] = None,
     progress_cb: Optional[Callable[[int, int, dict, int, int], None]] = None,
 ) -> dict:
     """
-    Runs a sequential paced DDG test flight across up to `max_candidates` matching proxies,
-    reports progress per proxy, records a full trace log, and persists results.
+    Runs a paced DDG test flight across up to `max_candidates` matching proxies using
+    `workers` threads, reports progress per proxy, records a full trace log, and persists results.
     """
     active_cfg = _gr_normalize_cfg(cfg or _gr_get_settings())
     limit_n = max(1, min(200, int(max_candidates or active_cfg.get("ddg_flight_max_test") or 12)))
     pace_s = float(active_cfg.get("ddg_flight_delay_sec", 1.2) if delay_sec is None else delay_sec)
+    worker_n = max(1, min(16, int(workers or active_cfg.get("ddg_flight_workers") or 1)))
     candidates = _gr_collect_proxy_candidates(
         domain="",
         source_filter=active_cfg["proxy_sources"],
@@ -13724,30 +13979,78 @@ def run_ddg_proxy_test_flight(
     results = []
     trace_log = [
         f"{datetime.now().strftime('%H:%M:%S')} START Flight started: "
-        f"collected={len(candidates)}/{limit_n} proxy(ies), "
-        f"source='{active_cfg['proxy_sources']}', pace={pace_s:g}s"
+        f"collected={len(candidates)}/{limit_n} proxy(ies), workers={worker_n}, "
+        f"source='{active_cfg['proxy_sources']}', pace={pace_s:g}s, cffi={_HAS_CFFI}"
     ]
     passed_so_far = 0
     failed_so_far = 0
 
-    for idx, px in enumerate(candidates, start=1):
-        res = _gr_probe_single_proxy_ddg(px)
-        results.append(res)
-        if res.get("passed"):
-            passed_so_far += 1
-        else:
-            failed_so_far += 1
-        for tl in (res.get("trace_lines") or []):
-            trace_log.append(tl)
+    if not candidates:
+        results = []
+    elif worker_n <= 1 or len(candidates) == 1:
+        for idx, px in enumerate(candidates, start=1):
+            res = _gr_probe_single_proxy_ddg(px)
+            results.append(res)
+            if res.get("passed"):
+                passed_so_far += 1
+            else:
+                failed_so_far += 1
+            for tl in (res.get("trace_lines") or []):
+                trace_log.append(tl)
 
-        if callable(progress_cb):
-            try:
-                progress_cb(idx, len(candidates), res, passed_so_far, failed_so_far)
-            except Exception:
-                pass
+            if callable(progress_cb):
+                try:
+                    progress_cb(idx, len(candidates), res, passed_so_far, failed_so_far)
+                except Exception:
+                    pass
 
-        if pace_s > 0 and idx < len(candidates):
-            time.sleep(pace_s)
+            if pace_s > 0 and idx < len(candidates):
+                time.sleep(pace_s * random.uniform(0.85, 1.35))
+    else:
+        pool_n = min(worker_n, len(candidates))
+        ordered_results = [None] * len(candidates)
+        prog_lock = threading.Lock()
+        done_count = 0
+
+        def _fl_job(i_zero, px_url):
+            if pace_s > 0 and i_zero > 0:
+                time.sleep(min(4.0, (i_zero % pool_n) * pace_s * random.uniform(0.6, 1.1)))
+            return i_zero, _gr_probe_single_proxy_ddg(px_url)
+
+        with ThreadPoolExecutor(max_workers=pool_n, thread_name_prefix="ddg-flight") as _ex:
+            futs = [_ex.submit(_fl_job, i, px) for i, px in enumerate(candidates)]
+            for fut in as_completed(futs):
+                try:
+                    i_zero, res = fut.result()
+                except Exception as exc:
+                    i_zero = 0
+                    res = {
+                        "proxy_url": "",
+                        "masked": "worker",
+                        "passed": False,
+                        "status": None,
+                        "results_count": 0,
+                        "ms": 0,
+                        "reason": f"Worker error: {type(exc).__name__}",
+                        "failure_category": f"Worker Error ({type(exc).__name__})",
+                        "trace_lines": [f"{datetime.now().strftime('%H:%M:%S')} ERR   worker -> {type(exc).__name__}"],
+                    }
+                with prog_lock:
+                    ordered_results[i_zero] = res
+                    done_count += 1
+                    if res.get("passed"):
+                        passed_so_far += 1
+                    else:
+                        failed_so_far += 1
+                    for tl in (res.get("trace_lines") or []):
+                        trace_log.append(tl)
+                    if callable(progress_cb):
+                        try:
+                            progress_cb(done_count, len(candidates), res, passed_so_far, failed_so_far)
+                        except Exception:
+                            pass
+
+        results = [r for r in ordered_results if r is not None]
 
     passed_sorted = sorted(
         [r for r in results if r.get("passed")],
@@ -13808,7 +14111,7 @@ def _gr_pace_ddg_locked() -> Tuple[bool, str]:
             rem = int(round(_GR_DDG_COOLDOWN_UNTIL - now))
             return False, f"SKIP cooldown ({rem}s left after 202s)"
         elapsed = now - _GR_LAST_DDG_CALL
-        min_gap = random.uniform(1.6, 2.8)
+        min_gap = random.uniform(2.5, 5.2)
         if elapsed < min_gap:
             time.sleep(min_gap - elapsed)
         _GR_LAST_DDG_CALL = time.time()
@@ -13847,8 +14150,13 @@ def _gr_ddg_proxy_kwargs(cfg: dict) -> dict:
     }
 
 
+def _gr_build_natural_query(clean_domain: str, brand: str) -> str:
+    tpl = random.choice(_GR_QUERY_TEMPLATES)
+    return tpl.format(domain=clean_domain, brand=brand)
+
+
 def _gr_search_ddg_lite(query: str, domain: str = "") -> Tuple[Optional[str], str]:
-    """Fallback DDG endpoint via lite.duckduckgo.com/lite/."""
+    """Fallback DDG endpoint via lite.duckduckgo.com/lite/ with session warm-up."""
     cfg = _gr_get_settings()
     px_kw = _gr_ddg_proxy_kwargs(cfg)
     lite_headers = {
@@ -13868,6 +14176,8 @@ def _gr_search_ddg_lite(query: str, domain: str = "") -> Tuple[Optional[str], st
             timeout=10.0,
             domain=domain,
             fail_on_codes=(202, 401, 403, 407, 429),
+            warmup_tag="ddg_lite",
+            is_search_engine=True,
             **px_kw,
         )
         status_code, raw_body = _gr_extract_resp_code_and_body(resp, max_bytes=262144)
@@ -13892,7 +14202,7 @@ def _gr_search_ddg_lite(query: str, domain: str = "") -> Tuple[Optional[str], st
 
 
 def _gr_search_ddg_html(query: str, domain: str = "") -> Tuple[Optional[str], str]:
-    """Uses POST + Referer on html.duckduckgo.com/html/ and falls through to ddg_lite on 202/403/429 or 0-signal."""
+    """Uses cookie-warmed POST + Referer on html.duckduckgo.com/html/ and falls through to ddg_lite."""
     cfg = _gr_get_settings()
     px_kw = _gr_ddg_proxy_kwargs(cfg)
     ok, skip_note = _gr_pace_ddg_locked()
@@ -13921,6 +14231,8 @@ def _gr_search_ddg_html(query: str, domain: str = "") -> Tuple[Optional[str], st
             timeout=10.0,
             domain=domain,
             fail_on_codes=(202, 401, 403, 407, 429),
+            warmup_tag="ddg_html",
+            is_search_engine=True,
             **px_kw,
         )
         status_code, raw_body = _gr_extract_resp_code_and_body(resp, max_bytes=262144)
@@ -13963,11 +14275,11 @@ def _gr_search_ddg_html(query: str, domain: str = "") -> Tuple[Optional[str], st
 
 
 def _gr_search_bing_html(query: str, domain: str = "") -> Tuple[Optional[str], str]:
-    """Fallback web search via www.bing.com/search when DDG rate-limits or misses."""
+    """Fallback web search via www.bing.com/search with cookie warm-up when DDG rate-limits or misses."""
     global _GR_LAST_BING_CALL
     with _GR_BING_LOCK:
         elapsed = time.time() - _GR_LAST_BING_CALL
-        min_gap = random.uniform(1.5, 2.8)
+        min_gap = random.uniform(2.2, 4.5)
         if elapsed < min_gap:
             time.sleep(min_gap - elapsed)
         _GR_LAST_BING_CALL = time.time()
@@ -13987,6 +14299,8 @@ def _gr_search_bing_html(query: str, domain: str = "") -> Tuple[Optional[str], s
             extra_headers=bing_headers,
             timeout=10.0,
             domain=domain,
+            warmup_tag="bing",
+            is_search_engine=True,
         )
         with _GR_BING_LOCK:
             _GR_LAST_BING_CALL = time.time()
@@ -14023,29 +14337,38 @@ def _gr_search_bing_html(query: str, domain: str = "") -> Tuple[Optional[str], s
         return None, f"WEB(bing):ERR {msg}"
 
 
+def _gr_extract_text_from_html(html_txt: str, cap: int = 5000) -> str:
+    if _HAS_BS4 and _BeautifulSoup is not None:
+        soup = _BeautifulSoup(html_txt, "html.parser")
+        footer = soup.find("footer")
+        return (
+            (footer.get_text(" ", strip=True) if footer else "")
+            + " "
+            + soup.get_text(" ", strip=True)[:cap]
+        )
+    return re.sub(r"<[^>]+>", " ", html_txt)[:cap]
+
+
 def _gr_probe_site_direct(domain: str) -> Tuple[Optional[str], str]:
-    """Single browser-impersonated probe per candidate URL with explicit HTTP status reporting."""
+    """
+    Browser-impersonated probe on root + high-signal contact/about/imprint subpages
+    before hitting any external search engine.
+    """
     notes = []
+    working_base = None
     for url in (f"https://{domain}/", f"https://www.{domain}/"):
         short_host = url.split("://", 1)[1].rstrip("/")
         try:
-            resp = _gr_http_get(url, timeout=8.0, domain=domain, is_site_probe=True)
+            resp = _gr_http_get(url, timeout=7.5, domain=domain, is_site_probe=True)
             status_code, html_txt = _gr_extract_resp_code_and_body(resp, max_bytes=120_000)
             if status_code == 200:
-                if _HAS_BS4 and _BeautifulSoup is not None:
-                    soup = _BeautifulSoup(html_txt, "html.parser")
-                    footer = soup.find("footer")
-                    focus_text = (
-                        (footer.get_text(" ", strip=True) if footer else "")
-                        + " "
-                        + soup.get_text(" ", strip=True)[:4000]
-                    )
-                else:
-                    focus_text = re.sub(r"<[^>]+>", " ", html_txt)[:4000]
+                working_base = url.rstrip("/")
+                focus_text = _gr_extract_text_from_html(html_txt, cap=4500)
                 country = _gr_extract_country_from_text(focus_text)
                 if country:
                     return country, f"SITE({short_host}):HTTP 200 (matched)"
                 notes.append(f"{short_host}:HTTP 200 (no signal)")
+                break
             elif status_code in (301, 302, 307, 308):
                 notes.append(f"{short_host}:HTTP {status_code} (redirect)")
             elif status_code == 403:
@@ -14064,6 +14387,22 @@ def _gr_probe_site_direct(domain: str) -> Tuple[Optional[str], str]:
                 notes.append(f"{short_host}:HTTP {err_code} ({type(exc).__name__})")
             else:
                 notes.append(f"{short_host}:ERR {type(exc).__name__}")
+
+    if working_base:
+        for sub in ("/contact", "/about", "/imprint", "/impressum"):
+            sub_url = f"{working_base}{sub}"
+            try:
+                resp = _gr_http_get(sub_url, timeout=6.0, domain=domain, is_site_probe=True)
+                status_code, html_txt = _gr_extract_resp_code_and_body(resp, max_bytes=90_000)
+                if status_code == 200:
+                    focus_text = _gr_extract_text_from_html(html_txt, cap=4500)
+                    country = _gr_extract_country_from_text(focus_text)
+                    if country:
+                        return country, f"SITE({domain}{sub}):HTTP 200 (matched)"
+                    notes.append(f"{sub}:200(no signal)")
+            except Exception:
+                pass
+
     return None, "SITE[" + ", ".join(notes) + "]"
 
 
@@ -14073,8 +14412,9 @@ def resolve_global_domain(
     force_refresh: bool = False,
 ) -> Tuple[str, str]:
     """
-    Drop-in resolver for Search Global.
-    Returns: (resolved_country_or_'Global', trace_log_line)
+    Drop-in zero-leak resolver for Search Global.
+    Pipeline: Cache -> RDAP (passed or live rdap.org JSON) -> TLS SANs ->
+    Site root + /contact|/about|/imprint -> Cookie-warmed DDG HTML/Lite -> Bing.
     """
     clean_domain = str(domain or "").strip().lower()
     if clean_domain.startswith("www."):
@@ -14082,6 +14422,7 @@ def resolve_global_domain(
     traces = []
     cfg = _gr_get_settings()
     cache_enabled = cfg.get("cache_mode", "on") == "on"
+    rdap_enabled = cfg.get("use_rdap", "on") == "on"
     ddg_enabled = cfg.get("use_ddg", "on") == "on"
     bing_enabled = cfg.get("use_bing", "on") == "on"
 
@@ -14099,7 +14440,17 @@ def resolve_global_domain(
             cache[clean_domain] = rdap_country
             _gr_save_cache(cache)
         return rdap_country, f"HIT  {clean_domain:<28} -> {rdap_country} [RDAP]"
-    traces.append("RDAP:no country")
+
+    if rdap_enabled:
+        live_rdap_ctry, rdap_note = _gr_lookup_rdap_live(clean_domain)
+        traces.append(rdap_note)
+        if live_rdap_ctry:
+            if cache_enabled:
+                cache[clean_domain] = live_rdap_ctry
+                _gr_save_cache(cache)
+            return live_rdap_ctry, f"HIT  {clean_domain:<28} -> {live_rdap_ctry} [{' | '.join(traces)}]"
+    else:
+        traces.append("RDAP:off")
 
     chosen_px, reused_px, pick_note = _gr_pick_proxy_for_attempt(domain=clean_domain, tried=set(), cfg=cfg)
     if chosen_px:
@@ -14107,11 +14458,11 @@ def resolve_global_domain(
         traces.append(
             f"PROXY:{prefix_tag}{_gr_mask_proxy_url(chosen_px)} "
             f"(tries={cfg['proxy_tries']}, max_fails={cfg['max_ip_fails']}, "
-            f"src={cfg['proxy_sources']}, scheme=http, {pick_note})"
+            f"src={cfg['proxy_sources']}, cffi={_HAS_CFFI}, {pick_note})"
         )
     else:
         fb_tag = "direct_fb=on" if cfg["direct_fallback"] else "direct_fb=off"
-        traces.append(f"DIRECT(use_proxy={bool(globals().get('use_proxy'))}, {fb_tag}, {pick_note})")
+        traces.append(f"DIRECT(use_proxy={bool(globals().get('use_proxy'))}, cffi={_HAS_CFFI}, {fb_tag}, {pick_note})")
 
     country, tls_note = _gr_check_tls_sans(clean_domain)
     traces.append(tls_note)
@@ -14130,7 +14481,7 @@ def resolve_global_domain(
         return country, f"HIT  {clean_domain:<28} -> {country} [{' | '.join(traces)}]"
 
     brand = clean_domain.split(".")[0]
-    query = f'"{clean_domain}" OR "{brand}" country OR headquarters OR address'
+    query = _gr_build_natural_query(clean_domain, brand)
 
     if ddg_enabled:
         country, ddg_note = _gr_search_ddg_html(query, domain=clean_domain)
@@ -14147,7 +14498,7 @@ def resolve_global_domain(
         country, bing_note = _gr_search_bing_html(query, domain=clean_domain)
         traces.append(bing_note)
         if not country and "(0 country signals)" in bing_note:
-            domain_query = f'site:{clean_domain} OR "{clean_domain}" location OR country OR address'
+            domain_query = f'site:{clean_domain} OR "{clean_domain}" contact OR address'
             country, bing_retry_note = _gr_search_bing_html(domain_query, domain=clean_domain)
             traces.append(f"retry:{bing_retry_note}")
         if country:
@@ -15232,7 +15583,7 @@ ZM|Zambia|Africa|-13.1|27.9;ZW|Zimbabwe|Africa|-19.0|29.2
 _CS_BY_NAME = {_c[1]: _c for _c in _CS_COUNTRIES}
 _CS_BY_CODE = {_c[0]: _c[1] for _c in _CS_COUNTRIES}
 _CS_LOOKUP_CAP = 120
-_CS_LOOKUP_WORKERS = 4
+_CS_LOOKUP_WORKERS = 3
 _CS_COUNTRY_NAMES = (tuple(sorted(_CS_BY_NAME))
                      + (_CS_PROVIDERS_GROUP, _CS_GLOBAL))
 _CS_REGIONS = (tuple(sorted({_c[2] for _c in _CS_COUNTRIES}
@@ -15252,6 +15603,13 @@ _CS_PRE_MAP = {
     "DNS Failed": lambda: dns_skipped,
     "SMTP Failed": lambda: smtp_skipped,
 }
+
+
+def _cs_get_global_workers() -> int:
+    try:
+        return max(1, min(16, int(_gr_get_settings().get("global_search_workers") or _CS_LOOKUP_WORKERS)))
+    except Exception:
+        return _CS_LOOKUP_WORKERS
 
 
 def _cs_flag(country):
@@ -15368,8 +15726,9 @@ def _cs_discover_country(domain, force_refresh=False):
     return "", f"{_ts} MISS  {domain:<28} -> Global [{_clean_trace}]"
 
 
-def _cs_discover_batch(domains, progress_cb=None, workers=_CS_LOOKUP_WORKERS, force_refresh=False):
+def _cs_discover_batch(domains, progress_cb=None, workers=None, force_refresh=False):
     _gr_snapshot_settings()
+    _w_cfg = _cs_get_global_workers() if workers is None else max(1, min(16, int(workers)))
     _items = list(domains or [])
     _total = len(_items)
     if _total == 0:
@@ -15378,7 +15737,7 @@ def _cs_discover_batch(domains, progress_cb=None, workers=_CS_LOOKUP_WORKERS, fo
     _done = 0
     _found = 0
     _cb_lock = threading.Lock()
-    _pool_n = max(1, min(int(workers or 1), _total))
+    _pool_n = max(1, min(_w_cfg, _total))
 
     def _job(idx, dom):
         return idx, _cs_discover_country(dom, force_refresh=force_refresh)
@@ -15577,8 +15936,9 @@ if str_lit.session_state.get(_CS_OWNER_KEY) != _cs_owner:
                "_cs_flash", "cs_hide_empty", "cs_lookup_trace", "cs_gr_settings",
                "cs_gr_tries", "cs_gr_max_fails", "cs_gr_sources", "cs_gr_reuse",
                "cs_gr_wait_val", "cs_gr_wait_unit", "cs_gr_scheme",
-               "cs_gr_cache_mode", "cs_gr_use_ddg", "cs_gr_use_bing", "cs_gr_direct_fb",
-               "cs_gr_ddg_mode", "cs_gr_ddg_max", "cs_gr_ddg_delay"):
+               "cs_gr_cache_mode", "cs_gr_use_rdap", "cs_gr_use_ddg", "cs_gr_use_bing",
+               "cs_gr_direct_fb", "cs_gr_ddg_mode", "cs_gr_ddg_max", "cs_gr_ddg_delay",
+               "cs_gr_flight_workers", "cs_gr_global_workers"):
         str_lit.session_state.pop(_k, None)
     str_lit.session_state[_CS_OWNER_KEY] = _cs_owner
 if "cs_gr_settings" not in str_lit.session_state:
@@ -15743,7 +16103,7 @@ else:
                 help="HTTP-only proxy scheme enforced.",
             )
 
-        _gr_e1, _gr_e2, _gr_e3 = str_lit.columns(3)
+        _gr_e1, _gr_e2, _gr_e3, _gr_e4 = str_lit.columns(4)
         with _gr_e1:
             _gr_cache_mode = str_lit.selectbox(
                 "Cache", ["on", "off"],
@@ -15752,18 +16112,25 @@ else:
                 help="On: read/write/preserve global_country_cache.json. Off: ignore and do not write the cache.",
             )
         with _gr_e2:
+            _gr_use_rdap = str_lit.selectbox(
+                "Live RDAP", ["on", "off"],
+                index=0 if _cur_gr["use_rdap"] == "on" else 1,
+                key="cs_gr_use_rdap",
+                help="On: query free rdap.org JSON registry data before touching any website or search engine.",
+            )
+        with _gr_e3:
             _gr_use_ddg = str_lit.selectbox(
                 "DuckDuckGo", ["on", "off"],
                 index=0 if _cur_gr["use_ddg"] == "on" else 1,
                 key="cs_gr_use_ddg",
-                help="On: query DuckDuckGo HTML/Lite fallback. Off: skip DuckDuckGo.",
+                help="On: query cookie-warmed DuckDuckGo HTML/Lite fallback. Off: skip DuckDuckGo.",
             )
-        with _gr_e3:
+        with _gr_e4:
             _gr_use_bing = str_lit.selectbox(
                 "Bing", ["on", "off"],
                 index=0 if _cur_gr["use_bing"] == "on" else 1,
                 key="cs_gr_use_bing",
-                help="On: query Bing search fallback. Off: skip Bing.",
+                help="On: query cookie-warmed Bing search fallback. Off: skip Bing.",
             )
 
         _gr_f1, _gr_f2, _gr_f3 = str_lit.columns([0.48, 0.26, 0.26])
@@ -15791,6 +16158,20 @@ else:
                 help="Delay between DDG test-flight proxy probes.",
             )
 
+        _gr_w1, _gr_w2 = str_lit.columns(2)
+        with _gr_w1:
+            _gr_flight_workers = str_lit.number_input(
+                "Test flight workers", min_value=1, max_value=16, step=1,
+                value=int(_cur_gr["ddg_flight_workers"]), key="cs_gr_flight_workers",
+                help="Number of concurrent workers for the DDG proxy test flight (1 = safest sequential).",
+            )
+        with _gr_w2:
+            _gr_global_workers = str_lit.number_input(
+                "Search Global workers", min_value=1, max_value=16, step=1,
+                value=int(_cur_gr["global_search_workers"]), key="cs_gr_global_workers",
+                help="Number of concurrent workers for batch Search Global domain lookups.",
+            )
+
         _gr_direct_fb = str_lit.checkbox(
             "Allow direct fallback if proxies fail/exhausted",
             value=bool(_cur_gr["direct_fallback"]),
@@ -15806,11 +16187,14 @@ else:
             "reuse_wait_unit": str(_gr_wait_unit),
             "default_scheme": "http",
             "cache_mode": str(_gr_cache_mode),
+            "use_rdap": str(_gr_use_rdap),
             "use_ddg": str(_gr_use_ddg),
             "use_bing": str(_gr_use_bing),
             "ddg_proxy_mode": str(_gr_ddg_mode),
             "ddg_flight_max_test": int(_gr_ddg_max),
             "ddg_flight_delay_sec": float(_gr_ddg_delay),
+            "ddg_flight_workers": int(_gr_flight_workers),
+            "global_search_workers": int(_gr_global_workers),
             "direct_fallback": bool(_gr_direct_fb),
         })
         if _new_gr != _gr_normalize_cfg(str_lit.session_state.get("cs_gr_settings")):
@@ -15871,10 +16255,12 @@ else:
 
         if _run_flight_clicked:
             _gr_snapshot_settings()
+            _gr_reset_proxy_sessions()
             _fl_target_n = int(_gr_ddg_max)
+            _fl_workers_n = int(_gr_flight_workers)
             _fl_bar = str_lit.progress(
                 0.0,
-                text=f"0/{_fl_target_n} - collecting & testing proxies on DDG HTML/Lite...",
+                text=f"0/{_fl_target_n} - collecting & testing proxies ({_fl_workers_n} worker(s)) on DDG HTML/Lite...",
             )
             _fl_t0 = time.time()
 
@@ -15896,12 +16282,13 @@ else:
                 cfg=_new_gr,
                 max_candidates=_fl_target_n,
                 delay_sec=float(_gr_ddg_delay),
+                workers=_fl_workers_n,
                 progress_cb=_on_flight_prog,
             )
             _fl_bar.empty()
             str_lit.session_state["_cs_flash"] = (
                 "success" if _fl_res.get("passed_count") else "warning",
-                f"DDG Test Flight: **{_fl_res.get('passed_count', 0)}** passed, "
+                f"DDG Test Flight ({_fl_workers_n} worker(s)): **{_fl_res.get('passed_count', 0)}** passed, "
                 f"**{_fl_res.get('failed_count', 0)}** failed of "
                 f"**{_fl_res.get('tested_count', 0)}** tested.",
             )
@@ -16033,13 +16420,13 @@ else:
             _r[1] for _r in _cs_all_rows
             if _r[2] == _CS_GLOBAL and _cs_map.get(_r[1], _CS_GLOBAL) == _CS_GLOBAL
         })
+        _active_gw = _cs_get_global_workers()
         if str_lit.button(
             f"🔍 Search {_CS_GLOBAL_FLAG} Global ({len(_global_unmapped)})",
             width="stretch",
             help=f"Looks up up to {_CS_LOOKUP_CAP} unique unresolved Global domains "
-                 f"via TLS SANs, browser-impersonated site probe, and paced DDG HTML/Lite "
-                 f"+ Bing across {_CS_LOOKUP_WORKERS} workers, bypassing stale cache "
-                 f"for re-searched domains and syncing both cache files.",
+                 f"via live RDAP JSON, TLS SANs, site root + /contact|/about|/imprint, "
+                 f"and cookie-warmed DDG HTML/Lite + Bing across {_active_gw} worker(s).",
         ):
             if not _global_unmapped:
                 str_lit.session_state["_cs_flash"] = (
@@ -16047,10 +16434,11 @@ else:
             else:
                 _run_cfg = gr_begin_run()
                 _run_cache_on = (_run_cfg or _gr_get_settings()).get("cache_mode", "on") == "on"
+                _batch_workers = max(1, min(16, int((_run_cfg or _gr_get_settings()).get("global_search_workers") or _CS_LOOKUP_WORKERS)))
                 _batch = _global_unmapped[:_CS_LOOKUP_CAP]
                 _m = dict(_cs_map)
                 _gr_cache = _gr_load_cache() if _run_cache_on else {}
-                _bar = str_lit.progress(0.0, text=f"0/{len(_batch)} - searching Global domains...")
+                _bar = str_lit.progress(0.0, text=f"0/{len(_batch)} - searching Global domains ({_batch_workers} worker(s))...")
 
                 def _on_geo_prog(_done, _total, _cur_dom, _cur_found):
                     _bar.progress(
@@ -16061,7 +16449,7 @@ else:
                 _results, _found, _new_traces = _cs_discover_batch(
                     _batch,
                     progress_cb=_on_geo_prog,
-                    workers=_CS_LOOKUP_WORKERS,
+                    workers=_batch_workers,
                     force_refresh=True,
                 )
                 for _dom, (_ctry, _) in zip(_batch, _results):
@@ -16110,8 +16498,8 @@ else:
             _tl1, _tl2 = str_lit.columns([0.75, 0.25])
             with _tl1:
                 str_lit.caption(
-                    "Shows TLS SAN, browser-impersonated site check, and paced DDG HTML/Lite "
-                    "+ Bing status for every domain queried by Search 🌐 Global."
+                    "Shows live RDAP JSON, TLS SAN, site root + /contact|/about|/imprint, "
+                    "and cookie-warmed DDG HTML/Lite + Bing status for every domain queried."
                 )
             with _tl2:
                 if str_lit.button("🧹 Clear trace", key="cs_clear_trace", width="stretch"):
