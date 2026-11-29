@@ -12734,6 +12734,8 @@ def process_accounts(text, previous_valid, progress=None):
 # @@END 086 PROCESS_ACCOUNTS
 
 # @@BLOCK 087 INPUT_UI deps=019,034,035,039,055,082,083,085,086
+# v13.87 GLOBAL COUNTRY RESOLVER: normalized email/domain inputs, structured
+# company-address extraction, bounded multi-query search, and shared country cache.
 # v13.86 FIX KW-5: mailsearch IS IMPORTED HERE, not only in block 109.
 # keyword_hits_wanted() and run_keyword_scan() below read this name, and block
 # 109 executes AFTER block 106's run loop - so during every run the name was
@@ -13166,6 +13168,45 @@ def _gr_save_cache(cache: dict) -> None:
         pass
 
 
+def _gr_normalize_domain_input(value: str) -> str:
+    """Accept an email, URL, hostname or bare domain and return a safe hostname."""
+    raw = str(value or "").strip().strip("<>\"'")
+    if not raw:
+        return ""
+    # Email input: the domain after the final @ is the lookup target.
+    if "@" in raw and "://" not in raw:
+        raw = raw.rsplit("@", 1)[-1].strip()
+    if "://" not in raw:
+        raw = "https://" + raw
+    try:
+        parsed = urllib.parse.urlsplit(raw)
+        host = (parsed.hostname or "").strip().lower().rstrip(".")
+    except Exception:
+        return ""
+    if host.startswith("www."):
+        host = host[4:]
+    if not host or len(host) > 253:
+        return ""
+    try:
+        host = host.encode("idna").decode("ascii")
+    except Exception:
+        return ""
+    # Reject IP literals and malformed labels; this resolver classifies domains.
+    try:
+        ipaddress.ip_address(host.strip("[]"))
+        return ""
+    except ValueError:
+        pass
+    labels = host.split(".")
+    if len(labels) < 2 or any(
+        not label or len(label) > 63
+        or not re.fullmatch(r"[a-z0-9](?:[a-z0-9-]*[a-z0-9])?", label)
+        for label in labels
+    ):
+        return ""
+    return host
+
+
 def _gr_sync_cache_entry(domain: str, country: Optional[str]) -> None:
     clean_dom = str(domain or "").strip().lower().lstrip("@")
     if clean_dom.startswith("www."):
@@ -13183,18 +13224,106 @@ def _gr_sync_cache_entry(domain: str, country: Optional[str]) -> None:
 
 
 def _gr_extract_country_from_text(text: str) -> Optional[str]:
+    """Extract country signals from text; never infer a country from .com/.net."""
     if not text:
         return None
     raw = str(text)
     low = raw.lower()
-    for tld, country in sorted(_GR_CCTLD_TO_COUNTRY.items(), key=lambda x: -len(x[0])):
-        if re.search(rf"[a-z0-9\-]+{re.escape(tld)}\b", low):
-            return country
+
+    # Strong, explicit country/city/phone/business-form signals first.
     for pattern, country in _GR_TEXT_SIGNALS:
-        if re.search(pattern, low):
-            return country
-    if re.search(r"\b(?:EC1|EC2|EC3|EC4|WC1|WC2|SW1|SE1|W1|NW1|N1|E1|M1|B1|LS1|G1|EH1)\d?[A-Z]?\s*\d[A-Z]{2}\b", raw):
+        try:
+            if re.search(pattern, low, flags=re.I):
+                return country
+        except re.error:
+            continue
+
+    # Country names are useful when the query itself is domain-specific, but
+    # require nearby location wording to avoid matching company/product names.
+    for name in sorted(_CS_BY_NAME, key=len, reverse=True):
+        escaped = re.escape(name.lower())
+        patterns = (
+            rf"\b(?:headquartered|headquarters|based|located|registered|incorporated|operates)\s+(?:in|at)\s+(?:the\s+)?{escaped}\b",
+            rf"\b(?:country|country of registration|registered country|address country)\s*[:=]\s*(?:the\s+)?{escaped}\b",
+            rf"\b(?:office|address|registered office)\b[^.\n]{{0,100}}\b{escaped}\b",
+        )
+        if any(re.search(pat, low, flags=re.I) for pat in patterns):
+            return name
+
+    if re.search(r"\b(?:EC1|EC2|EC3|EC4|WC1|WC2|SW1|SE1|W1|NW1|N1|E1|M1|B1|LS1|G1|EH1)\d?[A-Z]?\s*\d[A-Z]{2}\b", raw, flags=re.I):
         return "United Kingdom"
+    return None
+
+
+def _gr_extract_structured_country_from_html(html_txt: str) -> Optional[str]:
+    """Read explicit addressCountry/country fields from JSON-LD and metadata."""
+    if not html_txt:
+        return None
+    # First inspect semantic HTML metadata. Avoid generic page-language/hosting hints.
+    if _HAS_BS4 and _BeautifulSoup is not None:
+        try:
+            soup = _BeautifulSoup(html_txt, "html.parser")
+            for node in soup.select('[itemprop="addressCountry"], [property="addressCountry"], [name="addressCountry"]'):
+                val = node.get("content") or node.get("value") or node.get_text(" ", strip=True)
+                hit = _gr_country_from_code_or_name(val)
+                if hit:
+                    return hit
+            for node in soup.select('[itemprop="address"] [itemprop="addressCountry"]'):
+                val = node.get("content") or node.get_text(" ", strip=True)
+                hit = _gr_country_from_code_or_name(val)
+                if hit:
+                    return hit
+            scripts = soup.find_all("script", attrs={"type": re.compile("ld\\+json", re.I)})
+            json_blobs = [node.string or node.get_text(" ", strip=True) for node in scripts]
+        except Exception:
+            json_blobs = []
+    else:
+        json_blobs = re.findall(
+            r'<script[^>]+type=["\']application/ld\+json["\'][^>]*>(.*?)</script>',
+            html_txt, flags=re.I | re.S
+        )
+
+    def walk(obj, in_address=False):
+        if isinstance(obj, list):
+            for item in obj:
+                hit = walk(item, in_address=in_address)
+                if hit:
+                    return hit
+        elif isinstance(obj, dict):
+            typ = obj.get("@type", "")
+            if isinstance(typ, list):
+                typ = " ".join(str(x) for x in typ)
+            address_obj = obj.get("address")
+            if isinstance(address_obj, dict):
+                for key in ("addressCountry", "country"):
+                    hit = _gr_country_from_code_or_name(address_obj.get(key))
+                    if hit:
+                        return hit
+            elif isinstance(address_obj, str):
+                hit = _gr_extract_country_from_text(address_obj)
+                if hit:
+                    return hit
+            # Some publishers place addressCountry directly on a PostalAddress.
+            if "postaladdress" in str(typ).lower() or in_address:
+                for key in ("addressCountry", "country"):
+                    hit = _gr_country_from_code_or_name(obj.get(key))
+                    if hit:
+                        return hit
+            for key, value in obj.items():
+                if isinstance(value, (dict, list)):
+                    hit = walk(value, in_address=(str(key).lower() in ("address", "location")))
+                    if hit:
+                        return hit
+        return None
+
+    for blob in json_blobs:
+        try:
+            payload = json.loads(blob)
+        except Exception:
+            continue
+        hit = walk(payload)
+        if hit:
+            return hit
     return None
 
 
@@ -14192,8 +14321,26 @@ def _gr_ddg_proxy_kwargs(cfg: dict) -> dict:
 
 
 def _gr_build_natural_query(clean_domain: str, brand: str) -> str:
-    tpl = random.choice(_GR_QUERY_TEMPLATES)
-    return tpl.format(domain=clean_domain, brand=brand)
+    """Compatibility helper: deterministic strongest first query."""
+    return _gr_build_natural_queries(clean_domain, brand)[0]
+
+
+def _gr_build_natural_queries(clean_domain: str, brand: str) -> list:
+    """Build several distinct, domain-anchored searches; bounded to avoid rate walls."""
+    templates = (
+        '"{domain}" official company headquarters country',
+        '"{domain}" contact address country OR location',
+        'site:{domain} (contact OR about OR imprint OR address)',
+        '"{domain}" registered office OR company address',
+        '"{brand}" "{domain}" company location',
+    )
+    out, seen = [], set()
+    for tpl in templates:
+        q = tpl.format(domain=clean_domain, brand=brand)
+        if q not in seen:
+            seen.add(q)
+            out.append(q)
+    return out[:4]
 
 
 def _gr_search_ddg_lite(query: str, domain: str = "") -> Tuple[Optional[str], str]:
@@ -14404,8 +14551,10 @@ def _gr_probe_site_direct(domain: str) -> Tuple[Optional[str], str]:
             status_code, html_txt = _gr_extract_resp_code_and_body(resp, max_bytes=120_000)
             if status_code == 200:
                 working_base = url.rstrip("/")
-                focus_text = _gr_extract_text_from_html(html_txt, cap=4500)
-                country = _gr_extract_country_from_text(focus_text)
+                country = _gr_extract_structured_country_from_html(html_txt)
+                if not country:
+                    focus_text = _gr_extract_text_from_html(html_txt, cap=12000)
+                    country = _gr_extract_country_from_text(focus_text)
                 if country:
                     return country, f"SITE({short_host}):HTTP 200 (matched)"
                 notes.append(f"{short_host}:HTTP 200 (no signal)")
@@ -14436,8 +14585,10 @@ def _gr_probe_site_direct(domain: str) -> Tuple[Optional[str], str]:
                 resp = _gr_http_get(sub_url, timeout=6.0, domain=domain, is_site_probe=True)
                 status_code, html_txt = _gr_extract_resp_code_and_body(resp, max_bytes=90_000)
                 if status_code == 200:
-                    focus_text = _gr_extract_text_from_html(html_txt, cap=4500)
-                    country = _gr_extract_country_from_text(focus_text)
+                    country = _gr_extract_structured_country_from_html(html_txt)
+                    if not country:
+                        focus_text = _gr_extract_text_from_html(html_txt, cap=12000)
+                        country = _gr_extract_country_from_text(focus_text)
                     if country:
                         return country, f"SITE({domain}{sub}):HTTP 200 (matched)"
                     notes.append(f"{sub}:200(no signal)")
@@ -14452,14 +14603,16 @@ def resolve_global_domain(
     rdap_country: Optional[str] = None,
     force_refresh: bool = False,
 ) -> Tuple[str, str]:
+    """Resolve a domain/email to an organisation-country signal with bounded fallbacks.
+
+    Evidence order: explicit cache -> supplied/live RDAP -> official site structured
+    address/text -> a small set of independent search queries. Generic TLDs and
+    hosting/IP geography are never treated as the organisation's country.
     """
-    Drop-in zero-leak resolver for Search Global.
-    Pipeline: Cache -> RDAP (passed or live rdap.org JSON) -> TLS SANs ->
-    Site root + /contact|/about|/imprint -> Cookie-warmed DDG HTML/Lite -> Bing.
-    """
-    clean_domain = str(domain or "").strip().lower()
-    if clean_domain.startswith("www."):
-        clean_domain = clean_domain[4:]
+    clean_domain = _gr_normalize_domain_input(domain)
+    if not clean_domain:
+        return "Global", f"MISS {str(domain or '')[:28]:<28} -> Global [INPUT:invalid domain/email]"
+
     traces = []
     cfg = _gr_get_settings()
     cache_enabled = cfg.get("cache_mode", "on") == "on"
@@ -14471,21 +14624,40 @@ def resolve_global_domain(
     prior_cached = cache.get(clean_domain) if cache_enabled else None
     if not cache_enabled:
         traces.append("CACHE:off")
-    elif not force_refresh and prior_cached:
+    elif not force_refresh and prior_cached in _CS_BY_NAME:
         return prior_cached, f"HIT  {clean_domain:<28} -> {prior_cached} [CACHE]"
     elif force_refresh and prior_cached:
         traces.append(f"CACHE:bypassed({prior_cached})")
 
-    if rdap_country:
+    # A country-code suffix is direct domain evidence (unlike generic .com/.net).
+    # This is deliberately not used for generic TLDs or for server/IP geography.
+    tld_country = None
+    for suffix, suffix_country in sorted(_GR_CCTLD_TO_COUNTRY.items(), key=lambda x: -len(x[0])):
+        if clean_domain.endswith(suffix) and suffix_country in _CS_BY_NAME:
+            tld_country = suffix_country
+            break
+    if not tld_country:
+        final_label = clean_domain.rsplit(".", 1)[-1].upper()
+        candidate = _CS_BY_CODE.get(final_label)
+        if candidate in _CS_BY_NAME:
+            tld_country = candidate
+    if tld_country:
         if cache_enabled:
-            cache[clean_domain] = rdap_country
+            cache[clean_domain] = tld_country
             _gr_save_cache(cache)
-        return rdap_country, f"HIT  {clean_domain:<28} -> {rdap_country} [RDAP]"
+        return tld_country, f"HIT  {clean_domain:<28} -> {tld_country} [TLD:country-code]"
+
+    supplied = _gr_country_from_code_or_name(rdap_country)
+    if supplied:
+        if cache_enabled:
+            cache[clean_domain] = supplied
+            _gr_save_cache(cache)
+        return supplied, f"HIT  {clean_domain:<28} -> {supplied} [RDAP:provided]"
 
     if rdap_enabled:
         live_rdap_ctry, rdap_note = _gr_lookup_rdap_live(clean_domain)
         traces.append(rdap_note)
-        if live_rdap_ctry:
+        if live_rdap_ctry in _CS_BY_NAME:
             if cache_enabled:
                 cache[clean_domain] = live_rdap_ctry
                 _gr_save_cache(cache)
@@ -14493,68 +14665,62 @@ def resolve_global_domain(
     else:
         traces.append("RDAP:off")
 
-    chosen_px, reused_px, pick_note = _gr_pick_proxy_for_attempt(domain=clean_domain, tried=set(), cfg=cfg)
-    if chosen_px:
-        prefix_tag = "♻️" if reused_px else ""
-        traces.append(
-            f"PROXY:{prefix_tag}{_gr_mask_proxy_url(chosen_px)} "
-            f"(tries={cfg['proxy_tries']}, max_fails={cfg['max_ip_fails']}, "
-            f"src={cfg['proxy_sources']}, cffi={_HAS_CFFI}, {pick_note})"
-        )
-    else:
-        fb_tag = "direct_fb=on" if cfg["direct_fallback"] else "direct_fb=off"
-        traces.append(f"DIRECT(use_proxy={bool(globals().get('use_proxy'))}, cffi={_HAS_CFFI}, {fb_tag}, {pick_note})")
-
-    country, tls_note = _gr_check_tls_sans(clean_domain)
-    traces.append(tls_note)
-    if country:
-        if cache_enabled:
-            cache[clean_domain] = country
-            _gr_save_cache(cache)
-        return country, f"HIT  {clean_domain:<28} -> {country} [{' | '.join(traces)}]"
-
+    # Direct website probe first: official structured company address is stronger
+    # than search snippets and does not depend on generic .com/.net TLDs.
     country, site_note = _gr_probe_site_direct(clean_domain)
     traces.append(site_note)
-    if country:
+    if country in _CS_BY_NAME:
         if cache_enabled:
             cache[clean_domain] = country
             _gr_save_cache(cache)
         return country, f"HIT  {clean_domain:<28} -> {country} [{' | '.join(traces)}]"
 
-    brand = clean_domain.split(".")[0]
-    query = _gr_build_natural_query(clean_domain, brand)
+    # TLS SANs can expose a country-specific alias, but not hosting geography.
+    country, tls_note = _gr_check_tls_sans(clean_domain)
+    traces.append(tls_note)
+    if country in _CS_BY_NAME:
+        if cache_enabled:
+            cache[clean_domain] = country
+            _gr_save_cache(cache)
+        return country, f"HIT  {clean_domain:<28} -> {country} [{' | '.join(traces)}]"
 
+    labels = clean_domain.split(".")
+    brand = labels[-2] if len(labels) >= 2 else labels[0]
+    queries = _gr_build_natural_queries(clean_domain, brand)
+
+    # Run a maximum of three query variants per engine. This avoids an unbounded
+    # retry loop and reduces rate limiting while improving recall over random one-shot search.
     if ddg_enabled:
-        country, ddg_note = _gr_search_ddg_html(query, domain=clean_domain)
-        traces.append(ddg_note)
-        if country:
-            if cache_enabled:
-                cache[clean_domain] = country
-                _gr_save_cache(cache)
-            return country, f"HIT  {clean_domain:<28} -> {country} [{' | '.join(traces)}]"
+        for idx, query in enumerate(queries[:3], 1):
+            country, ddg_note = _gr_search_ddg_html(query, domain=clean_domain)
+            traces.append(f"DDG{idx}:{ddg_note}")
+            if country in _CS_BY_NAME:
+                if cache_enabled:
+                    cache[clean_domain] = country
+                    _gr_save_cache(cache)
+                return country, f"HIT  {clean_domain:<28} -> {country} [{' | '.join(traces)}]"
     else:
         traces.append("WEB(ddg):off")
 
     if bing_enabled:
-        country, bing_note = _gr_search_bing_html(query, domain=clean_domain)
-        traces.append(bing_note)
-        if not country and "(0 country signals)" in bing_note:
-            domain_query = f'site:{clean_domain} OR "{clean_domain}" contact OR address'
-            country, bing_retry_note = _gr_search_bing_html(domain_query, domain=clean_domain)
-            traces.append(f"retry:{bing_retry_note}")
-        if country:
-            if cache_enabled:
-                cache[clean_domain] = country
-                _gr_save_cache(cache)
-            return country, f"HIT  {clean_domain:<28} -> {country} [{' | '.join(traces)}]"
+        for idx, query in enumerate(queries[:3], 1):
+            country, bing_note = _gr_search_bing_html(query, domain=clean_domain)
+            traces.append(f"BING{idx}:{bing_note}")
+            if country in _CS_BY_NAME:
+                if cache_enabled:
+                    cache[clean_domain] = country
+                    _gr_save_cache(cache)
+                return country, f"HIT  {clean_domain:<28} -> {country} [{' | '.join(traces)}]"
     else:
         traces.append("WEB(bing):off")
 
-    if cache_enabled and force_refresh and prior_cached and prior_cached in _CS_BY_NAME:
+    # Preserve a known previous answer if refresh providers are temporarily down.
+    if cache_enabled and prior_cached in _CS_BY_NAME:
         traces.append(f"CACHE:preserved({prior_cached})")
         return prior_cached, f"HIT  {clean_domain:<28} -> {prior_cached} [{' | '.join(traces)}]"
 
     return "Global", f"MISS {clean_domain:<28} -> Global [{' | '.join(traces)}]"
+
 # === END: GLOBAL_RESOLVER ===
 
 # ---- single BUCKET table (was RESULT_INSPECT + RESULT_ACTION_MODES duplicated) ----
@@ -15811,12 +15977,23 @@ def _cs_discover_batch(domains, progress_cb=None, workers=None, force_refresh=Fa
 
 
 def _cs_country_of(domain, mapping):
-    _d = str(domain or "").lower().strip()
+    _d = _gr_normalize_domain_input(domain)
     if not _d:
         return _CS_GLOBAL
+
+    # Explicit user teaching wins over automatic discovery, including an explicit Global.
     _hit = (mapping or {}).get(_d)
-    if _hit:
+    if _hit in _CS_BY_NAME or _hit in (_CS_GLOBAL, _CS_PROVIDERS_GROUP):
         return _hit
+
+    # Share the resolver's verified cache with the map; previously the map ignored it.
+    try:
+        _cache_hit = _gr_load_cache().get(_d)
+        if _cache_hit in _CS_BY_NAME:
+            return _cache_hit
+    except Exception:
+        pass
+
     _root = _cs_provider_root(_d)
     if _root in _CS_PROVIDERS:
         return _CS_PROVIDERS_GROUP
