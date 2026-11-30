@@ -12734,7 +12734,9 @@ def process_accounts(text, previous_valid, progress=None):
 # @@END 086 PROCESS_ACCOUNTS
 
 # @@BLOCK 087 INPUT_UI deps=019,034,035,039,055,082,083,085,086
-# v13.93 GLOBAL COUNTRY RESOLVER: company identity + related-domain discovery,
+# v13.94 GLOBAL COUNTRY RESOLVER: company identity + related-domain discovery,
+# v13.94: batch-result intelligence persistence, always-visible per-domain evidence, human review queue,
+# deterministic evidence scoring/conflict checks, and accept/edit/decline decisions.
 # v13.93: migration-aware public search defaults, email-bridged related-domain evidence,
 # Jakarta/Indonesia address recognition, Brave NG market fallback, and per-domain intelligence UI.
 # Bing and DuckDuckGo public HTML fallbacks (no API keys), optional Brave/Microsoft APIs,
@@ -14907,6 +14909,77 @@ def _gr_save_details_cache(data: dict) -> None:
         pass
 
 
+def _gr_review_path() -> Path:
+    try:
+        return Path(user_file("global_country_review_queue_v1.json"))
+    except Exception:
+        return Path("global_country_review_queue_v1.json")
+
+def _gr_load_review_queue() -> dict:
+    try:
+        p = _gr_review_path()
+        obj = json.loads(p.read_text(encoding="utf-8")) if p.exists() else {}
+        return obj if isinstance(obj, dict) else {}
+    except Exception:
+        return {}
+
+def _gr_save_review_queue(data: dict) -> bool:
+    try:
+        p = _gr_review_path()
+        with file_write_lock:
+            p.parent.mkdir(parents=True, exist_ok=True)
+            _atomic_write_text(str(p), json.dumps(data or {}, indent=2, sort_keys=True))
+        return True
+    except Exception:
+        return False
+
+def _gr_intel_reasoning(details: dict) -> dict:
+    """Deterministic evidence assessment; never treats hosting/TLD as company HQ."""
+    ev = list(details.get("evidence") or [])
+    company = details.get("company_country")
+    countries = {}
+    for item in ev:
+        if not isinstance(item, dict):
+            continue
+        country = item.get("country")
+        if country not in _CS_BY_NAME:
+            continue
+        score = 0
+        source = str(item.get("source") or item.get("provider") or item.get("type") or "").lower()
+        if item.get("type") == "company" and item.get("source") == "official_site":
+            score = 95
+        elif item.get("email_domain_match") and item.get("related_domain"):
+            score = 85
+        elif item.get("same_site") or item.get("exact_domain_mention"):
+            score = 75
+        elif item.get("brand_anchored"):
+            score = 55
+        else:
+            score = 25
+        if "rdap" in source or item.get("type") == "registrant":
+            score = 0
+        countries.setdefault(country, []).append(score)
+    ranked = sorted(((c, max(v)) for c, v in countries.items()), key=lambda x: x[1], reverse=True)
+    conflict = len(countries) > 1
+    best_score = ranked[0][1] if ranked else 0
+    if company in _CS_BY_NAME:
+        status = "verified_match" if details.get("confidence") in ("high", "medium-high") else "provisional_match"
+    elif details.get("company_candidate") in _CS_BY_NAME:
+        status = "needs_review"
+    else:
+        status = "unresolved"
+    if conflict:
+        status = "conflicting_evidence_review"
+    return {"status": status, "evidence_score": best_score,
+            "country_scores": {c: max(v) for c, v in countries.items()},
+            "conflicting_company_countries": conflict,
+            "stop_reason": ("Strong official/identity-linked evidence found" if company and best_score >= 75 and not conflict
+                            else "Continue fallback search or request human review"),
+            "limitations": ["RDAP registrant country is not company headquarters",
+                            "Hosting/IP country is not company headquarters",
+                            "TLD namespace is not proof of company location"]}
+
+
 def _gr_extract_org_country_from_text(text: str) -> Optional[str]:
     """Extract a country only when it is tied to company/HQ/contact/address language."""
     raw = re.sub(r"\s+", " ", str(text or ""))
@@ -15009,6 +15082,13 @@ def _gr_result_country(item: dict, domain: str, provider: str):
         "url": url[:500], "same_site": same_site,
         "brand_anchored": bool(brand_mention and not same_site),
         "email_domain_match": email_domain_match,
+        "company_context": business_context,
+        "exact_domain_mention": exact_domain_mention,
+        "same_site": same_site,
+        "anchor_types": (["same_site"] if same_site else []) +
+                        (["exact_domain_mention"] if exact_domain_mention else []) +
+                        (["published_original_domain_email"] if email_domain_match else []) +
+                        (["brand_plus_business_context"] if brand_alias else []),
         "related_domain": bool(host and host != domain and not same_site),
         "excerpt": content[:1200], "title": title[:250],
     }
@@ -15497,12 +15577,25 @@ def resolve_global_domain_details(domain: str, force_refresh: bool = False) -> d
             return provider, q, market, *_gr_microsoft_web_iq_evidence(q, clean)
 
         if tasks:
+            # Query-stage fallback: each query is sent to every enabled provider.
+            # If a stage returns a strong, domain-anchored company signal, stop
+            # issuing broader queries; otherwise continue to the next query. This
+            # avoids stopping on HTTP 200 alone or on a weak/unrelated brand match.
+            _query_order = list(dict.fromkeys(q for _, q, _ in tasks))
             try:
                 with ThreadPoolExecutor(max_workers=min(6, len(tasks)), thread_name_prefix="gr-search") as pool:
-                    for provider, q, market, hits, note in pool.map(_search_one, tasks):
-                        provider_hits.extend(hits or [])
-                        _market_tag = f"/{market}" if market else ""
-                        trace.append(f"{provider.upper().replace(' ', '_')}{_market_tag}[{q[:56]}]:{note}")
+                    for _stage_q in _query_order:
+                        _stage_tasks = [t for t in tasks if t[1] == _stage_q]
+                        for provider, q, market, hits, note in pool.map(_search_one, _stage_tasks):
+                            provider_hits.extend(hits or [])
+                            _market_tag = f"/{market}" if market else ""
+                            trace.append(f"{provider.upper().replace(' ', '_')}{_market_tag}[{q[:56]}]:{note}")
+                        _stage_strong = [h for h in provider_hits if
+                            (h.get("same_site") and h.get("company_context") and h.get("country") in _CS_BY_NAME)
+                            or (h.get("related_domain") and h.get("email_domain_match") and h.get("excerpt") and h.get("country") in _CS_BY_NAME)]
+                        if _stage_strong:
+                            trace.append(f"COMPANY_SEARCH:early_stop(strong_domain_anchor; {_stage_q[:64]})")
+                            break
             except Exception as exc:
                 trace.append(f"COMPANY_SEARCH:worker_error({type(exc).__name__})")
 
@@ -15563,6 +15656,7 @@ def resolve_global_domain_details(domain: str, force_refresh: bool = False) -> d
 
     details["evidence"] = evidence
     details["trace"] = trace
+    details["reasoning"] = _gr_intel_reasoning(details)
     details["checked_at"] = datetime.utcnow().replace(microsecond=0).isoformat() + "Z"
     details["settings_fingerprint"] = settings_fingerprint
     # Preserve an earlier verified company result if this refresh had only transient
@@ -15576,6 +15670,7 @@ def resolve_global_domain_details(domain: str, force_refresh: bool = False) -> d
             details["confidence"] = prior_cached.get("confidence", "unknown")
             details["evidence"] = list(prior_cached.get("evidence") or []) + evidence
             details["trace"].append("DETAIL_CACHE:preserved_prior_verified_company_after_provider_failure")
+            details["reasoning"] = _gr_intel_reasoning(details)
     if details_cache_enabled:
         cache[clean] = details
         _gr_save_details_cache(cache)
@@ -15604,7 +15699,8 @@ def resolve_global_domain(domain: str, rdap_country: Optional[str] = None,
 
 
 # === END: GLOBAL_RESOLVER ===
-# v13.92: search provider fallbacks, domain-alias evidence, cache fingerprinting and override refresh fixes.
+# v13.94: per-domain result persistence, evidence trace visibility, reasoning score and human review queue.
+# v13.93: search provider fallbacks, domain-alias evidence, cache fingerprinting and override refresh fixes.
 
 # ---- single BUCKET table (was RESULT_INSPECT + RESULT_ACTION_MODES duplicated) ----
 PREFILTER_LABELS = [
@@ -16807,13 +16903,12 @@ def _cs_provider_root(domain):
 
 def _cs_discover_country(domain, force_refresh=False):
     _ts = datetime.now().strftime("%H:%M:%S")
-    _ctry, _trace = resolve_global_domain(domain, force_refresh=force_refresh)
-    _raw_trace = str(_trace or "").strip()
-    _m = re.match(r"^(?:HIT|MISS)\s+\S+\s*->\s*\S+\s*\[(.*)\]$", _raw_trace)
-    _clean_trace = _m.group(1) if _m else _raw_trace
+    _details = resolve_global_domain_details(domain, force_refresh=force_refresh)
+    _ctry = _details.get("company_country")
+    _clean_trace = " | ".join(str(x) for x in (_details.get("trace") or []))
     if _ctry in _CS_BY_NAME:
-        return _ctry, f"{_ts} MATCH {domain:<28} -> {_ctry} [{_clean_trace}]"
-    return "", f"{_ts} MISS  {domain:<28} -> Global [{_clean_trace}]"
+        return _ctry, f"{_ts} MATCH {domain:<28} -> {_ctry} [CONFIDENCE:{_details.get('confidence','unknown')} | {_clean_trace}]", _details
+    return "", f"{_ts} MISS  {domain:<28} -> Global [company country unverified | {_clean_trace}]", _details
 
 
 def _cs_discover_batch(domains, progress_cb=None, workers=None, force_refresh=False):
@@ -16824,6 +16919,7 @@ def _cs_discover_batch(domains, progress_cb=None, workers=None, force_refresh=Fa
     if _total == 0:
         return [], 0, []
     _results = [("", "")] * _total
+    _intel_results = [None] * _total
     _done = 0
     _found = 0
     _cb_lock = threading.Lock()
@@ -16836,7 +16932,7 @@ def _cs_discover_batch(domains, progress_cb=None, workers=None, force_refresh=Fa
         _futs = [_ex.submit(_job, _i, _d) for _i, _d in enumerate(_items)]
         for _fut in as_completed(_futs):
             try:
-                _idx, (_ctry, _tline) = _fut.result()
+                _idx, (_ctry, _tline, _intel) = _fut.result()
             except Exception as _ex_err:
                 _idx = 0
                 _ctry = ""
@@ -16844,8 +16940,10 @@ def _cs_discover_batch(domains, progress_cb=None, workers=None, force_refresh=Fa
                     f"{datetime.now().strftime('%H:%M:%S')} MISS  "
                     f"{'unknown':<28} -> Global [worker:{type(_ex_err).__name__}]"
                 )
+                _intel = None
             with _cb_lock:
                 _results[_idx] = (_ctry, _tline)
+                _intel_results[_idx] = _intel
                 _done += 1
                 if _ctry in _CS_BY_NAME:
                     _found += 1
@@ -16856,6 +16954,22 @@ def _cs_discover_batch(domains, progress_cb=None, workers=None, force_refresh=Fa
                         pass
 
     _traces = [_t for _, _t in _results if _t]
+    # Persist detailed results from the main Streamlit thread. Resolver workers may
+    # not have a Streamlit session context, so cache writes alone are insufficient.
+    try:
+        _detail_cache = _gr_load_details_cache()
+        _session_records = dict(str_lit.session_state.get("cs_domain_intel_records") or {})
+        for _dom, _intel in zip(_items, _intel_results):
+            if isinstance(_intel, dict):
+                _key = _gr_normalize_domain_input(_dom)
+                _detail_cache[_key] = _intel
+                _session_records[_key] = _intel
+        _gr_save_details_cache(_detail_cache)
+        str_lit.session_state["cs_domain_intel_records"] = _session_records
+        str_lit.session_state["cs_last_domain_intel"] = next(
+            (x for x in reversed(_intel_results) if isinstance(x, dict)), {})
+    except Exception:
+        pass
     return _results, _found, _traces
 
 
@@ -17971,8 +18085,11 @@ if _cs_map_on:
                 _intel = resolve_global_domain_details(_cs_edit_dom, force_refresh=True)
                 str_lit.session_state["cs_last_domain_intel"] = _intel
                 str_lit.rerun()
+            _selected_key = _gr_normalize_domain_input(_cs_edit_dom)
             _last_intel = str_lit.session_state.get("cs_last_domain_intel") or {}
-            if _last_intel.get("domain") == _gr_normalize_domain_input(_cs_edit_dom):
+            if _last_intel.get("domain") != _selected_key:
+                _last_intel = (str_lit.session_state.get("cs_domain_intel_records") or {}).get(_selected_key) or _gr_load_details_cache().get(_selected_key) or {}
+            if _last_intel.get("domain") == _selected_key:
                 str_lit.markdown("**Country intelligence (separate dimensions)**")
                 _i1, _i2, _i3 = str_lit.columns(3)
                 _i1.metric("Company / HQ", _last_intel.get("company_country") or "Unverified")
@@ -17998,6 +18115,8 @@ if _cs_map_on:
             "the entire current list."
         )
         _all_intel_cache = _gr_load_details_cache()
+        _all_intel_cache.update(str_lit.session_state.get("cs_domain_intel_records") or {})
+        _all_intel_cache.update(str_lit.session_state.get("cs_all_domain_intel_last_run") or {})
         if str_lit.button(
             f"🔎 Investigate all {len(_cs_domains)} domains",
             key="cs_inspect_all_domain_intel", width="stretch"
@@ -18014,17 +18133,24 @@ if _cs_map_on:
             )
             str_lit.rerun()
         _all_intel_cache = _gr_load_details_cache()
+        _all_intel_cache.update(str_lit.session_state.get("cs_domain_intel_records") or {})
+        _all_intel_cache.update(str_lit.session_state.get("cs_all_domain_intel_last_run") or {})
         for _domain_idx, _domain_item in enumerate(_cs_domains):
             _domain_key = _gr_normalize_domain_input(_domain_item)
             _domain_intel = _all_intel_cache.get(_domain_key) if isinstance(_all_intel_cache, dict) else None
+            if (not isinstance(_domain_intel, dict)
+                    and (str_lit.session_state.get("cs_last_domain_intel") or {}).get("domain") == _domain_key):
+                _domain_intel = str_lit.session_state.get("cs_last_domain_intel")
             _domain_label = (
                 (_domain_intel or {}).get("company_country")
                 or (_domain_intel or {}).get("company_candidate")
                 or "Unverified"
             )
+            if isinstance(_domain_intel, dict) and _domain_intel.get("company_country") in _CS_BY_NAME:
+                _domain_label = f"{_domain_label} · {_domain_intel.get('confidence','unknown')}"
             with str_lit.expander(f"{_domain_item} — {_domain_label}", expanded=False):
                 if not isinstance(_domain_intel, dict):
-                    str_lit.caption("No saved investigation yet. Use the button below to inspect this domain.")
+                    str_lit.caption("No investigation record is available yet. Use Inspect / refresh below.")
                 else:
                     _di1, _di2, _di3 = str_lit.columns(3)
                     _di1.metric("Company / HQ", _domain_intel.get("company_country") or "Unverified")
@@ -18036,22 +18162,74 @@ if _cs_map_on:
                         str_lit.caption("Unverified candidate: " + str(_domain_intel.get("company_candidate")))
                     if _domain_intel.get("related_domains"):
                         str_lit.caption("Related domains: " + ", ".join(_domain_intel.get("related_domains") or []))
+                    _reason = _domain_intel.get("reasoning") or _gr_intel_reasoning(_domain_intel)
                     str_lit.caption(
                         f"Confidence: {_domain_intel.get('confidence', 'unknown')} · "
+                        f"Decision: {_reason.get('status', 'unresolved')} · "
+                        f"Evidence score: {_reason.get('evidence_score', 0)}/100 · "
                         f"Evidence records: {len(_domain_intel.get('evidence') or [])}"
                     )
-                    str_lit.json({
-                        "evidence": _domain_intel.get("evidence", []),
-                        "trace": _domain_intel.get("trace", []),
-                    })
+                    with str_lit.expander(f"📚 Evidence and trace — {_domain_item}", expanded=False):
+                        str_lit.json({
+                            "reasoning": _reason,
+                            "evidence": _domain_intel.get("evidence", []),
+                            "trace": _domain_intel.get("trace", []),
+                        })
                 if str_lit.button(
                     f"🔄 Inspect / refresh {_domain_item}",
                     key=f"cs_inspect_one_domain_{_domain_idx}", width="stretch"
                 ):
-                    str_lit.session_state["cs_last_domain_intel"] = resolve_global_domain_details(
-                        _domain_item, force_refresh=True
-                    )
+                    _fresh_intel = resolve_global_domain_details(_domain_item, force_refresh=True)
+                    _fresh_key = _gr_normalize_domain_input(_domain_item)
+                    _records = dict(str_lit.session_state.get("cs_domain_intel_records") or {})
+                    _records[_fresh_key] = _fresh_intel
+                    str_lit.session_state["cs_domain_intel_records"] = _records
+                    str_lit.session_state["cs_last_domain_intel"] = _fresh_intel
+                    _saved_cache = _gr_load_details_cache(); _saved_cache[_fresh_key] = _fresh_intel; _gr_save_details_cache(_saved_cache)
                     str_lit.rerun()
+
+        # Human review queue: uncertain/provisional and medium-confidence matches
+        # are individually accepted, edited-and-accepted, or declined by the user.
+        _review_candidates = []
+        _reviewed = _gr_load_review_queue()
+        for _dom in _cs_domains:
+            _key = _gr_normalize_domain_input(_dom)
+            _rec = _all_intel_cache.get(_key) if isinstance(_all_intel_cache, dict) else None
+            if not isinstance(_rec, dict):
+                continue
+            _suggested = _rec.get("company_country") or _rec.get("company_candidate")
+            _decision = (_reviewed.get(_key) or {}).get("decision")
+            _confidence_for_review = str(_rec.get("confidence") or "unknown").lower()
+            if (_suggested in _CS_BY_NAME
+                    and _confidence_for_review in ("low", "medium", "unknown")
+                    and _decision not in ("accepted", "declined")):
+                _review_candidates.append((_dom, _key, _rec, _suggested))
+        str_lit.markdown("#### 🧠 Country decisions needing your review")
+        if _review_candidates:
+            _review_labels = [f"{d} → {c} ({r.get('confidence','unknown')} confidence)" for d, _, r, c in _review_candidates]
+            _review_pick = str_lit.selectbox("Choose an individual domain to review", _review_labels, key="cs_review_domain_pick")
+            _ri = _review_labels.index(_review_pick)
+            _rdomain, _rkey, _rrec, _rsuggested = _review_candidates[_ri]
+            str_lit.caption(f"Suggested country: {_rsuggested} · Confidence: {_rrec.get('confidence','unknown')} · Evidence: {len(_rrec.get('evidence') or [])} record(s)")
+            with str_lit.expander(f"Inspect supporting evidence — {_rdomain}", expanded=True):
+                str_lit.json({"reasoning": _rrec.get("reasoning") or _gr_intel_reasoning(_rrec), "evidence": _rrec.get("evidence", []), "trace": _rrec.get("trace", [])})
+            _r_country = str_lit.selectbox("Country to send", list(_CS_COUNTRY_NAMES), index=list(_CS_COUNTRY_NAMES).index(_rsuggested), key="cs_review_country_edit")
+            _rv1, _rv2, _rv3 = str_lit.columns(3)
+            with _rv1:
+                if str_lit.button("✅ Accept & send", key="cs_review_accept", width="stretch"):
+                    if _cs_set_manual_override(_rkey, _rsuggested):
+                        _m2 = dict(str_lit.session_state.get("cs_map") or {}); _m2[_rkey] = _rsuggested; str_lit.session_state["cs_map"] = _m2; _cs_save_map(_m2)
+                        _reviewed[_rkey] = {"decision":"accepted", "country":_rsuggested, "reviewed_at":datetime.utcnow().isoformat()+"Z"}; _gr_save_review_queue(_reviewed); str_lit.session_state["_cs_flash"] = ("success", f"Accepted {_rkey} → {_rsuggested} and saved the manual override."); str_lit.rerun()
+            with _rv2:
+                if str_lit.button("✏️ Edit & send", key="cs_review_edit_send", width="stretch"):
+                    if _cs_set_manual_override(_rkey, _r_country):
+                        _m2 = dict(str_lit.session_state.get("cs_map") or {}); _m2[_rkey] = _r_country; str_lit.session_state["cs_map"] = _m2; _cs_save_map(_m2)
+                        _reviewed[_rkey] = {"decision":"accepted", "country":_r_country, "edited_from":_rsuggested, "reviewed_at":datetime.utcnow().isoformat()+"Z"}; _gr_save_review_queue(_reviewed); str_lit.session_state["_cs_flash"] = ("success", f"Saved your edited country for {_rkey}: {_r_country}."); str_lit.rerun()
+            with _rv3:
+                if str_lit.button("🚫 Decline", key="cs_review_decline", width="stretch"):
+                    _reviewed[_rkey] = {"decision":"declined", "suggested_country":_rsuggested, "reviewed_at":datetime.utcnow().isoformat()+"Z"}; _gr_save_review_queue(_reviewed); str_lit.session_state["_cs_flash"] = ("info", f"Declined the suggested country for {_rkey}. No country override was applied."); str_lit.rerun()
+        else:
+            str_lit.caption("No pending country suggestions. Unresolved domains remain available for further investigation.")
     else:
         str_lit.caption("No domains in this source to move.")
 
