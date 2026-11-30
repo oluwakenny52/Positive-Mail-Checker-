@@ -12734,7 +12734,9 @@ def process_accounts(text, previous_valid, progress=None):
 # @@END 086 PROCESS_ACCOUNTS
 
 # @@BLOCK 087 INPUT_UI deps=019,034,035,039,055,082,083,085,086
-# v13.92 GLOBAL COUNTRY RESOLVER: company identity + related-domain discovery,
+# v13.93 GLOBAL COUNTRY RESOLVER: company identity + related-domain discovery,
+# v13.93: migration-aware public search defaults, email-bridged related-domain evidence,
+# Jakarta/Indonesia address recognition, Brave NG market fallback, and per-domain intelligence UI.
 # Bing and DuckDuckGo public HTML fallbacks (no API keys), optional Brave/Microsoft APIs,
 # settings-aware cache, force-refresh controls, and separate location dimensions.
 # v13.86 FIX KW-5: mailsearch IS IMPORTED HERE, not only in block 109.
@@ -12905,14 +12907,33 @@ def _gr_ddg_flight_path() -> Path:
 
 def _gr_load_saved_settings() -> dict:
     p = _gr_settings_path()
+    data = {}
     if p.exists():
         try:
-            data = json.loads(p.read_text(encoding="utf-8"))
-            if isinstance(data, dict):
-                return data
+            loaded = json.loads(p.read_text(encoding="utf-8"))
+            if isinstance(loaded, dict):
+                data = loaded
         except Exception:
             pass
-    return {}
+    # One-time v13.93 migration: restore the user's previously requested
+    # "all country dimensions + both public search fallbacks" baseline.
+    # After this marker is written, the visible settings controls remain authoritative.
+    if int(data.get("resolver_preferences_version", 0) or 0) < 1:
+        data.update({
+            "use_company": "on",
+            "use_registrant": "on",
+            "use_hosting": "on",
+            "use_rdap": "on",
+            "use_ddg_search": "on",
+            "use_bing_html": "on",
+            "use_brave": "on",
+            "resolver_preferences_version": 1,
+        })
+        try:
+            _gr_save_settings(data)
+        except Exception:
+            pass
+    return data
 
 
 def _gr_save_settings(cfg: dict) -> None:
@@ -14843,7 +14864,7 @@ def resolve_global_domain(
 
 
 # ---------------------------------------------------------------------------
-# v13.91 VERIFIED GLOBAL COUNTRY INTELLIGENCE (replacement resolver layer)
+# v13.93 VERIFIED GLOBAL COUNTRY INTELLIGENCE (replacement resolver layer)
 # Main result = company/operating country. Registrant and hosting are separate.
 # Brave API + public Bing results page are independent search fallbacks.
 # Microsoft Web IQ is an optional additional API source when its key is configured.
@@ -14892,6 +14913,14 @@ def _gr_extract_org_country_from_text(text: str) -> Optional[str]:
     if not raw:
         return None
     low = raw.lower()
+    # Recognize well-known cities only inside an office/contact/address context.
+    # This supports real postal blocks such as "Main Office, Jakarta Selatan,
+    # DKI Jakarta" without treating an incidental city mention as company HQ.
+    if re.search(r"\b(main office|office|headquarters|head office|contact|address|postal address)\b", low):
+        if re.search(r"\b(jakarta|surabaya|bandung|bekasi|tangerang|depok|yogyakarta|medan|semarang)\b", low):
+            return "Indonesia"
+        if re.search(r"\b(lagos|abuja|port harcourt|ibadan|kano)\b", low):
+            return "Nigeria"
     # Strong headquarters / registered-office statements.
     for name in sorted(_CS_BY_NAME, key=len, reverse=True):
         nm = re.escape(name.lower())
@@ -14926,47 +14955,42 @@ def _gr_domain_brand(domain: str) -> str:
 
 
 def _gr_result_country(item: dict, domain: str, provider: str):
-    """Return an anchored company-country candidate with source provenance.
-
-    An exact input-domain mention or same-site result is strongest. A changed
-    domain is considered only when the full distinctive brand token appears in
-    the result title/snippet AND the result contains an explicit business or
-    location signal. This permits legitimate .com -> .co.id migrations while
-    avoiding loose substring matches such as Aldi/Altria for "alditra".
-    """
+    """Extract country evidence while distinguishing exact sites from related brands."""
     title = str(item.get("title") or "")
     content = str(item.get("content") or item.get("description") or item.get("snippet") or "")
     url = str(item.get("url") or item.get("link") or "")
-    host = ""
     try:
         host = (urllib.parse.urlsplit(url).hostname or "").lower().rstrip(".")
     except Exception:
-        pass
+        host = ""
     same_site = bool(host and (host == domain or host.endswith("." + domain)))
     combined = " ".join((title, content))
     haystack = combined.lower()
     exact_domain_mention = bool(domain and re.search(
         r"(?<![a-z0-9.-])" + re.escape(domain.lower()) + r"(?![a-z0-9.-])", haystack))
     brand = _gr_domain_brand(domain)
-    # Full-token match only; short brands are too collision-prone for alias discovery.
     brand_mention = bool(brand and len(brand) >= 5 and re.search(
         r"(?<![a-z0-9])" + re.escape(brand) + r"(?![a-z0-9])",
         re.sub(r"[^a-z0-9]+", " ", haystack)))
+    # A related site publishing an email on the original domain is a strong
+    # identity bridge, even when the original domain has migrated or is offline.
+    email_domain_match = bool(domain and re.search(
+        r"[A-Z0-9._%+\-]+@" + re.escape(domain.lower()) + r"(?=[\s>),;]|$)",
+        content, flags=re.I))
     business_context = bool(re.search(
         r"\b(company|corporation|corporate|headquarters|head office|registered office|"
-        r"contact|about us|our offices|business|founded|founded in|located|based in|"
-        r"address|jakarta|surabaya|bandung|lagos|abuja|london|new york)\b",
-        combined, flags=re.I))
-    anchored = same_site or exact_domain_mention or (brand_mention and business_context)
+        r"main office|office|contact|about us|our offices|business|founded|founded in|"
+        r"located|based in|address|postal|phone|telephone|jakarta|surabaya|bandung|"
+        r"lagos|abuja|london|new york)\b", combined, flags=re.I))
+    brand_alias = bool(brand_mention and business_context)
+    anchored = same_site or exact_domain_mention or email_domain_match or brand_alias
     if not anchored:
         return None
 
-    # Prefer explicit HQ/contact/address phrasing; only then use a location/country
-    # signal from a brand-anchored search result. Never infer from result host TLD.
     country = _gr_extract_structured_country_from_html(content)
     if not country:
         country = _gr_extract_org_country_from_text(combined)
-    if not country and (same_site or exact_domain_mention or brand_mention):
+    if not country:
         country = _gr_extract_country_from_text(combined)
     if not country:
         return None
@@ -14974,15 +14998,20 @@ def _gr_result_country(item: dict, domain: str, provider: str):
     explicit_company_context = bool(re.search(
         r"\b(headquartered|headquarters|head office|based in|registered office|principal office|"
         r"company address|business address|corporate office|contact address|postal address|"
-        r"incorporated in|located in|contact us|our offices)\b",
+        r"incorporated in|located in|contact us|our offices|main office)\b",
         combined, flags=re.I))
-    if not same_site and not exact_domain_mention and not (brand_mention and (explicit_company_context or business_context)):
+    if not same_site and not exact_domain_mention and not email_domain_match and not (
+            brand_mention and (explicit_company_context or business_context)):
         return None
     source_host = host or provider.lower().replace(" ", "-")
-    return {"country": country, "provider": provider, "host": source_host,
-            "url": url[:500], "same_site": same_site,
-            "brand_anchored": bool(brand_mention and not (same_site or exact_domain_mention)),
-            "excerpt": content[:900], "title": title[:250]}
+    return {
+        "country": country, "provider": provider, "host": source_host,
+        "url": url[:500], "same_site": same_site,
+        "brand_anchored": bool(brand_mention and not same_site),
+        "email_domain_match": email_domain_match,
+        "related_domain": bool(host and host != domain and not same_site),
+        "excerpt": content[:1200], "title": title[:250],
+    }
 
 
 def _gr_brave_api_evidence(query: str, domain: str = "", country: str = "US"):
@@ -15339,7 +15368,7 @@ def _gr_details_settings_fingerprint(cfg: dict) -> str:
     _microsoft_key = _gr_get_microsoft_web_iq_key()
     payload["brave_key_fingerprint"] = hashlib.sha256(_brave_key.encode("utf-8")).hexdigest()[:12] if _brave_key else "missing"
     payload["microsoft_key_fingerprint"] = hashlib.sha256(_microsoft_key.encode("utf-8")).hexdigest()[:12] if _microsoft_key else "missing"
-    payload["resolver_cache_schema"] = 2
+    payload["resolver_cache_schema"] = 3
     return hashlib.sha256(json.dumps(payload, sort_keys=True).encode("utf-8")).hexdigest()[:20]
 
 def resolve_global_domain_details(domain: str, force_refresh: bool = False) -> dict:
@@ -15444,7 +15473,7 @@ def resolve_global_domain_details(domain: str, force_refresh: bool = False) -> d
             trace.append("BING_HTML:off")
         if cfg.get("use_brave", "on") == "on":
             # Use different query intents across markets rather than repeating one query.
-            for _market, _q in zip(("US", "GB", "NG", "ID"),
+            for _market, _q in zip(("US", "GB", "ALL", "ID"),
                                    (queries[0], queries[4] if len(queries) > 4 else queries[1], queries[2], queries[5] if len(queries) > 5 else queries[3])):
                 tasks.append(("Brave", _q, _market))
         else:
@@ -15490,26 +15519,45 @@ def resolve_global_domain_details(domain: str, force_refresh: bool = False) -> d
             if country in _CS_BY_NAME and host:
                 by_country.setdefault(country, {})[host] = hit
         ranked = sorted(by_country.items(), key=lambda pair: len(pair[1]), reverse=True)
-        if ranked and len(ranked[0][1]) >= 2 and (len(ranked) == 1 or len(ranked[0][1]) > len(ranked[1][1])):
-            details["company_country"] = ranked[0][0]
-            details["confidence"] = "medium"
-            _hits_for_country = list(ranked[0][1].values())
-            _address_hits = [h for h in _hits_for_country if h.get("excerpt")]
-            if _address_hits:
-                details["company_address"] = _address_hits[0].get("excerpt")[:700]
-            _social_hosts = ("facebook.com", "linkedin.com", "instagram.com", "x.com", "twitter.com", "youtube.com")
-            _related = set()
-            for _h in _hits_for_country:
-                _host = str(_h.get("host") or "").lower()
-                if _host and _host != clean and not any(_host == x or _host.endswith("." + x) for x in _social_hosts):
-                    _related.add(_host)
-            details["related_domains"] = sorted(_related)[:12]
-            trace.append(f"COMPANY:corroborated_by_{len(ranked[0][1])}_independent_hosts({ranked[0][0]})")
-        elif ranked:
-            details["company_candidate"] = ranked[0][0]
-            details["confidence"] = "low"
-            details["related_domains"] = sorted({str(h.get("host") or "") for h in ranked[0][1].values() if h.get("host") and h.get("host") != clean})[:12]
-            trace.append(f"COMPANY:provisional_candidate({ranked[0][0]}; {len(ranked[0][1])} independent host(s); not assigned)")
+        if ranked:
+            _top_country, _top_hosts = ranked[0]
+            _top_hits = list(_top_hosts.values())
+            _strong_alias_hits = [
+                h for h in _top_hits
+                if h.get("related_domain") and h.get("brand_anchored")
+                and h.get("email_domain_match") and h.get("excerpt")
+            ]
+            _clear_winner = len(ranked) == 1 or len(_top_hosts) > len(ranked[1][1])
+            # One independently hosted alias is sufficient only when it links
+            # back to the exact queried domain via a published contact email,
+            # and its excerpt contains an office/address location signal.
+            _single_alias_verified = bool(_strong_alias_hits and _clear_winner)
+            _multi_host_verified = len(_top_hosts) >= 2 and _clear_winner
+            if _single_alias_verified or _multi_host_verified:
+                details["company_country"] = _top_country
+                details["confidence"] = "medium" if _single_alias_verified else "medium-high"
+                _address_hits = [h for h in _top_hits if h.get("excerpt")]
+                if _address_hits:
+                    details["company_address"] = _address_hits[0].get("excerpt")[:900]
+                _social_hosts = ("facebook.com", "linkedin.com", "instagram.com", "x.com", "twitter.com", "youtube.com")
+                _related = set()
+                for _h in _top_hits:
+                    _host = str(_h.get("host") or "").lower()
+                    if _host and _host != clean and not any(_host == x or _host.endswith("." + x) for x in _social_hosts):
+                        _related.add(_host)
+                details["related_domains"] = sorted(_related)[:12]
+                if _single_alias_verified:
+                    trace.append(f"COMPANY:verified_related_domain_email_bridge({len(_strong_alias_hits)} hit; {_top_country})")
+                else:
+                    trace.append(f"COMPANY:corroborated_by_{len(_top_hosts)}_independent_hosts({_top_country})")
+            else:
+                details["company_candidate"] = _top_country
+                details["confidence"] = "low"
+                details["related_domains"] = sorted({
+                    str(h.get("host") or "") for h in _top_hits
+                    if h.get("host") and h.get("host") != clean
+                })[:12]
+                trace.append(f"COMPANY:provisional_candidate({_top_country}; {len(_top_hosts)} independent host(s); not assigned)")
         else:
             trace.append("COMPANY:no corroborated country evidence")
 
@@ -17095,6 +17143,20 @@ if str_lit.session_state.get(_CS_OWNER_KEY) != _cs_owner:
     str_lit.session_state[_CS_OWNER_KEY] = _cs_owner
 if "cs_gr_settings" not in str_lit.session_state:
     str_lit.session_state["cs_gr_settings"] = _gr_normalize_cfg(_gr_load_saved_settings())
+else:
+    _session_gr = dict(str_lit.session_state.get("cs_gr_settings") or {})
+    if int(_session_gr.get("resolver_preferences_version", 0) or 0) < 1:
+        # Apply the one-time v13.93 baseline to long-lived Streamlit sessions too,
+        # not just to the on-disk settings file.
+        _saved_gr_migrated = _gr_load_saved_settings()
+        for _pref_key in (
+            "use_company", "use_registrant", "use_hosting", "use_rdap",
+            "use_ddg_search", "use_bing_html", "use_brave",
+            "resolver_preferences_version",
+        ):
+            if _pref_key in _saved_gr_migrated:
+                _session_gr[_pref_key] = _saved_gr_migrated[_pref_key]
+        str_lit.session_state["cs_gr_settings"] = _gr_normalize_cfg(_session_gr)
 if "cs_map" not in str_lit.session_state:
     str_lit.session_state["cs_map"] = _cs_load_map()
 if "cs_manual_overrides" not in str_lit.session_state:
@@ -17321,6 +17383,11 @@ else:
                 key="cs_gr_use_microsoft_web_iq",
                 help="Optional Microsoft Web IQ API. Add MICROSOFT_WEB_IQ_API_KEY to Streamlit Secrets. Separate from public Bing search.",
             )
+        str_lit.caption(
+            f"Active public search fallbacks: DuckDuckGo **{_gr_use_ddg_search.upper()}** · "
+            f"Bing HTML **{_gr_use_bing_html.upper()}** · Brave API **{_gr_use_brave.upper()}**. "
+            "Public Bing does not require a Microsoft API key; Microsoft Web IQ is a separate optional API."
+        )
         _gr_dim1, _gr_dim2, _gr_dim3 = str_lit.columns(3)
         with _gr_dim1:
             _gr_use_company = str_lit.selectbox(
@@ -17920,6 +17987,71 @@ if _cs_map_on:
                 str_lit.caption(f"TLD namespace: {_last_intel.get('tld_namespace_country') or 'Generic / unknown'} · Confidence: {_last_intel.get('confidence', 'unknown')}")
                 with str_lit.expander("Evidence and trace", expanded=False):
                     str_lit.json({"evidence": _last_intel.get("evidence", []), "trace": _last_intel.get("trace", [])})
+
+        # Per-domain results are kept separately. The old UI exposed only the
+        # currently selected domain, which made other domains look as if they
+        # had no evidence. This view shows each domain's cached investigation.
+        str_lit.markdown(f"#### 🌐 Country intelligence for all {len(_cs_domains)} domains")
+        str_lit.caption(
+            "Each domain has its own company/HQ, registrant, hosting, candidate, "
+            "related-domain evidence and trace. Inspect one domain or investigate "
+            "the entire current list."
+        )
+        _all_intel_cache = _gr_load_details_cache()
+        if str_lit.button(
+            f"🔎 Investigate all {len(_cs_domains)} domains",
+            key="cs_inspect_all_domain_intel", width="stretch"
+        ):
+            _batch_results = {}
+            with str_lit.spinner(f"Investigating {len(_cs_domains)} domain(s)..."):
+                for _batch_dom in _cs_domains:
+                    _batch_results[_batch_dom] = resolve_global_domain_details(
+                        _batch_dom, force_refresh=True
+                    )
+            str_lit.session_state["cs_all_domain_intel_last_run"] = _batch_results
+            str_lit.session_state["cs_last_domain_intel"] = (
+                next(reversed(list(_batch_results.values()))) if _batch_results else {}
+            )
+            str_lit.rerun()
+        _all_intel_cache = _gr_load_details_cache()
+        for _domain_idx, _domain_item in enumerate(_cs_domains):
+            _domain_key = _gr_normalize_domain_input(_domain_item)
+            _domain_intel = _all_intel_cache.get(_domain_key) if isinstance(_all_intel_cache, dict) else None
+            _domain_label = (
+                (_domain_intel or {}).get("company_country")
+                or (_domain_intel or {}).get("company_candidate")
+                or "Unverified"
+            )
+            with str_lit.expander(f"{_domain_item} — {_domain_label}", expanded=False):
+                if not isinstance(_domain_intel, dict):
+                    str_lit.caption("No saved investigation yet. Use the button below to inspect this domain.")
+                else:
+                    _di1, _di2, _di3 = str_lit.columns(3)
+                    _di1.metric("Company / HQ", _domain_intel.get("company_country") or "Unverified")
+                    _di2.metric("RDAP registrant", _domain_intel.get("registrant_country") or "Hidden / unknown")
+                    _di3.metric("Hosting", _domain_intel.get("hosting_country") or "Unknown")
+                    if _domain_intel.get("company_address"):
+                        str_lit.caption("Company address / source excerpt: " + str(_domain_intel.get("company_address"))[:900])
+                    if _domain_intel.get("company_candidate"):
+                        str_lit.caption("Unverified candidate: " + str(_domain_intel.get("company_candidate")))
+                    if _domain_intel.get("related_domains"):
+                        str_lit.caption("Related domains: " + ", ".join(_domain_intel.get("related_domains") or []))
+                    str_lit.caption(
+                        f"Confidence: {_domain_intel.get('confidence', 'unknown')} · "
+                        f"Evidence records: {len(_domain_intel.get('evidence') or [])}"
+                    )
+                    str_lit.json({
+                        "evidence": _domain_intel.get("evidence", []),
+                        "trace": _domain_intel.get("trace", []),
+                    })
+                if str_lit.button(
+                    f"🔄 Inspect / refresh {_domain_item}",
+                    key=f"cs_inspect_one_domain_{_domain_idx}", width="stretch"
+                ):
+                    str_lit.session_state["cs_last_domain_intel"] = resolve_global_domain_details(
+                        _domain_item, force_refresh=True
+                    )
+                    str_lit.rerun()
     else:
         str_lit.caption("No domains in this source to move.")
 
