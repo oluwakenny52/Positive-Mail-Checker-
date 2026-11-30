@@ -12752,7 +12752,7 @@ except Exception:
     mailsearch = None
 
 from collections import defaultdict, deque
-from datetime import datetime
+from datetime import datetime, timezone
 import glob
 import hashlib
 import html as _html_mod
@@ -12772,6 +12772,49 @@ from concurrent.futures import ThreadPoolExecutor, as_completed
 from pathlib import Path
 from typing import Callable, Optional, Tuple
 from urllib.parse import parse_qs, unquote, urlparse
+
+
+# Resolver worker context: capture per-user paths and optional API keys on the
+# Streamlit thread, then let background workers use only those immutable values.
+_GR_WORKER_CONTEXT = threading.local()
+if "_GR_ORIGINAL_USER_FILE" not in globals():
+    _GR_ORIGINAL_USER_FILE = user_file
+
+def _gr_contextual_user_file(name=""):
+    _ctx_map = getattr(_GR_WORKER_CONTEXT, "file_map", None)
+    if _ctx_map is not None:
+        _key = str(name or "")
+        if _key not in _ctx_map:
+            raise RuntimeError("worker requested uncaptured user file: " + _key)
+        return _ctx_map[_key]
+    return _GR_ORIGINAL_USER_FILE(name)
+
+user_file = _gr_contextual_user_file
+
+def _gr_copy_worker_context(fn):
+    _snapshot = {
+        "file_map": getattr(_GR_WORKER_CONTEXT, "file_map", None),
+        "active": bool(getattr(_GR_WORKER_CONTEXT, "active", False)),
+        "brave_key": getattr(_GR_WORKER_CONTEXT, "brave_key", ""),
+        "microsoft_key": getattr(_GR_WORKER_CONTEXT, "microsoft_key", ""),
+        "settings": getattr(_GR_WORKER_CONTEXT, "settings", None),
+    }
+    def _wrapped(*args, **kwargs):
+        for _key, _value in _snapshot.items():
+            setattr(_GR_WORKER_CONTEXT, _key, _value)
+        try:
+            return fn(*args, **kwargs)
+        finally:
+            for _key in _snapshot:
+                try:
+                    delattr(_GR_WORKER_CONTEXT, _key)
+                except AttributeError:
+                    pass
+    return _wrapped
+
+def _gr_utc_iso():
+    return datetime.now(timezone.utc).replace(microsecond=0).isoformat().replace("+00:00", "Z")
+
 
 try:
     from bs4 import BeautifulSoup as _BeautifulSoup
@@ -13076,6 +13119,10 @@ def _gr_snapshot_settings() -> dict:
 
 
 def _gr_get_settings() -> dict:
+    if getattr(_GR_WORKER_CONTEXT, "active", False):
+        _worker_cfg = getattr(_GR_WORKER_CONTEXT, "settings", None)
+        if isinstance(_worker_cfg, dict):
+            return _gr_normalize_cfg(_worker_cfg)
     with _GR_PROXY_LOCK:
         snap = dict(_GR_SNAPSHOT_SETTINGS) if isinstance(_GR_SNAPSHOT_SETTINGS, dict) else None
     if snap is not None:
@@ -14716,7 +14763,9 @@ def _gr_probe_site_direct(domain: str) -> Tuple[Optional[str], str]:
 
 
 def _gr_get_brave_api_key() -> str:
-    """Read an optional Brave Search API key from Streamlit secrets or env."""
+    """Read an optional Brave key; workers use the main-thread snapshot."""
+    if getattr(_GR_WORKER_CONTEXT, "active", False):
+        return str(getattr(_GR_WORKER_CONTEXT, "brave_key", "") or "").strip()
     key = str(os.environ.get("BRAVE_SEARCH_API_KEY", "") or "").strip()
     if key:
         return key
@@ -14914,6 +14963,8 @@ def resolve_global_domain(
 # ---------------------------------------------------------------------------
 
 def _gr_get_microsoft_web_iq_key() -> str:
+    if getattr(_GR_WORKER_CONTEXT, "active", False):
+        return str(getattr(_GR_WORKER_CONTEXT, "microsoft_key", "") or "").strip()
     key = str(os.environ.get("MICROSOFT_WEB_IQ_API_KEY", "") or "").strip()
     if key:
         return key
@@ -15487,7 +15538,7 @@ def _gr_company_site_evidence(domain: str):
     # every domain lookup wait through a long serial list of contact-page probes.
     try:
         with ThreadPoolExecutor(max_workers=4, thread_name_prefix="gr-site") as pool:
-            results = list(pool.map(_probe, urls))
+            results = list(pool.map(_gr_copy_worker_context(_probe), urls))
     except Exception as exc:
         results = []
         notes.append(f"site_workers:{type(exc).__name__}")
@@ -15604,7 +15655,7 @@ def resolve_global_domain_details(domain: str, force_refresh: bool = False) -> d
             if cached.get("settings_fingerprint") == settings_fingerprint:
                 try:
                     _checked = datetime.fromisoformat(str(cached["checked_at"]).replace("Z", "+00:00"))
-                    _age = (datetime.now(_checked.tzinfo) - _checked).total_seconds() if _checked.tzinfo else (datetime.utcnow() - _checked).total_seconds()
+                    _age = (datetime.now(_checked.tzinfo) - _checked).total_seconds() if _checked.tzinfo else (datetime.now(timezone.utc) - _checked.replace(tzinfo=timezone.utc)).total_seconds()
                 except Exception:
                     _age = 10**9
                 _ttl = 900
@@ -15743,7 +15794,8 @@ def resolve_global_domain_details(domain: str, force_refresh: bool = False) -> d
                 with ThreadPoolExecutor(max_workers=min(6, len(tasks)), thread_name_prefix="gr-search") as pool:
                     for _stage_q in _query_order:
                         _stage_tasks = [t for t in tasks if t[1] == _stage_q]
-                        for provider, q, market, hits, note in pool.map(_search_one, _stage_tasks):
+                        for provider, q, market, hits, note in pool.map(
+                                _gr_copy_worker_context(_search_one), _stage_tasks):
                             provider_hits.extend(hits or [])
                             _market_tag = f"/{market}" if market else ""
                             trace.append(f"{provider.upper().replace(' ', '_')}{_market_tag}[{q[:56]}]:{note}")
@@ -15825,7 +15877,7 @@ def resolve_global_domain_details(domain: str, force_refresh: bool = False) -> d
     details["evidence"] = evidence
     details["trace"] = trace
     details["reasoning"] = _gr_intel_reasoning(details)
-    details["checked_at"] = datetime.utcnow().replace(microsecond=0).isoformat() + "Z"
+    details["checked_at"] = _gr_utc_iso()
     details["settings_fingerprint"] = settings_fingerprint
     # Preserve an earlier verified company result if this refresh had only transient
     # network/provider failures. Never preserve an unverified Global/negative result.
@@ -17080,12 +17132,26 @@ def _cs_discover_country(domain, force_refresh=False):
 
 
 def _cs_discover_batch(domains, progress_cb=None, workers=None, force_refresh=False):
-    _gr_snapshot_settings()
+    # Capture per-user storage, settings and secrets on the Streamlit thread.
+    _worker_settings = _gr_snapshot_settings()
     _w_cfg = _cs_get_global_workers() if workers is None else _gr_int_setting(workers, 1, 1, 16)
     _items = list(domains or [])
     _total = len(_items)
     if _total == 0:
         return [], 0, []
+    _file_names = {
+        "", _GR_SETTINGS_FILE, _GR_DDG_FLIGHT_FILE,
+        "global_country_cache.json", "global_country_details_v2.json",
+        "global_country_review_queue_v1.json", "domain_country_manual_overrides.json",
+        "global_search_trace_log.json", _CS_FILE_NAME, _CS_SEL_NAME, "paste_accounts.txt", "inspect_cat.txt", "mail_results",
+    }
+    _worker_context = {
+        "file_map": {_name: _GR_ORIGINAL_USER_FILE(_name) for _name in _file_names},
+        "active": True,
+        "brave_key": _gr_get_brave_api_key(),
+        "microsoft_key": _gr_get_microsoft_web_iq_key(),
+        "settings": dict(_worker_settings),
+    }
     _results = [("", "")] * _total
     _intel_results = [None] * _total
     _done = 0
@@ -17094,11 +17160,19 @@ def _cs_discover_batch(domains, progress_cb=None, workers=None, force_refresh=Fa
     _pool_n = max(1, min(_w_cfg, _total))
 
     def _job(idx, dom):
-        return idx, _cs_discover_country(dom, force_refresh=force_refresh)
+        for _key, _value in _worker_context.items():
+            setattr(_GR_WORKER_CONTEXT, _key, _value)
+        try:
+            return idx, _cs_discover_country(dom, force_refresh=force_refresh)
+        finally:
+            for _key in _worker_context:
+                try:
+                    delattr(_GR_WORKER_CONTEXT, _key)
+                except AttributeError:
+                    pass
 
     with ThreadPoolExecutor(max_workers=_pool_n, thread_name_prefix="cs-geo") as _ex:
-        _futs = {_ex.submit(_job, _i, _d): (_i, _d)
-                 for _i, _d in enumerate(_items)}
+        _futs = {_ex.submit(_job, _i, _d): (_i, _d) for _i, _d in enumerate(_items)}
         for _fut in as_completed(_futs):
             _fallback_idx, _fallback_domain = _futs[_fut]
             try:
@@ -17110,16 +17184,12 @@ def _cs_discover_batch(domains, progress_cb=None, workers=None, force_refresh=Fa
                 _ctry = ""
                 _domain_label = str(_fallback_domain or "unknown")[:80]
                 _error_note = f"WORKER_ERROR:{type(_ex_err).__name__}"
-                _tline = (
-                    f"{datetime.now().strftime('%H:%M:%S')} MISS  "
-                    f"{_domain_label:<28} -> Global [{_error_note}]"
-                )
+                _tline = f"{datetime.now().strftime('%H:%M:%S')} MISS  {_domain_label:<28} -> Global [{_error_note}]"
                 _intel = {
                     "domain": _gr_normalize_domain_input(_fallback_domain),
                     "company_country": None, "company_candidate": None,
-                    "confidence": "unknown", "evidence": [],
-                    "trace": [_error_note], "review_status": "unresolved",
-                    "checked_at": datetime.utcnow().replace(microsecond=0).isoformat() + "Z",
+                    "confidence": "unknown", "evidence": [], "trace": [_error_note],
+                    "review_status": "unresolved", "checked_at": _gr_utc_iso(),
                 }
             with _cb_lock:
                 _results[_idx] = (_ctry, _tline)
@@ -17134,8 +17204,7 @@ def _cs_discover_batch(domains, progress_cb=None, workers=None, force_refresh=Fa
                         pass
 
     _traces = [_t for _, _t in _results if _t]
-    # Persist detailed results from the main Streamlit thread. Resolver workers may
-    # not have a Streamlit session context, so cache writes alone are insufficient.
+    # All Streamlit state and UI callbacks remain on the main thread.
     try:
         _detail_cache = _gr_load_details_cache()
         _session_records = dict(str_lit.session_state.get("cs_domain_intel_records") or {})
@@ -17171,10 +17240,18 @@ def _cs_load_manual_overrides():
         if not isinstance(data, dict):
             return {}
         out = {}
+        migrated_global = False
         for domain, country in data.items():
             d = _gr_normalize_domain_input(domain)
-            if d and isinstance(country, str) and (country in _CS_BY_NAME or country in (_CS_GLOBAL, _CS_PROVIDERS_GROUP)):
+            if not d or not isinstance(country, str):
+                continue
+            if country == _CS_GLOBAL:
+                migrated_global = True
+                continue
+            if country in _CS_BY_NAME or country == _CS_PROVIDERS_GROUP:
                 out[d] = country
+        if migrated_global:
+            _cs_save_manual_overrides(out)
         return out
     except Exception:
         return {}
@@ -17723,7 +17800,7 @@ def _gr_company_site_evidence(domain: str):
 
     try:
         with ThreadPoolExecutor(max_workers=5, thread_name_prefix="gr-official-site") as pool:
-            results = list(pool.map(_probe, urls))
+            results = list(pool.map(_gr_copy_worker_context(_probe), urls))
     except Exception as exc:
         results = []
         notes.append(f"site_workers:{type(exc).__name__}")
@@ -17777,7 +17854,7 @@ def _gr_review_upsert(domain: str, details: dict) -> None:
             if manual in _CS_COUNTRY_NAMES:
                 queue[domain] = {
                     "decision": "accepted", "country": manual,
-                    "decision_source": "human", "updated_at": datetime.utcnow().replace(microsecond=0).isoformat() + "Z",
+                    "decision_source": "human", "updated_at": _gr_utc_iso(),
                 }
             elif needs_review:
                 queue[domain] = {
@@ -17792,7 +17869,7 @@ def _gr_review_upsert(domain: str, details: dict) -> None:
                 }
             else:
                 queue.pop(domain, None)
-            queue["updated_at"] = datetime.utcnow().replace(microsecond=0).isoformat() + "Z"
+            queue["updated_at"] = _gr_utc_iso()
             _gr_save_review_queue(queue)
     except Exception:
         pass
@@ -17889,11 +17966,15 @@ def _cs_country_of(domain, mapping):
     try:
         state_manual = str_lit.session_state.get("cs_manual_overrides")
         if isinstance(state_manual, dict):
-            manual.update(state_manual)
+            manual.update({
+                _gr_normalize_domain_input(k): v
+                for k, v in state_manual.items()
+                if v in _CS_BY_NAME or v == _CS_PROVIDERS_GROUP
+            })
     except Exception:
         pass
     chosen = manual.get(d)
-    if chosen in _CS_COUNTRY_NAMES:
+    if chosen in _CS_BY_NAME or chosen == _CS_PROVIDERS_GROUP:
         return chosen
     try:
         detail = _gr_load_details_cache().get(d) or {}
@@ -17918,22 +17999,33 @@ def _cs_country_of(domain, mapping):
 
 
 def _cs_set_manual_override(domain, country):
-    """Persist an authoritative human decision, including a deliberate Global choice."""
+    """Save a country assignment, or reset Global back to unresolved."""
     d = _gr_normalize_domain_input(domain)
     if not d or country not in _CS_COUNTRY_NAMES:
         return False
     overrides = _cs_load_manual_overrides()
-    overrides[d] = country
+    if country == _CS_GLOBAL:
+        overrides.pop(d, None)
+    else:
+        overrides[d] = country
     if not _cs_save_manual_overrides(overrides):
         return False
     try:
         str_lit.session_state["cs_manual_overrides"] = dict(overrides)
-        str_lit.session_state["cs_manual_override_ver"] = _gr_int_setting(str_lit.session_state.get("cs_manual_override_ver"), 0, 0, 1_000_000_000) + 1
+        str_lit.session_state["cs_manual_override_ver"] = (
+            _gr_int_setting(str_lit.session_state.get("cs_manual_override_ver"), 0, 0, 1_000_000_000) + 1
+        )
         str_lit.session_state["_cs_rows_cache"] = {}
         mapping = dict(str_lit.session_state.get("cs_map") or {})
-        mapping[d] = country
+        if country == _CS_GLOBAL:
+            mapping.pop(d, None)
+        else:
+            mapping[d] = country
         str_lit.session_state["cs_map"] = mapping
-        str_lit.session_state["cs_map_ver"] = _gr_int_setting(str_lit.session_state.get("cs_map_ver"), 0, 0, 1_000_000_000) + 1
+        str_lit.session_state["cs_map_ver"] = (
+            _gr_int_setting(str_lit.session_state.get("cs_map_ver"), 0, 0, 1_000_000_000) + 1
+        )
+        _cs_save_map(mapping)
     except Exception:
         pass
     try:
@@ -17941,9 +18033,9 @@ def _cs_set_manual_override(domain, country):
         record = dict(cache.get(d) or {"domain": d, "evidence": [], "trace": []})
         prior_manual = record.get("manual_decision")
         if "automatic_company_country" not in record:
-            _automatic = (record.get("company_candidate") if prior_manual
-                          else (record.get("company_country") or record.get("company_candidate")))
-            record["automatic_company_country"] = _automatic if _automatic in _CS_BY_NAME else None
+            automatic = (record.get("company_candidate") if prior_manual
+                         else (record.get("company_country") or record.get("company_candidate")))
+            record["automatic_company_country"] = automatic if automatic in _CS_BY_NAME else None
         if "automatic_company_candidate" not in record:
             record["automatic_company_candidate"] = (
                 record.get("company_candidate") if prior_manual
@@ -17951,34 +18043,51 @@ def _cs_set_manual_override(domain, country):
             )
         if "automatic_confidence" not in record:
             record["automatic_confidence"] = record.get("confidence", "unknown")
-        now = datetime.utcnow().replace(microsecond=0).isoformat() + "Z"
+        now = _gr_utc_iso()
         history = list(record.get("manual_decision_history") or [])
         history.append({"country": country, "decision_source": "human", "decided_at": now})
         record["manual_decision_history"] = history[-50:]
-        record["manual_decision"] = {"country": country, "decision_source": "human", "decided_at": now}
-        if country in _CS_BY_NAME:
+        if country == _CS_GLOBAL:
+            record.pop("manual_decision", None)
+            record["company_country"] = None
+            record["company_candidate"] = record.get("automatic_company_country") or record.get("automatic_company_candidate")
+            record["confidence"] = record.get("automatic_confidence") or "unknown"
+            record["review_status"] = "unresolved"
+            record["investigation_state"] = "unresolved"
+            record["trace"] = list(record.get("trace") or []) + [
+                "MANUAL_OVERRIDE:cleared_by_Global_selection; domain_returned_to_unresolved"
+            ]
+            record["country_dimensions"] = dict(record.get("country_dimensions") or {})
+            record["country_dimensions"]["company_hq"] = None
+            queue = _gr_load_review_queue()
+            queue.pop(d, None)
+            queue["schema_version"] = _GR_REVIEW_SCHEMA_VERSION
+            _gr_save_review_queue(queue)
+            # Always remove the stale legacy country-cache entry on reset,
+            # even when ordinary automatic caching is switched off.
+            _gr_sync_cache_entry(d, None)
+        else:
+            record["manual_decision"] = {"country": country, "decision_source": "human", "decided_at": now}
             record["company_country"] = country
             record["company_candidate"] = None
             record["confidence"] = "human"
-        else:
-            record["company_country"] = None
-            record["company_candidate"] = (record.get("automatic_company_country")
-                                            or record.get("automatic_company_candidate"))
-            record["confidence"] = "human"
-        record["trace"] = list(record.get("trace") or []) + [f"MANUAL_OVERRIDE:saved({country})"]
-        record["country_dimensions"] = dict(record.get("country_dimensions") or {})
-        record["country_dimensions"]["company_hq"] = country if country in _CS_BY_NAME else None
+            record["trace"] = list(record.get("trace") or []) + [f"MANUAL_OVERRIDE:saved({country})"]
+            record["country_dimensions"] = dict(record.get("country_dimensions") or {})
+            record["country_dimensions"]["company_hq"] = country
+            queue = _gr_load_review_queue()
+            queue.pop(d, None)
+            queue["schema_version"] = _GR_REVIEW_SCHEMA_VERSION
+            queue[d] = {"decision": "accepted", "country": country,
+                        "decision_source": "human", "reviewed_at": now}
+            _gr_save_review_queue(queue)
+            if _gr_get_settings().get("cache_mode", "on") == "on":
+                _gr_sync_cache_entry(d, country)
         cache[d] = record
         _gr_save_details_cache(cache)
-        if _gr_get_settings().get("cache_mode", "on") == "on":
-            _gr_sync_cache_entry(d, record.get("company_country"))
-        queue = _gr_load_review_queue()
-        queue.pop(d, None)
-        queue["schema_version"] = _GR_REVIEW_SCHEMA_VERSION
-        queue[d] = {"decision": "accepted", "country": country, "decision_source": "human", "reviewed_at": now}
-        _gr_save_review_queue(queue)
     except Exception:
         pass
+    if country == _CS_GLOBAL:
+        return d not in _cs_load_manual_overrides()
     return _cs_load_manual_overrides().get(d) == country
 
 
@@ -18005,7 +18114,7 @@ def _cs_remove_manual_override(domain):
         record["company_candidate"] = candidate if not automatic else None
         record["confidence"] = record.get("automatic_confidence") or ("unknown" if not automatic else "medium")
         record.pop("manual_decision", None)
-        record["manual_decision_removed_at"] = datetime.utcnow().replace(microsecond=0).isoformat() + "Z"
+        record["manual_decision_removed_at"] = _gr_utc_iso()
         history = list(record.get("manual_decision_history") or [])
         history.append({"action": "removed", "decision_source": "human", "decided_at": record["manual_decision_removed_at"]})
         record["manual_decision_history"] = history[-50:]
@@ -18049,7 +18158,7 @@ def _gr_review_decide(domain: str, action: str, country: Optional[str] = None, n
         queue = _gr_load_review_queue()
         queue[d] = {"decision": "accepted", "country": selected,
                     "decision_source": "human", "note": str(note or "")[:500],
-                    "reviewed_at": datetime.utcnow().replace(microsecond=0).isoformat() + "Z"}
+                    "reviewed_at": _gr_utc_iso()}
         return _gr_save_review_queue(queue)
     # Declining a country suggestion means keep this domain in Global until the
     # user explicitly resets the manual decision; otherwise the next batch could
@@ -18058,7 +18167,7 @@ def _gr_review_decide(domain: str, action: str, country: Optional[str] = None, n
         return False
     cache = _gr_load_details_cache()
     record = dict(cache.get(d) or {"domain": d})
-    now = datetime.utcnow().replace(microsecond=0).isoformat() + "Z"
+    now = _gr_utc_iso()
     record["rejected_candidate"] = {"country": item.get("candidate_country") or item.get("country"),
                                     "reason": str(note or "declined")[:500],
                                     "decided_at": now}
@@ -18075,6 +18184,36 @@ def _gr_review_decide(domain: str, action: str, country: Optional[str] = None, n
     return _gr_save_review_queue(queue)
 
 
+def _cs_trace_path():
+    try:
+        return Path(user_file("global_search_trace_log.json"))
+    except Exception:
+        return Path("global_search_trace_log.json")
+
+
+def _cs_load_trace_log():
+    try:
+        _path = _cs_trace_path()
+        _data = json.loads(_path.read_text(encoding="utf-8")) if _path.exists() else []
+        if isinstance(_data, dict):
+            _data = _data.get("traces") or []
+        return [str(x) for x in _data if str(x).strip()][-250:] if isinstance(_data, list) else []
+    except Exception:
+        return []
+
+
+def _cs_save_trace_log(traces):
+    try:
+        _payload = [str(x) for x in (traces or []) if str(x).strip()][-250:]
+        with file_write_lock:
+            _atomic_write_text(str(_cs_trace_path()), json.dumps(
+                {"schema_version": 1, "traces": _payload}, indent=2, ensure_ascii=False
+            ))
+        return True
+    except Exception:
+        return False
+
+
 _cs_owner = _cache_owner()
 if str_lit.session_state.get(_CS_OWNER_KEY) != _cs_owner:
     for _k in ("cs_mode", "cs_source", "cs_keys", "cs_sent", "cs_map", "cs_map_ver",
@@ -18089,9 +18228,12 @@ if str_lit.session_state.get(_CS_OWNER_KEY) != _cs_owner:
                "cs_gr_use_company_search", "cs_gr_use_related_domains", "cs_gr_use_registrant",
                "cs_gr_use_hosting", "cs_gr_direct_fb", "cs_gr_ddg_mode", "cs_gr_ddg_max", "cs_gr_ddg_delay",
                "cs_gr_flight_workers", "cs_gr_global_workers",
-               "cs_manual_overrides", "cs_manual_override_ver", "cs_last_domain_intel"):
+               "cs_manual_overrides", "cs_manual_override_ver", "cs_last_domain_intel",
+               "cs_show_gr_settings"):
         str_lit.session_state.pop(_k, None)
     str_lit.session_state[_CS_OWNER_KEY] = _cs_owner
+if "cs_lookup_trace" not in str_lit.session_state:
+    str_lit.session_state["cs_lookup_trace"] = _cs_load_trace_log()
 if "cs_gr_settings" not in str_lit.session_state:
     str_lit.session_state["cs_gr_settings"] = _gr_normalize_cfg(_gr_load_saved_settings())
 else:
@@ -18266,7 +18408,11 @@ else:
              "accounts it holds. The sent section names them as one line, e.g. "
              "US, CA, DE and Global, and runs exactly those accounts.")
 
-    with str_lit.expander("⚙️ Global Resolver Settings — Company, RDAP, Hosting, Brave & Microsoft", expanded=True):
+    _show_gr_settings = str_lit.checkbox(
+        "⚙️ Global Resolver Settings — Company, RDAP, Hosting, Brave & Microsoft",
+        key="cs_show_gr_settings", value=False,
+    )
+    if _show_gr_settings:
         _cur_gr = _gr_normalize_cfg({
             **_gr_load_saved_settings(),
             **(str_lit.session_state.get("cs_gr_settings") or {}),
@@ -18784,6 +18930,7 @@ else:
                 _prev_trace = list(str_lit.session_state.get("cs_lookup_trace") or [])
                 _prev_trace.extend(_new_traces)
                 str_lit.session_state["cs_lookup_trace"] = _prev_trace[-250:]
+                _cs_save_trace_log(str_lit.session_state["cs_lookup_trace"])
                 if _found:
                     if _run_cache_on:
                         _gr_save_cache(_gr_cache)
@@ -18824,6 +18971,7 @@ else:
             with _tl2:
                 if str_lit.button("🧹 Clear trace", key="cs_clear_trace", width="stretch"):
                     str_lit.session_state["cs_lookup_trace"] = []
+                    _cs_save_trace_log([])
                     str_lit.rerun()
             with str_lit.container(height=240):
                 str_lit.code("\n".join(reversed(_cs_traces)), language="text")
@@ -18962,13 +19110,22 @@ if _cs_map_on:
                     str_lit.session_state["_cs_flash"] = ("error", "Could not persist the manual override. Check the app's writable user-data storage.")
                 else:
                     _m = dict(_cs_map)
-                    _m[_dom_to_move] = _cs_edit_ctry
+                    if _cs_edit_ctry == _CS_GLOBAL:
+                        _m.pop(_dom_to_move, None)
+                        _move_message = (
+                            f"Reset **{_dom_to_move}** to **Global / unresolved**. "
+                            "Its manual override was cleared; Search Global will include it again."
+                        )
+                    else:
+                        _m[_dom_to_move] = _cs_edit_ctry
+                        _move_message = (
+                            f"Moved **{_dom_to_move}** to "
+                            f"**{_cs_flag(_cs_edit_ctry)} {_cs_edit_ctry}**. Manual country override saved."
+                        )
                     str_lit.session_state["cs_map"] = _m
                     str_lit.session_state["cs_map_ver"] = _cs_ver + 1
                     _cs_save_map(_m)
-                    str_lit.session_state["_cs_flash"] = (
-                        "success", f"Moved **{_dom_to_move}** to "
-                                   f"**{_cs_flag(_cs_edit_ctry)} {_cs_edit_ctry}**. Manual override saved separately and protected from automatic lookup.")
+                    str_lit.session_state["_cs_flash"] = ("success", _move_message)
                 str_lit.rerun()
             if _cs_edit_dom in _cs_load_manual_overrides():
                 if str_lit.button("↩️ Reset manual override", key="cs_reset_manual_override", width="stretch"):
@@ -19129,7 +19286,7 @@ if _cs_map_on:
                         _audit_rec["manual_decision"].update({"action":"accept", "note":"Accepted from country review queue"})
                         _audit_rec["trace"] = list(_audit_rec.get("trace") or []) + ["MANUAL_REVIEW:accepted_candidate"]
                         _audit_cache[_rkey] = _audit_rec; _gr_save_details_cache(_audit_cache)
-                        _reviewed[_rkey] = {"decision":"accepted", "country":_rsuggested, "reviewed_at":datetime.utcnow().isoformat()+"Z"}; _gr_save_review_queue(_reviewed); str_lit.session_state["_cs_flash"] = ("success", f"Accepted {_rkey} → {_rsuggested} and saved the manual override."); str_lit.rerun()
+                        _reviewed[_rkey] = {"decision":"accepted", "country":_rsuggested, "reviewed_at":_gr_utc_iso()}; _gr_save_review_queue(_reviewed); str_lit.session_state["_cs_flash"] = ("success", f"Accepted {_rkey} → {_rsuggested} and saved the manual override."); str_lit.rerun()
             with _rv2:
                 if str_lit.button("✏️ Edit & send", key="cs_review_edit_send", width="stretch"):
                     if _cs_set_manual_override(_rkey, _r_country):
@@ -19139,7 +19296,7 @@ if _cs_map_on:
                         _audit_rec["manual_decision"].update({"action":"edit_accept", "note":"Edited and accepted from country review queue", "edited_from":_rsuggested})
                         _audit_rec["trace"] = list(_audit_rec.get("trace") or []) + ["MANUAL_REVIEW:edited_and_accepted"]
                         _audit_cache[_rkey] = _audit_rec; _gr_save_details_cache(_audit_cache)
-                        _reviewed[_rkey] = {"decision":"accepted", "country":_r_country, "edited_from":_rsuggested, "reviewed_at":datetime.utcnow().isoformat()+"Z"}; _gr_save_review_queue(_reviewed); str_lit.session_state["_cs_flash"] = ("success", f"Saved your edited country for {_rkey}: {_r_country}."); str_lit.rerun()
+                        _reviewed[_rkey] = {"decision":"accepted", "country":_r_country, "edited_from":_rsuggested, "reviewed_at":_gr_utc_iso()}; _gr_save_review_queue(_reviewed); str_lit.session_state["_cs_flash"] = ("success", f"Saved your edited country for {_rkey}: {_r_country}."); str_lit.rerun()
             with _rv3:
                 if str_lit.button("🚫 Decline", key="cs_review_decline", width="stretch"):
                     if _cs_set_manual_override(_rkey, _CS_GLOBAL):
@@ -19148,12 +19305,12 @@ if _cs_map_on:
                         str_lit.session_state["cs_map"] = _m2
                         _cs_save_map(_m2)
                         _audit_cache = _gr_load_details_cache(); _audit_rec = dict(_audit_cache.get(_rkey) or {"domain":_rkey})
-                        _audit_rec["rejected_candidate"] = {"country":_rsuggested, "reason":"Declined from country review queue", "decided_at":datetime.utcnow().isoformat()+"Z"}
+                        _audit_rec["rejected_candidate"] = {"country":_rsuggested, "reason":"Declined from country review queue", "decided_at":_gr_utc_iso()}
                         _audit_rec["manual_decision"] = dict(_audit_rec.get("manual_decision") or {})
                         _audit_rec["manual_decision"].update({"action":"decline", "note":"Declined from country review queue"})
                         _audit_rec["trace"] = list(_audit_rec.get("trace") or []) + ["MANUAL_REVIEW:declined_candidate; kept_in_Global"]
                         _audit_cache[_rkey] = _audit_rec; _gr_save_details_cache(_audit_cache)
-                        _reviewed[_rkey] = {"decision":"declined", "country":_CS_GLOBAL, "suggested_country":_rsuggested, "reviewed_at":datetime.utcnow().isoformat()+"Z"}; _gr_save_review_queue(_reviewed)
+                        _reviewed[_rkey] = {"decision":"declined", "country":_CS_GLOBAL, "suggested_country":_rsuggested, "reviewed_at":_gr_utc_iso()}; _gr_save_review_queue(_reviewed)
                         str_lit.session_state["_cs_flash"] = ("info", f"Declined the suggested country for {_rkey}. It will remain Global until you reset the manual decision.")
                     else:
                         str_lit.session_state["_cs_flash"] = ("error", f"Could not save the decline decision for {_rkey}.")
