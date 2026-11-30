@@ -676,6 +676,77 @@ def fit_css(font=None, scale=None):
 #         import importlib
 #         auth = importlib.reload(auth)
 
+# v13.86 FIX FIT-MEM-1: THE DISPLAY FIT PAIR HAD NO MEMORY OF ITS OWN.
+# fit() runs at block 007 on EVERY load and _fit_seed() only seeds when the key
+# is absent, so a fresh session started from the defaults, painted the defaults,
+# and then block 045 seeded whatever settings.json happened to hold from the
+# last Apply. A slider dragged without pressing Apply was therefore gone on the
+# next load, and the page visibly changed scale by itself. The pair now has its
+# own per-user file, written the moment a value is normalised or moved, read
+# before the first paint, and cleared by the Reset button. settings.json no
+# longer carries these two keys, so there is one source of truth.
+FIT_STATE_NAME = "fit.json"
+
+
+def _fit_path():
+    try:
+        return user_file(FIT_STATE_NAME)
+    except Exception:
+        return FIT_STATE_NAME
+
+
+def _fit_save(font=None, scale=None):
+    """Write this user's Display Fit pair. Never raises, never a bare write.
+
+    Called from the sliders' on_change and from fit() when it has just
+    normalised a value, so the file always holds the value that reached the CSS.
+    Written only when it actually differs, because fit() runs on every rerun.
+    """
+    import json
+    import os
+    if font is None or scale is None:
+        f, s, _z = _fit_values()
+    else:
+        f, s = font, scale
+    payload = {"font": int(f), "scale": int(s)}
+    path = _fit_path()
+    if not path:
+        return
+    try:
+        if os.path.exists(path):
+            try:
+                with open(path, encoding="utf-8") as fh:
+                    if json.load(fh) == payload:
+                        return
+            except Exception:
+                pass
+        tmp = path + ".tmp"
+        with open(tmp, "w", encoding="utf-8") as fh:
+            json.dump(payload, fh)
+        os.replace(tmp, path)
+    except Exception:
+        pass
+
+
+def _fit_load():
+    """The stored pair as (font, scale), or (None, None). Never raises."""
+    import json
+    import os
+    path = _fit_path()
+    if not path:
+        return (None, None)
+    try:
+        if not os.path.exists(path):
+            return (None, None)
+        with open(path, encoding="utf-8") as fh:
+            data = json.load(fh)
+        if not isinstance(data, dict):
+            return (None, None)
+        return (data.get("font"), data.get("scale"))
+    except Exception:
+        return (None, None)
+
+
 def _fit_seed():
     import streamlit as st
     ss = st.session_state
@@ -714,6 +785,20 @@ def _on_reset_click():
     st.session_state["_fit_reset"] = True
 
 
+def _on_fit_change():
+    """on_change handler for both sliders: store what the user just set.
+
+    Runs before the script body, so the file is already correct when fit()
+    paints this run - which is what stops the scale snapping back mid-session.
+    """
+    import streamlit as st
+    ss = st.session_state
+    _fit_save(_fit_read("ui_font_size", FIT_FONT_DEFAULT, FIT_FONT_MIN,
+                        FIT_FONT_MAX, int, FIT_FONT_PERCENT_ABOVE),
+              _fit_read("ui_content_scale", FIT_SCALE_DEFAULT, FIT_SCALE_MIN,
+                        FIT_SCALE_MAX, int, None, FIT_SCALE_FACTOR_BELOW))
+
+
 def fit(scope=None):
     """Inject the Display Fit CSS. Call EARLY - before the first widget."""
     import streamlit as st
@@ -721,7 +806,20 @@ def fit(scope=None):
     if ss.pop("_fit_reset", False):
         ss["ui_font_size"] = FIT_FONT_DEFAULT
         ss["ui_content_scale"] = FIT_SCALE_DEFAULT
+        _fit_save(FIT_FONT_DEFAULT, FIT_SCALE_DEFAULT)
     _fit_seed()
+    # v13.86 FIX FIT-MEM-1: A FRESH SESSION STARTS FROM THE STORED PAIR, BEFORE
+    # the first paint. _fit_seed() has just put the defaults on the keys (it only
+    # seeds when a key is absent, and on a fresh session both are), so the file
+    # has to be consulted here or the first paint is always the default size and
+    # the page visibly jumps when anything later re-fits.
+    if not ss.get("_fit_loaded"):
+        ss["_fit_loaded"] = True
+        _sf, _ss = _fit_load()
+        if _sf is not None:
+            ss["ui_font_size"] = _sf
+        if _ss is not None:
+            ss["ui_content_scale"] = _ss
     # Normalise BEFORE the widgets exist this run. An old factor (1.00) or an
     # old percent font (100) would otherwise sit outside the slider's range and
     # Streamlit would refuse to draw it.
@@ -733,6 +831,8 @@ def fit(scope=None):
                                        None, FIT_SCALE_FACTOR_BELOW)
 
     font, scale, _zoom = _fit_values()
+    # The clamp may have moved the value; store what actually reached the CSS.
+    _fit_save(font, scale)
     ss["_fit_injected_via"] = _fit_apply(fit_css(font, scale))
 
 
@@ -743,11 +843,14 @@ def fit_panel(scope=None):
     _fit_seed()
 
     with st.expander("🔎 Display Fit", expanded=False):
-        st.slider("Font size (px)", FIT_FONT_MIN, FIT_FONT_MAX, key="ui_font_size")
-        st.slider("Content scale (%)", FIT_SCALE_MIN, FIT_SCALE_MAX, key="ui_content_scale")
+        st.slider("Font size (px)", FIT_FONT_MIN, FIT_FONT_MAX, key="ui_font_size",
+                  on_change=_on_fit_change)
+        st.slider("Content scale (%)", FIT_SCALE_MIN, FIT_SCALE_MAX,
+                  key="ui_content_scale", on_change=_on_fit_change)
         st.caption(
             f"Live: font {ss.get('ui_font_size')}px, scale {ss.get('ui_content_scale')}%. "
-            "Scale zooms the page content only, never the sidebar."
+            "Scale zooms the page content only, never the sidebar. Both are "
+            "remembered for this passkey."
         )
         st.button("Reset Display Fit", key="ui_fit_rst_btn", width="stretch",
                   on_click=_on_reset_click)
