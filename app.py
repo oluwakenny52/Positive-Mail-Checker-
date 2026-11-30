@@ -12923,7 +12923,11 @@ def _gr_load_saved_settings() -> dict:
     # One-time v13.93 migration: restore the user's previously requested
     # "all country dimensions + both public search fallbacks" baseline.
     # After this marker is written, the visible settings controls remain authoritative.
-    if int(data.get("resolver_preferences_version", 0) or 0) < 1:
+    try:
+        _pref_version = int(data.get("resolver_preferences_version", 0) or 0)
+    except (TypeError, ValueError, OverflowError):
+        _pref_version = 0
+    if _pref_version < 1:
         data.update({
             "use_company": "on",
             "use_registrant": "on",
@@ -12999,12 +13003,21 @@ def _gr_get_ddg_passed_proxies() -> list:
     return _gr_sort_proxies_silently(out)
 
 
+def _gr_int_setting(value, default: int, minimum: int, maximum: int) -> int:
+    """Parse a persisted numeric setting without allowing bad JSON to crash a run."""
+    try:
+        parsed = int(value)
+    except (TypeError, ValueError, OverflowError):
+        parsed = int(default)
+    return max(minimum, min(maximum, parsed))
+
+
 def _gr_normalize_cfg(raw_cfg: Optional[dict]) -> dict:
     cfg = dict(_GR_DEFAULT_SETTINGS)
     if isinstance(raw_cfg, dict):
         cfg.update(raw_cfg)
-    cfg["proxy_tries"] = max(1, min(25, int(cfg.get("proxy_tries") or 5)))
-    cfg["max_ip_fails"] = max(1, min(15, int(cfg.get("max_ip_fails") or 2)))
+    cfg["proxy_tries"] = _gr_int_setting(cfg.get("proxy_tries", 5), 5, 1, 25)
+    cfg["max_ip_fails"] = _gr_int_setting(cfg.get("max_ip_fails", 2), 2, 1, 15)
     cfg["proxy_sources"] = str(cfg.get("proxy_sources") or "all").strip().lower()
     cfg["reuse_skipped"] = "on" if str(cfg.get("reuse_skipped") or "on").strip().lower() == "on" else "off"
     cfg["reuse_wait_unit"] = "min" if str(cfg.get("reuse_wait_unit") or "sec").strip().lower() == "min" else "sec"
@@ -13034,13 +13047,13 @@ def _gr_normalize_cfg(raw_cfg: Optional[dict]) -> dict:
     cfg["use_brave"] = "off" if str(cfg.get("use_brave") or "on").strip().lower() == "off" else "on"
     ddg_mode = str(cfg.get("ddg_proxy_mode") or "prefer_test_flight").strip().lower()
     cfg["ddg_proxy_mode"] = ddg_mode if ddg_mode in _GR_DDG_MODES else "prefer_test_flight"
-    cfg["ddg_flight_max_test"] = max(1, min(200, int(cfg.get("ddg_flight_max_test") or 12)))
+    cfg["ddg_flight_max_test"] = _gr_int_setting(cfg.get("ddg_flight_max_test", 12), 12, 1, 200)
     try:
         cfg["ddg_flight_delay_sec"] = max(0.0, min(10.0, float(cfg.get("ddg_flight_delay_sec", 1.2))))
     except Exception:
         cfg["ddg_flight_delay_sec"] = 1.2
-    cfg["ddg_flight_workers"] = max(1, min(16, int(cfg.get("ddg_flight_workers") or 1)))
-    cfg["global_search_workers"] = max(1, min(16, int(cfg.get("global_search_workers") or 3)))
+    cfg["ddg_flight_workers"] = _gr_int_setting(cfg.get("ddg_flight_workers", 1), 1, 1, 16)
+    cfg["global_search_workers"] = _gr_int_setting(cfg.get("global_search_workers", 3), 3, 1, 16)
     return cfg
 
 
@@ -13477,7 +13490,7 @@ def _gr_lookup_rdap_live(domain: str, timeout: float = 6.5) -> Tuple[Optional[st
 
         return None, "RDAP:no country"
     except Exception as exc:
-        err_code = getattr(exc, "code", None)
+        err_code = _gr_http_error_code(exc)
         if err_code is not None:
             return None, f"RDAP:HTTP {err_code}"
         return None, f"RDAP:ERR {type(exc).__name__}"
@@ -13586,7 +13599,7 @@ def _gr_collect_proxy_candidates(
 ) -> list:
     candidates = []
     seen = set()
-    target_n = max(1, min(200, int(max_candidates or 200)))
+    target_n = _gr_int_setting(max_candidates or 200, 200, 1, 200)
 
     def _add(val):
         if not val or len(candidates) >= target_n:
@@ -13873,7 +13886,7 @@ def _gr_http_request(
                 _gr_record_proxy_outcome(px_url, succeeded=True, cfg=cfg)
                 return resp
             except Exception as exc:
-                err_code = getattr(exc, "code", None)
+                err_code = _gr_http_error_code(exc)
                 detail = f"HTTP {err_code}" if err_code is not None else f"{type(exc).__name__}: {str(exc)[:60]}"
                 last_exc = RuntimeError(f"{detail} ({_gr_mask_proxy_url(px_url)})")
                 if not (is_site_probe and err_code in (401, 403, 404)):
@@ -13937,6 +13950,26 @@ def _gr_extract_resp_code_and_body(resp, max_bytes: int = 262144) -> Tuple[int, 
     return status_code, body
 
 
+def _gr_http_error_code(exc) -> Optional[int]:
+    """Recover an HTTP status from HTTPError or proxy-wrapped RuntimeError messages."""
+    for attr in ("code", "status_code", "status"):
+        value = getattr(exc, attr, None)
+        try:
+            if value is not None:
+                code = int(value)
+                if 100 <= code <= 599:
+                    return code
+        except (TypeError, ValueError, OverflowError):
+            pass
+    match = re.search(r"\bHTTP\s+(\d{3})\b", str(exc or ""), re.I)
+    if match:
+        try:
+            return int(match.group(1))
+        except (TypeError, ValueError, OverflowError):
+            pass
+    return None
+
+
 def _gr_parse_ddg_snippets(raw_body: str, limit: int = 6) -> list:
     snippets = []
     if _HAS_BS4 and _BeautifulSoup is not None:
@@ -13995,7 +14028,7 @@ def _gr_classify_flight_failure(
     exc: Optional[Exception] = None,
 ) -> str:
     if exc is not None:
-        err_code = getattr(exc, "code", None)
+        err_code = _gr_http_error_code(exc)
         if err_code is not None:
             return f"HTTP {err_code}"
         ename = type(exc).__name__
@@ -14149,7 +14182,7 @@ def _gr_probe_single_proxy_ddg(
         }
     except Exception as exc:
         ms = round((time.perf_counter() - t0) * 1000)
-        err_code = getattr(exc, "code", None)
+        err_code = _gr_http_error_code(exc)
         fail_cat = _gr_classify_flight_failure(err_code, 0, "", exc=exc)
         raw_detail = f"HTTP {err_code}" if err_code is not None else f"{type(exc).__name__}: {str(exc)[:60]}"
         reason_str = f"{fail_cat} ({raw_detail})"
@@ -14215,7 +14248,7 @@ def run_ddg_proxy_test_flight(
 
     limit_n = max(1, min(200, int(max_candidates or active_cfg.get("ddg_flight_max_test") or 12)))
     pace_s = float(active_cfg.get("ddg_flight_delay_sec", 1.2) if delay_sec is None else delay_sec)
-    worker_n = max(1, min(16, int(workers or active_cfg.get("ddg_flight_workers") or 1)))
+    worker_n = _gr_int_setting(workers or active_cfg.get("ddg_flight_workers") or 1, 1, 1, 16)
     candidates = _gr_sort_proxies_silently(
         _gr_collect_proxy_candidates(
             domain="",
@@ -14267,22 +14300,26 @@ def run_ddg_proxy_test_flight(
             return i_zero, _gr_probe_single_proxy_ddg(px_url)
 
         with ThreadPoolExecutor(max_workers=pool_n, thread_name_prefix="ddg-flight") as _ex:
-            futs = [_ex.submit(_fl_job, i, px) for i, px in enumerate(candidates)]
+            futs = {_ex.submit(_fl_job, i, px): (i, px)
+                    for i, px in enumerate(candidates)}
             for fut in as_completed(futs):
+                _fallback_i, _fallback_px = futs[fut]
                 try:
                     i_zero, res = fut.result()
+                    if i_zero != _fallback_i:
+                        raise RuntimeError("test-flight worker returned a mismatched index")
                 except Exception as exc:
-                    i_zero = 0
+                    i_zero = _fallback_i
                     res = {
-                        "proxy_url": "",
-                        "masked": "worker",
+                        "proxy_url": _fallback_px,
+                        "masked": _gr_mask_proxy_url(_fallback_px),
                         "passed": False,
                         "status": None,
                         "results_count": 0,
                         "ms": 0,
                         "reason": f"Worker error: {type(exc).__name__}",
                         "failure_category": f"Worker Error ({type(exc).__name__})",
-                        "trace_lines": [f"{datetime.now().strftime('%H:%M:%S')} ERR   worker -> {type(exc).__name__}"],
+                        "trace_lines": [f"{datetime.now().strftime('%H:%M:%S')} ERR   {_gr_mask_proxy_url(_fallback_px)} -> {type(exc).__name__}"],
                     }
                 with prog_lock:
                     ordered_results[i_zero] = res
@@ -14463,7 +14500,7 @@ def _gr_search_ddg_lite(query: str, domain: str = "") -> Tuple[Optional[str], st
     except Exception as exc:
         with _GR_DDG_LOCK:
             _GR_LAST_DDG_CALL = time.time()
-        err_code = getattr(exc, "code", None)
+        err_code = _gr_http_error_code(exc)
         msg = f"HTTP {err_code}" if err_code is not None else str(exc)[:80]
         return None, f"WEB(ddg_lite):ERR {msg}"
 
@@ -14533,7 +14570,7 @@ def _gr_search_ddg_html(query: str, domain: str = "") -> Tuple[Optional[str], st
     except Exception as exc:
         with _GR_DDG_LOCK:
             _GR_LAST_DDG_CALL = time.time()
-        err_code = getattr(exc, "code", None)
+        err_code = _gr_http_error_code(exc)
         msg = f"HTTP {err_code}" if err_code is not None else str(exc)[:80]
         lite_c, lite_n = _gr_search_ddg_lite(query, domain=domain)
         if lite_c:
@@ -14599,7 +14636,7 @@ def _gr_search_bing_html(query: str, domain: str = "") -> Tuple[Optional[str], s
     except Exception as exc:
         with _GR_BING_LOCK:
             _GR_LAST_BING_CALL = time.time()
-        err_code = getattr(exc, "code", None)
+        err_code = _gr_http_error_code(exc)
         msg = f"HTTP {err_code}" if err_code is not None else str(exc)[:80]
         return None, f"WEB(bing):ERR {msg}"
 
@@ -14651,7 +14688,7 @@ def _gr_probe_site_direct(domain: str) -> Tuple[Optional[str], str]:
             else:
                 notes.append(f"{short_host}:HTTP {status_code}")
         except Exception as exc:
-            err_code = getattr(exc, "code", None)
+            err_code = _gr_http_error_code(exc)
             if err_code is not None:
                 notes.append(f"{short_host}:HTTP {err_code} ({type(exc).__name__})")
             else:
@@ -14968,9 +15005,14 @@ def _gr_intel_reasoning(details: dict) -> dict:
         countries.setdefault(country, []).append(score)
     ranked = sorted(((c, max(v)) for c, v in countries.items()), key=lambda x: x[1], reverse=True)
     # Conflicts require competing company evidence, not merely a different RDAP country.
-    conflict = len([c for c, score in ranked if score >= 25]) > 1
+    manual_decision = details.get("manual_decision")
+    conflict = (not manual_decision and
+                (len([c for c, score in ranked if score >= 25]) > 1
+                 or bool(details.get("official_site_conflict"))))
     best_score = ranked[0][1] if ranked else 0
-    if company in _CS_BY_NAME:
+    if manual_decision:
+        status = "human_decision"
+    elif company in _CS_BY_NAME:
         status = "verified_match" if details.get("confidence") in ("high", "medium-high") else "provisional_match"
     elif details.get("company_candidate") in _CS_BY_NAME:
         status = "needs_review"
@@ -14981,8 +15023,9 @@ def _gr_intel_reasoning(details: dict) -> dict:
     return {"status": status, "evidence_score": best_score,
             "country_scores": {c: max(v) for c, v in countries.items()},
             "conflicting_company_countries": conflict,
-            "stop_reason": ("Strong official/identity-linked evidence found" if company and best_score >= 75 and not conflict
-                            else "Continue fallback search or request human review"),
+            "stop_reason": ("Human decision is authoritative" if manual_decision
+                            else ("Strong official/identity-linked evidence found" if company and best_score >= 75 and not conflict
+                                  else "Continue fallback search or request human review")),
             "limitations": ["RDAP registrant country is not company headquarters",
                             "Hosting/IP country is not company headquarters",
                             "TLD namespace is not proof of company location"]}
@@ -15027,11 +15070,18 @@ def _gr_extract_org_country_from_text(text: str) -> Optional[str]:
 
 
 def _gr_domain_brand(domain: str) -> str:
-    labels = str(domain or "").lower().split(".")
-    if len(labels) >= 2:
-        brand = labels[-2]
+    """Return the registrable brand label, respecting multi-label ccTLD suffixes."""
+    clean = str(domain or "").lower().strip().strip(".")
+    if clean.startswith("www."):
+        clean = clean[4:]
+    suffix = next((item for item in sorted(_GR_CCTLD_TO_COUNTRY, key=len, reverse=True)
+                   if clean.endswith(item)), None)
+    if suffix:
+        stem = clean[:-len(suffix)].rstrip(".")
+        brand = stem.split(".")[-1] if stem else ""
     else:
-        brand = labels[0] if labels else ""
+        labels = clean.split(".")
+        brand = labels[-2] if len(labels) >= 2 else (labels[0] if labels else "")
     return re.sub(r"[^a-z0-9]", "", brand)
 
 
@@ -15047,9 +15097,22 @@ def _gr_result_country(item: dict, domain: str, provider: str):
     same_site = bool(host and (host == domain or host.endswith("." + domain)))
     combined = " ".join((title, content))
     haystack = combined.lower()
+    # Do not let a published email address alone masquerade as an exact-domain
+    # citation. It is tracked separately as an identity bridge below.
+    _without_domain_email = re.sub(
+        r"[A-Z0-9._%+\-]+@" + re.escape(domain.lower()) if domain else r"$^",
+        " ", haystack, flags=re.I)
     exact_domain_mention = bool(domain and re.search(
-        r"(?<![a-z0-9.-])" + re.escape(domain.lower()) + r"(?![a-z0-9.-])", haystack))
+        r"(?<![a-z0-9.-])" + re.escape(domain.lower()) + r"(?![a-z0-9.-])", _without_domain_email))
     brand = _gr_domain_brand(domain)
+    host_brand = _gr_domain_brand(host) if host else ""
+    related_brand_match = bool(
+        brand and len(brand) >= 5 and host_brand
+        and (host_brand == brand
+             or (host_brand.startswith(brand) and len(host_brand) - len(brand) <= 8)
+             or (brand.startswith(host_brand) and len(brand) - len(host_brand) <= 3))
+    )
+    related_domain = bool(host and not same_site and related_brand_match)
     brand_mention = bool(brand and len(brand) >= 5 and re.search(
         r"(?<![a-z0-9])" + re.escape(brand) + r"(?![a-z0-9])",
         re.sub(r"[^a-z0-9]+", " ", haystack)))
@@ -15070,9 +15133,9 @@ def _gr_result_country(item: dict, domain: str, provider: str):
 
     country = _gr_extract_structured_country_from_html(content)
     if not country:
+        # Search snippets are leads, not a reason to fall back to loose city,
+        # language, phone-code or market mentions. Require explicit HQ/address context.
         country = _gr_extract_org_country_from_text(combined)
-    if not country:
-        country = _gr_extract_country_from_text(combined)
     if not country:
         return None
 
@@ -15084,7 +15147,12 @@ def _gr_result_country(item: dict, domain: str, provider: str):
     if not same_site and not exact_domain_mention and not email_domain_match and not (
             brand_mention and (explicit_company_context or business_context)):
         return None
-    source_host = host or provider.lower().replace(" ", "-")
+    # Collapse www and all target-domain subdomains to one source so one site
+    # cannot appear to be multiple independent corroborating hosts.
+    source_host = (domain if same_site else (host[4:] if host.startswith("www.") else host)) or provider.lower().replace(" ", "-")
+    address_context = bool(re.search(
+        r"\b(address|postal address|registered office|sede legale|sede operativa|domicilio social)\b",
+        combined, flags=re.I))
     return {
         "country": country, "provider": provider, "host": source_host,
         "url": url[:500], "same_site": same_site,
@@ -15097,7 +15165,8 @@ def _gr_result_country(item: dict, domain: str, provider: str):
                         (["exact_domain_mention"] if exact_domain_mention else []) +
                         (["published_original_domain_email"] if email_domain_match else []) +
                         (["brand_plus_business_context"] if brand_alias else []),
-        "related_domain": bool(host and host != domain and not same_site),
+        "related_domain": related_domain,
+        "address_excerpt": content[:900] if address_context else None,
         "excerpt": content[:1200], "title": title[:250],
     }
 
@@ -15160,6 +15229,45 @@ def _gr_ddg_html_evidence(query: str, domain: str = ""):
                         href = unquote(parse_qs(urlparse(href).query).get("uddg", [href])[0])
                     rows.append({"title": a.get_text(" ", strip=True) if a else "", "url": href,
                                  "content": sn.get_text(" ", strip=True) if sn else node.get_text(" ", strip=True)})
+        else:
+            # Regex fallback keeps DDG useful when the optional BeautifulSoup
+            # dependency is absent; HTTP 200 with zero parsed rows is not a parser success.
+            if lite:
+                trs = re.findall(r"<tr\b[^>]*>(.*?)</tr>", body, flags=re.I | re.S)
+                for i, tr in enumerate(trs):
+                    a = re.search(r"<a\b([^>]*)>(.*?)</a>", tr, flags=re.I | re.S)
+                    if not a or "result-link" not in a.group(1).lower():
+                        continue
+                    href_m = re.search(r"href=[\"']([^\"']+)", a.group(1), flags=re.I)
+                    href = html.unescape(href_m.group(1)) if href_m else ""
+                    if "uddg=" in href:
+                        href = unquote(parse_qs(urlparse(href).query).get("uddg", [href])[0])
+                    nxt = trs[i + 1] if i + 1 < len(trs) else ""
+                    rows.append({"title": re.sub(r"\s+", " ", re.sub(r"<[^>]+>", " ", a.group(2))).strip(),
+                                 "url": href, "content": re.sub(r"\s+", " ", re.sub(r"<[^>]+>", " ", nxt)).strip()})
+                    if len(rows) >= 10:
+                        break
+            else:
+                anchors = re.findall(r"<a\b[^>]*>.*?</a>", body, flags=re.I | re.S)
+                snippets = re.findall(r"<a\b[^>]*>.*?</a>", body, flags=re.I | re.S)
+                _snippet_texts = []
+                for item in snippets:
+                    attrs = item[:item.find(">") + 1].lower()
+                    if "result__snippet" in attrs:
+                        _snippet_texts.append(re.sub(r"\s+", " ", re.sub(r"<[^>]+>", " ", item[item.find(">") + 1:item.rfind("</a>")])).strip())
+                for item in anchors:
+                    attrs = item[:item.find(">") + 1]
+                    if "result__a" not in attrs.lower():
+                        continue
+                    href_m = re.search(r"href=[\"']([^\"']+)", attrs, flags=re.I)
+                    href = html.unescape(href_m.group(1)) if href_m else ""
+                    if "uddg=" in href:
+                        href = unquote(parse_qs(urlparse(href).query).get("uddg", [href])[0])
+                    title = re.sub(r"\s+", " ", re.sub(r"<[^>]+>", " ", item[item.find(">") + 1:item.rfind("</a>")])).strip()
+                    rows.append({"title": title, "url": href,
+                                 "content": _snippet_texts[len(rows)] if len(rows) < len(_snippet_texts) else ""})
+                    if len(rows) >= 10:
+                        break
         return rows
     notes=[]
     try:
@@ -15178,7 +15286,7 @@ def _gr_ddg_html_evidence(query: str, domain: str = ""):
         else:
             notes.append(f"DDG_HTML:HTTP {code}")
     except Exception as exc:
-        _status = getattr(exc, "code", None)
+        _status = _gr_http_error_code(exc)
         if _status in (202, 401, 403, 407, 429):
             _gr_record_ddg_status(_status)
             _tag = "BLOCKED_CHALLENGE" if _status in (202, 403) else "REQUEST_REJECTED"
@@ -15203,7 +15311,7 @@ def _gr_ddg_html_evidence(query: str, domain: str = ""):
             return hits, " | ".join(notes)
         notes.append(f"DDG_LITE:HTTP {code}")
     except Exception as exc:
-        _status = getattr(exc, "code", None)
+        _status = _gr_http_error_code(exc)
         if _status in (202, 401, 403, 407, 429):
             _gr_record_ddg_status(_status)
             _tag = "BLOCKED_CHALLENGE" if _status in (202, 403) else "REQUEST_REJECTED"
@@ -15296,7 +15404,7 @@ def _gr_bing_html_evidence(query: str, domain: str = ""):
     except Exception as exc:
         with _GR_BING_LOCK:
             _GR_LAST_BING_CALL = time.time()
-        code = getattr(exc, "code", None)
+        code = _gr_http_error_code(exc)
         return [], f"BING_HTML:{'HTTP '+str(code) if code else 'ERR '+type(exc).__name__}"
 
 
@@ -15455,7 +15563,7 @@ def _gr_lookup_rdap_registrant(domain: str, timeout: float = 7.0):
         country = walk(payload.get("entities") or [])
         return country, (f"RDAP_REGISTRANT:matched({country})" if country else "RDAP_REGISTRANT:hidden_or_unavailable")
     except Exception as exc:
-        code = getattr(exc, "code", None)
+        code = _gr_http_error_code(exc)
         return None, f"RDAP_REGISTRANT:{'HTTP '+str(code) if code else 'ERR '+type(exc).__name__}"
 
 
@@ -15499,7 +15607,7 @@ def resolve_global_domain_details(domain: str, force_refresh: bool = False) -> d
                     _age = (datetime.now(_checked.tzinfo) - _checked).total_seconds() if _checked.tzinfo else (datetime.utcnow() - _checked).total_seconds()
                 except Exception:
                     _age = 10**9
-                _ttl = 900 if cached.get("company_country") or cached.get("registrant_country") else 120
+                _ttl = 900
                 if 0 <= _age < _ttl:
                     cached = dict(cached)
                     cached["trace"] = list(cached.get("trace") or []) + [f"DETAIL_CACHE:hit ({_ttl}s TTL; settings match)"]
@@ -15549,6 +15657,8 @@ def resolve_global_domain_details(domain: str, force_refresh: bool = False) -> d
                 None, "OFFICIAL_SITE:invalid_helper_result", "unknown", None, None
             )
         trace.append(site_note)
+        if "conflicting_company_countries" in str(site_note):
+            details["official_site_conflict"] = True
         if company in _CS_BY_NAME:
             details["company_country"] = company
             details["company_address"] = company_address
@@ -15595,7 +15705,9 @@ def resolve_global_domain_details(domain: str, force_refresh: bool = False) -> d
             trace.append("BING_HTML:off")
         if cfg.get("use_brave", "on") == "on":
             # Use different query intents across markets rather than repeating one query.
-            for _market, _q in zip(("US", "GB", "ALL", "ID"),
+            # Brave requires a valid two-letter country code; use four distinct
+            # regional indexes rather than the invalid pseudo-code "ALL".
+            for _market, _q in zip(("US", "GB", "CA", "ID"),
                                    (queries[0], queries[4] if len(queries) > 4 else queries[1], queries[2], queries[5] if len(queries) > 5 else queries[3])):
                 tasks.append(("Brave", _q, _market))
         else:
@@ -15610,13 +15722,16 @@ def resolve_global_domain_details(domain: str, force_refresh: bool = False) -> d
 
         def _search_one(task):
             provider, q, market = task
-            if provider == "DuckDuckGo":
-                return provider, q, market, *_gr_ddg_html_evidence(q, clean)
-            if provider == "Bing HTML":
-                return provider, q, market, *_gr_bing_html_evidence(q, clean)
-            if provider == "Brave":
-                return provider, q, market, *_gr_brave_api_evidence(q, clean, country=market)
-            return provider, q, market, *_gr_microsoft_web_iq_evidence(q, clean)
+            try:
+                if provider == "DuckDuckGo":
+                    return provider, q, market, *_gr_ddg_html_evidence(q, clean)
+                if provider == "Bing HTML":
+                    return provider, q, market, *_gr_bing_html_evidence(q, clean)
+                if provider == "Brave":
+                    return provider, q, market, *_gr_brave_api_evidence(q, clean, country=market)
+                return provider, q, market, *_gr_microsoft_web_iq_evidence(q, clean)
+            except Exception as exc:
+                return provider, q, market, [], f"{provider}:worker_error({type(exc).__name__})"
 
         if tasks:
             # Query-stage fallback: each query is sent to every enabled provider.
@@ -15642,11 +15757,12 @@ def resolve_global_domain_details(domain: str, force_refresh: bool = False) -> d
                 trace.append(f"COMPANY_SEARCH:worker_error({type(exc).__name__})")
 
         if cfg.get("use_related_domain_discovery", "on") != "on":
+            # Keep third-party pages that explicitly cite the exact queried domain.
+            # Suppress brand-alias/email-bridge evidence when alias discovery is off.
             provider_hits = [
                 h for h in provider_hits
                 if not h.get("related_domain")
-                and not (h.get("brand_anchored") and not h.get("same_site")
-                         and not h.get("exact_domain_mention"))
+                or (h.get("exact_domain_mention") and not h.get("email_domain_match"))
             ]
         for hit in provider_hits:
             evidence.append({"type": "company_search", **hit})
@@ -15669,7 +15785,9 @@ def resolve_global_domain_details(domain: str, force_refresh: bool = False) -> d
                 if h.get("related_domain") and h.get("brand_anchored")
                 and h.get("email_domain_match") and h.get("excerpt")
             ]
-            _clear_winner = len(ranked) == 1 or len(_top_hosts) > len(ranked[1][1])
+            # Any competing company-country evidence is a conflict. Do not let
+            # a simple majority silently override a second anchored country.
+            _clear_winner = len(ranked) == 1 and not details.get("official_site_conflict")
             # One independently hosted alias is sufficient only when it links
             # back to the exact queried domain via a published contact email,
             # and its excerpt contains an office/address location signal.
@@ -15678,14 +15796,15 @@ def resolve_global_domain_details(domain: str, force_refresh: bool = False) -> d
             if _single_alias_verified or _multi_host_verified:
                 details["company_country"] = _top_country
                 details["confidence"] = "medium" if _single_alias_verified else "medium-high"
-                _address_hits = [h for h in _top_hits if h.get("excerpt")]
+                _address_hits = [h for h in _top_hits if h.get("address_excerpt")]
                 if _address_hits:
-                    details["company_address"] = _address_hits[0].get("excerpt")[:900]
+                    details["company_address"] = _address_hits[0].get("address_excerpt")[:900]
                 _social_hosts = ("facebook.com", "linkedin.com", "instagram.com", "x.com", "twitter.com", "youtube.com")
                 _related = set()
                 for _h in _top_hits:
                     _host = str(_h.get("host") or "").lower()
-                    if _host and _host != clean and not any(_host == x or _host.endswith("." + x) for x in _social_hosts):
+                    if (_h.get("related_domain") and _host and _host != clean
+                            and not any(_host == x or _host.endswith("." + x) for x in _social_hosts)):
                         _related.add(_host)
                 details["related_domains"] = sorted(_related)[:12]
                 if _single_alias_verified:
@@ -15697,7 +15816,7 @@ def resolve_global_domain_details(domain: str, force_refresh: bool = False) -> d
                 details["confidence"] = "low"
                 details["related_domains"] = sorted({
                     str(h.get("host") or "") for h in _top_hits
-                    if h.get("host") and h.get("host") != clean
+                    if h.get("related_domain") and h.get("host") and h.get("host") != clean
                 })[:12]
                 trace.append(f"COMPANY:provisional_candidate({_top_country}; {len(_top_hosts)} independent host(s); not assigned)")
         else:
@@ -15723,7 +15842,7 @@ def resolve_global_domain_details(domain: str, force_refresh: bool = False) -> d
     if details_cache_enabled:
         cache[clean] = details
         _gr_save_details_cache(cache)
-    if details.get("company_country") in _CS_BY_NAME:
+    if details.get("company_country") in _CS_BY_NAME and cfg.get("cache_mode", "on") == "on":
         _gr_sync_cache_entry(clean, details["company_country"])
     return details
 
@@ -16962,7 +17081,7 @@ def _cs_discover_country(domain, force_refresh=False):
 
 def _cs_discover_batch(domains, progress_cb=None, workers=None, force_refresh=False):
     _gr_snapshot_settings()
-    _w_cfg = _cs_get_global_workers() if workers is None else max(1, min(16, int(workers)))
+    _w_cfg = _cs_get_global_workers() if workers is None else _gr_int_setting(workers, 1, 1, 16)
     _items = list(domains or [])
     _total = len(_items)
     if _total == 0:
@@ -16978,18 +17097,30 @@ def _cs_discover_batch(domains, progress_cb=None, workers=None, force_refresh=Fa
         return idx, _cs_discover_country(dom, force_refresh=force_refresh)
 
     with ThreadPoolExecutor(max_workers=_pool_n, thread_name_prefix="cs-geo") as _ex:
-        _futs = [_ex.submit(_job, _i, _d) for _i, _d in enumerate(_items)]
+        _futs = {_ex.submit(_job, _i, _d): (_i, _d)
+                 for _i, _d in enumerate(_items)}
         for _fut in as_completed(_futs):
+            _fallback_idx, _fallback_domain = _futs[_fut]
             try:
                 _idx, (_ctry, _tline, _intel) = _fut.result()
+                if _idx != _fallback_idx:
+                    raise RuntimeError("worker returned a mismatched domain index")
             except Exception as _ex_err:
-                _idx = 0
+                _idx = _fallback_idx
                 _ctry = ""
+                _domain_label = str(_fallback_domain or "unknown")[:80]
+                _error_note = f"WORKER_ERROR:{type(_ex_err).__name__}"
                 _tline = (
                     f"{datetime.now().strftime('%H:%M:%S')} MISS  "
-                    f"{'unknown':<28} -> Global [worker:{type(_ex_err).__name__}]"
+                    f"{_domain_label:<28} -> Global [{_error_note}]"
                 )
-                _intel = None
+                _intel = {
+                    "domain": _gr_normalize_domain_input(_fallback_domain),
+                    "company_country": None, "company_candidate": None,
+                    "confidence": "unknown", "evidence": [],
+                    "trace": [_error_note], "review_status": "unresolved",
+                    "checked_at": datetime.utcnow().replace(microsecond=0).isoformat() + "Z",
+                }
             with _cb_lock:
                 _results[_idx] = (_ctry, _tline)
                 _intel_results[_idx] = _intel
@@ -17069,14 +17200,14 @@ def _cs_set_manual_override(domain, country):
         return False
     try:
         str_lit.session_state["cs_manual_overrides"] = dict(overrides)
-        str_lit.session_state["cs_manual_override_ver"] = int(str_lit.session_state.get("cs_manual_override_ver") or 0) + 1
+        str_lit.session_state["cs_manual_override_ver"] = _gr_int_setting(str_lit.session_state.get("cs_manual_override_ver"), 0, 0, 1_000_000_000) + 1
         str_lit.session_state["_cs_rows_cache"] = {}
         # Remove any automatic cached country for this domain. The explicit
         # override is authoritative, including the deliberate Global bucket.
         _map_now = dict(str_lit.session_state.get("cs_map") or {})
         _map_now[d] = country
         str_lit.session_state["cs_map"] = _map_now
-        str_lit.session_state["cs_map_ver"] = int(str_lit.session_state.get("cs_map_ver") or 0) + 1
+        str_lit.session_state["cs_map_ver"] = _gr_int_setting(str_lit.session_state.get("cs_map_ver"), 0, 0, 1_000_000_000) + 1
     except Exception:
         pass
     return True
@@ -17092,7 +17223,7 @@ def _cs_remove_manual_override(domain):
         return False
     try:
         str_lit.session_state["cs_manual_overrides"] = overrides
-        str_lit.session_state["cs_manual_override_ver"] = int(str_lit.session_state.get("cs_manual_override_ver") or 0) + 1
+        str_lit.session_state["cs_manual_override_ver"] = _gr_int_setting(str_lit.session_state.get("cs_manual_override_ver"), 0, 0, 1_000_000_000) + 1
         str_lit.session_state["_cs_rows_cache"] = {}
     except Exception:
         pass
@@ -17117,8 +17248,11 @@ def _cs_country_of(domain, mapping):
         if _manual_hit in _CS_COUNTRY_NAMES:
             return _manual_hit
 
+    # Legacy map country values may have originated from the old TLD/IP heuristic.
+    # Only the separate manual-override file and verified investigation record can
+    # assign a company country. Do not let stale auto-assigned map values override it.
     _hit = (mapping or {}).get(_d)
-    if _hit in _CS_BY_NAME:
+    if _hit == _CS_PROVIDERS_GROUP:
         return _hit
 
     # Only trust the v2 cache when its detailed record explicitly verifies the company country.
@@ -17255,7 +17389,7 @@ def _cs_selection_lines():
     _mode = str(str_lit.session_state.get("cs_mode") or "Domain")
     _source = str(str_lit.session_state.get("cs_source") or "Ready to Check")
     _mapping = str_lit.session_state.get("cs_map") or {}
-    _ver = int(str_lit.session_state.get("cs_map_ver") or 0)
+    _ver = _gr_int_setting(str_lit.session_state.get("cs_map_ver"), 0, 0, 1_000_000_000)
     _groups = _cs_groups(_cs_rows(_source, _mapping, _ver), _mode)
     _keys = [str(_k) for _k in (str_lit.session_state.get("cs_keys") or []) if _k]
     _order = sorted((_k for _k in _keys if _k in _groups),
@@ -17288,6 +17422,659 @@ def _cs_on_pick_change():
     str_lit.session_state["cs_sent"] = False
 
 
+
+# v13.95.5 AUDIT PATCH — top-down initialization, worker attribution, and decision consistency.
+# Fixes: multilingual official address extraction, provider challenge semantics,
+# per-domain durable investigations, review queue, evidence dimension separation,
+# stale-cache handling, and authoritative manual override precedence.
+# ============================================================================
+
+_GR_RESOLVER_SCHEMA_VERSION = 5
+_GR_REVIEW_SCHEMA_VERSION = 2
+_GR_REVIEW_LOCK = threading.RLock()
+
+
+def _gr_extract_org_country_from_text(text: str) -> Optional[str]:
+    """Extract company HQ only from explicit HQ wording or a real address context.
+
+    A country mentioned on a contact/shipping page is not, by itself, proof of HQ.
+    Language alone is never used as a country decision.
+    """
+    raw = _html_mod.unescape(re.sub(r"\s+", " ", str(text or ""))).strip()
+    if not raw:
+        return None
+    low = raw.casefold()
+    hq_context = bool(re.search(
+        r"\b(headquartered|headquarters|head office|main office|principal office|based in|located in|"
+        r"registered in|registered office|incorporated in|legal seat|sede legale|"
+        r"sede operativa|domicilio social|oficinas centrales|oficina central|"
+        r"central offices|corporate headquarters)\b", low, re.I))
+    address_context = bool(re.search(
+        r"\b(address|postal address|registered office|legal seat|sede legale|"
+        r"sede operativa|domicilio social|street|via|viale|piazza|corso|strada)\b", low, re.I))
+    # Concrete postal/address anchors. This intentionally excludes the word
+    # "contact" alone: a contact page can mention customers or shipping markets.
+    italian_postal = bool(re.search(
+        r"\b(?:via|viale|piazza|corso|strada)\b.{0,120}\b\d{1,4}\b.{0,100}\b\d{5}\b", low))
+    uk_postal = bool(re.search(
+        r"\b(?:[A-Z]{1,2}\d[A-Z\d]?\s*\d[A-Z]{2})\b", raw, re.I))
+    numbered_address = bool(re.search(
+        r"\b(?:street|st\.?|road|rd\.?|avenue|ave\.?|lane|ln\.?|drive|boulevard|blvd\.?|"
+        r"jalan|via|viale|piazza|corso|strada)\b[^.;]{0,100}\b\d{1,5}\b", low, re.I))
+    address_anchor = address_context and (italian_postal or uk_postal or numbered_address)
+
+    # A country name is accepted when tied directly to headquarters/legal-office
+    # wording, or when it is part of an actual postal-address block.
+    for country, aliases in (
+        ("Italy", (r"\bitaly\b", r"\bitalia\b", r"\bitalien\b")),
+        ("Spain", (r"\bspain\b", r"\bespaña\b", r"\bespana\b", r"\bespanya\b")),
+    ):
+        for alias in aliases:
+            if hq_context and re.search(
+                r"\b(?:headquartered|headquarters|head office|main office|principal office|based in|located in|"
+                r"registered in|registered office|incorporated in|legal seat|sede legale|"
+                r"sede operativa|domicilio social|oficinas centrales|oficina central)\b[^.;]{0,140}"
+                + alias,
+                low, re.I):
+                return country
+            if address_anchor and re.search(alias, low, re.I):
+                return country
+
+    # Italian postal address: street + number + five-digit CAP is a strong anchor.
+    if italian_postal:
+        return "Italy"
+    # Recognize cities only when attached to HQ wording or a concrete address.
+    italy_city = re.search(
+        r"\b(verona|venezia|venice|milano|milan|roma|rome|torino|turin|firenze|florence|"
+        r"bologna|napoli|naples|genova|genoa|padova|pisa|brescia)\b", low)
+    if italy_city and (hq_context or address_context):
+        return "Italy"
+
+    # Canary Islands are Spain only when explicitly identified as the central office/HQ
+    # or included in an address block; the region name alone is not enough.
+    canary = re.search(r"\b(islas canarias|canary islands|las palmas|tenerife|santa cruz de tenerife)\b", low)
+    if canary and (hq_context or address_anchor):
+        return "Spain"
+    spain_city = re.search(
+        r"\b(madrid|barcelona|valencia|sevilla|seville|bilbao|málaga|malaga|alicante)\b", low)
+    if spain_city and (hq_context or address_context):
+        return "Spain"
+
+    # Additional city-based matches are restricted to explicit HQ/address contexts.
+    if re.search(r"\b(jakarta|surabaya|bandung|bekasi|tangerang|depok|yogyakarta|medan|semarang)\b", low) and (hq_context or address_context):
+        return "Indonesia"
+    if re.search(r"\b(lagos|abuja|port harcourt|ibadan|kano)\b", low) and (hq_context or address_context):
+        return "Nigeria"
+    if re.search(r"\b(london|manchester|birmingham|leeds|glasgow|edinburgh|bristol|liverpool)\b", low) and (hq_context or address_context):
+        return "United Kingdom"
+    if uk_postal and (hq_context or address_context):
+        return "United Kingdom"
+
+    # Other countries: require an explicit HQ/legal-office phrase, not generic contact text.
+    legacy = globals().get("_gr_extract_country_from_text")
+    if hq_context and callable(legacy):
+        hit = legacy(raw)
+        if hit in _CS_BY_NAME:
+            return hit
+    for name in sorted(_CS_BY_NAME, key=len, reverse=True):
+        nm = re.escape(name.casefold())
+        if hq_context and re.search(
+            rf"\b(?:headquartered|headquarters|head office|principal office|based in|located in|registered in|registered office|incorporated in)\b[^.;]{{0,180}}\b{nm}\b",
+            low, re.I):
+            return name
+    return None
+
+
+def _gr_extract_structured_country_from_html(html_txt: str) -> Optional[str]:
+    """Read country only from Organization/LocalBusiness address structures."""
+    if not html_txt:
+        return None
+    if _HAS_BS4 and _BeautifulSoup is not None:
+        try:
+            soup = _BeautifulSoup(html_txt, "html.parser")
+            for node in soup.select('[itemprop="addressCountry"]'):
+                parent = node.find_parent(attrs={"itemprop": re.compile(r"^address$", re.I)})
+                if parent is None:
+                    parent = node.find_parent(attrs={"typeof": re.compile(r"PostalAddress", re.I)})
+                if parent is not None:
+                    val = node.get("content") or node.get("value") or node.get_text(" ", strip=True)
+                    hit = _gr_country_from_code_or_name(val)
+                    if hit:
+                        return hit
+            blobs = [node.string or node.get_text(" ", strip=True)
+                     for node in soup.find_all("script", attrs={"type": re.compile(r"ld\+json", re.I)})]
+        except Exception:
+            blobs = []
+    else:
+        blobs = re.findall(r'<script[^>]+type=["\']application/ld\+json["\'][^>]*>(.*?)</script>',
+                           html_txt, flags=re.I | re.S)
+
+    org_tokens = ("organization", "localbusiness", "corporation", "professionalservice",
+                  "store", "company", "medicalorganization", "educationalorganization")
+
+    def walk(obj, org_context=False, address_context=False):
+        if isinstance(obj, list):
+            for item in obj:
+                hit = walk(item, org_context=org_context, address_context=address_context)
+                if hit:
+                    return hit
+        elif isinstance(obj, dict):
+            raw_type = obj.get("@type", "")
+            types = raw_type if isinstance(raw_type, list) else [raw_type]
+            type_text = " ".join(str(x).casefold() for x in types)
+            is_org = any(token in type_text for token in org_tokens)
+            addr = obj.get("address")
+            if is_org and isinstance(addr, dict):
+                for key in ("addressCountry", "country"):
+                    hit = _gr_country_from_code_or_name(addr.get(key))
+                    if hit:
+                        return hit
+            if is_org and isinstance(addr, str):
+                hit = _gr_extract_org_country_from_text(addr)
+                if hit:
+                    return hit
+            if address_context and "postaladdress" in type_text:
+                for key in ("addressCountry", "country"):
+                    hit = _gr_country_from_code_or_name(obj.get(key))
+                    if hit:
+                        return hit
+            for key, value in obj.items():
+                if isinstance(value, (dict, list)):
+                    child_address = (is_org and str(key).casefold() in ("address", "location"))
+                    hit = walk(value, org_context=is_org or org_context,
+                               address_context=child_address or (address_context and str(key).casefold() in ("address", "location")))
+                    if hit:
+                        return hit
+        return None
+
+    for blob in blobs:
+        try:
+            hit = walk(json.loads(blob))
+            if hit:
+                return hit
+        except Exception:
+            continue
+    return None
+
+
+def _gr_extract_structured_org_address_from_html(html_txt: str) -> Optional[str]:
+    """Extract PostalAddress only when attached to a schema.org organization."""
+    if not html_txt:
+        return None
+    if _HAS_BS4 and _BeautifulSoup is not None:
+        try:
+            soup = _BeautifulSoup(html_txt, "html.parser")
+            blobs = [node.string or node.get_text(" ", strip=True)
+                     for node in soup.find_all("script", attrs={"type": re.compile(r"ld\+json", re.I)})]
+        except Exception:
+            blobs = []
+    else:
+        blobs = []
+    if not blobs:
+        blobs = re.findall(r'<script[^>]+type=["\']application/ld\+json["\'][^>]*>(.*?)</script>',
+                           html_txt, flags=re.I | re.S)
+    org_tokens = ("organization", "localbusiness", "corporation", "professionalservice",
+                  "store", "company", "medicalorganization", "educationalorganization")
+
+    def walk(obj):
+        if isinstance(obj, list):
+            for item in obj:
+                hit = walk(item)
+                if hit:
+                    return hit
+        elif isinstance(obj, dict):
+            raw_type = obj.get("@type", "")
+            types = raw_type if isinstance(raw_type, list) else [raw_type]
+            type_text = " ".join(str(x).casefold() for x in types)
+            is_org = any(token in type_text for token in org_tokens)
+            addr = obj.get("address")
+            if is_org and isinstance(addr, dict):
+                parts = [addr.get(k) for k in ("streetAddress", "addressLocality", "addressRegion", "postalCode", "addressCountry")]
+                parts = [str(x).strip() for x in parts if x and str(x).strip()]
+                if parts:
+                    return ", ".join(dict.fromkeys(parts))[:500]
+            if is_org and isinstance(addr, str) and addr.strip():
+                return addr.strip()[:500]
+            for key, value in obj.items():
+                if isinstance(value, (dict, list)):
+                    hit = walk(value)
+                    if hit:
+                        return hit
+        return None
+
+    for blob in blobs:
+        try:
+            hit = walk(json.loads(blob))
+            if hit:
+                return hit
+        except Exception:
+            continue
+    return None
+
+
+def _gr_company_site_evidence(domain: str):
+    """Fetch likely official pages and parse JSON-LD, address tags and visible text.
+
+    A 403/202 is a blocked fetch, not evidence that the page contains no address.
+    Country is returned only when a location/address signal is actually present.
+    """
+    notes = []
+    base = [
+        f"https://{domain}/", f"https://www.{domain}/",
+        f"https://{domain}/contact", f"https://{domain}/contact-us",
+        f"https://{domain}/contatti", f"https://{domain}/contatti/",
+        f"https://{domain}/info-contatti", f"https://{domain}/info-e-contatti",
+        f"https://{domain}/verona/", f"https://{domain}/about",
+        f"https://{domain}/about-us", f"https://{domain}/imprint",
+        f"https://{domain}/impressum", f"https://{domain}/legal",
+    ]
+    urls = list(dict.fromkeys(base))
+
+    def _probe(url):
+        try:
+            resp = _gr_http_get(url, timeout=4.5, domain=domain, is_site_probe=True)
+            code, html_txt = _gr_extract_resp_code_and_body(resp, max_bytes=220_000)
+            if code != 200 or not html_txt:
+                return url, None, None, f"{urlparse(url).netloc}{urlparse(url).path}:HTTP {code}"
+            structured_country = _gr_extract_structured_country_from_html(html_txt)
+            structured_address = _gr_extract_structured_org_address_from_html(html_txt)
+            visible = _gr_extract_text_from_html(html_txt, cap=24000)
+            address_blocks = []
+            if _HAS_BS4 and _BeautifulSoup is not None:
+                try:
+                    soup = _BeautifulSoup(html_txt, "html.parser")
+                    for node in soup.find_all("address")[:8]:
+                        t = re.sub(r"\s+", " ", node.get_text(" ", strip=True))
+                        if t:
+                            address_blocks.append(t)
+                    for node in soup.select('[itemprop="address"], [class*="address" i], [id*="address" i]')[:12]:
+                        t = re.sub(r"\s+", " ", node.get_text(" ", strip=True))
+                        if t and len(t) <= 1200:
+                            address_blocks.append(t)
+                except Exception:
+                    pass
+            candidates = []
+            if structured_address:
+                candidates.append((structured_address, "structured_address"))
+            candidates.extend((item, "address_tag") for item in address_blocks)
+            candidates.append((visible, "hq_text"))
+            country = structured_country
+            chosen = structured_address
+            evidence_kind = "structured_address" if structured_address else ("structured_country" if structured_country else "")
+            if not country:
+                for candidate, candidate_kind in candidates:
+                    country = _gr_extract_org_country_from_text(candidate)
+                    if country:
+                        chosen = candidate[:1000] if candidate_kind in ("structured_address", "address_tag") else None
+                        evidence_kind = candidate_kind
+                        break
+            if country:
+                _excerpt = (chosen or next((x[:700] for x, _kind in candidates if x), ""))
+                _note = (f"{urlparse(url).netloc}{urlparse(url).path}:HTTP 200;"
+                         f"ADDRESS_COUNTRY:{country};EVIDENCE_KIND:{evidence_kind or 'hq_text'}")
+                if _excerpt:
+                    _note += ";EXCERPT:" + re.sub(r"\s+", " ", _excerpt)[:220]
+                return url, country, chosen, _note
+            return url, None, None, f"{urlparse(url).netloc}{urlparse(url).path}:HTTP 200;NO_ADDRESS_COUNTRY"
+        except Exception as exc:
+            code = _gr_http_error_code(exc)
+            tag = f"HTTP {code}" if code else f"ERR {type(exc).__name__}"
+            return url, None, None, f"{urlparse(url).netloc}{urlparse(url).path}:{tag}"
+
+    try:
+        with ThreadPoolExecutor(max_workers=5, thread_name_prefix="gr-official-site") as pool:
+            results = list(pool.map(_probe, urls))
+    except Exception as exc:
+        results = []
+        notes.append(f"site_workers:{type(exc).__name__}")
+    notes.extend(note for _url, _country, _address, note in results)
+    # Do not silently pick the first country if official pages disagree. A company
+    # with offices in several countries needs an explicit HQ decision or human review.
+    _site_hits = [(url, country, address, note) for url, country, address, note in results
+                  if country in _CS_BY_NAME]
+    _site_countries = sorted({country for _url, country, _address, _note in _site_hits})
+    if len(_site_countries) > 1:
+        _conflict_notes = [f"{country}@{urlparse(url).netloc}{urlparse(url).path}"
+                           for url, country, _address, _note in _site_hits[:8]]
+        return None, "OFFICIAL_SITE:conflicting_company_countries(" + ";".join(_conflict_notes) + ")", "unknown", None, None
+    if _site_hits:
+        url, country, address, _note = _site_hits[0]
+        _is_address = ("EVIDENCE_KIND:structured_address" in _note
+                       or "EVIDENCE_KIND:address_tag" in _note)
+        label = "official_address_excerpt" if _is_address else "official_HQ_location_text"
+        return country, f"OFFICIAL_SITE:{label}({country}; {url}; {_note.split('EXCERPT:', 1)[-1] if 'EXCERPT:' in _note else ''})", "high", address, url
+    if any(":HTTP 202" in n or ":HTTP 403" in n for n in notes):
+        state = "blocked_or_challenged"
+    elif any(":HTTP 200;NO_ADDRESS_COUNTRY" in n for n in notes):
+        state = "fetched_no_address_country"
+    else:
+        state = "unreachable_or_error"
+    return None, "OFFICIAL_SITE:" + state + "(" + ",".join(notes[:10]) + ")", "unknown", None, None
+
+
+
+# Keep a stable alias to the v13.94 resolver. Its provider adapters and UI contracts
+# remain intact; this wrapper upgrades persistence and per-domain trace semantics.
+_gr_v1394_resolve_global_domain_details = resolve_global_domain_details
+
+
+def _gr_review_upsert(domain: str, details: dict) -> None:
+    """Persist a per-domain pending review item in the UI's canonical flat schema."""
+    if not domain or not isinstance(details, dict):
+        return
+    status = (details.get("reasoning") or {}).get("status", "unresolved")
+    needs_review = status in ("unresolved", "needs_review", "conflicting_evidence_review", "provisional_match")
+    try:
+        with _GR_REVIEW_LOCK:
+            queue = _gr_load_review_queue()
+            queue["schema_version"] = _GR_REVIEW_SCHEMA_VERSION
+            previous = queue.get(domain) if isinstance(queue.get(domain), dict) else {}
+            # A saved human decision (including Global) must not be re-queued by
+            # subsequent automatic investigations.
+            if previous.get("decision") in ("accepted", "declined"):
+                return
+            manual = _cs_load_manual_overrides().get(domain)
+            if manual in _CS_COUNTRY_NAMES:
+                queue[domain] = {
+                    "decision": "accepted", "country": manual,
+                    "decision_source": "human", "updated_at": datetime.utcnow().replace(microsecond=0).isoformat() + "Z",
+                }
+            elif needs_review:
+                queue[domain] = {
+                    "decision": "pending",
+                    "domain": domain,
+                    "candidate_country": details.get("company_candidate") or details.get("company_country"),
+                    "confidence": details.get("confidence", "unknown"),
+                    "status": status,
+                    "evidence_count": len(details.get("evidence") or []),
+                    "reasoning": details.get("reasoning") or {},
+                    "updated_at": details.get("checked_at"),
+                }
+            else:
+                queue.pop(domain, None)
+            queue["updated_at"] = datetime.utcnow().replace(microsecond=0).isoformat() + "Z"
+            _gr_save_review_queue(queue)
+    except Exception:
+        pass
+
+
+def resolve_global_domain_details(domain: str, force_refresh: bool = False) -> dict:
+    clean = _gr_normalize_domain_input(domain)
+    details = _gr_v1394_resolve_global_domain_details(domain, force_refresh=force_refresh)
+    if not isinstance(details, dict):
+        details = {"domain": clean, "company_country": None, "evidence": [], "trace": []}
+    details.setdefault("domain", clean)
+    details.setdefault("evidence", [])
+    details.setdefault("trace", [])
+    details.setdefault("company_candidate", None)
+    details.setdefault("related_domains", [])
+    details.setdefault("registrant_country", None)
+    details.setdefault("hosting_country", None)
+    details.setdefault("tld_namespace_country", None)
+    details.setdefault("confidence", "unknown")
+    # The persisted manual decision is authoritative for both bucket assignment
+    # and the intelligence panel. Preserve the automatic result separately so a
+    # deliberate Global decision does not destroy the underlying investigation.
+    try:
+        _manual_country = _cs_load_manual_overrides().get(clean)
+    except Exception:
+        _manual_country = None
+    if _manual_country in _CS_COUNTRY_NAMES:
+        _automatic_country = details.get("company_country") or details.get("company_candidate")
+        details["automatic_company_country"] = _automatic_country
+        details["automatic_confidence"] = details.get("confidence")
+        details["manual_decision"] = {
+            "country": _manual_country, "decision_source": "human",
+            "decided_at": (details.get("manual_decision") or {}).get("decided_at"),
+        }
+        if _manual_country in _CS_BY_NAME:
+            details["company_country"] = _manual_country
+            details["company_candidate"] = None
+            details["confidence"] = "human"
+        else:
+            details["company_country"] = None
+            details["company_candidate"] = _automatic_country
+            details["confidence"] = "human"
+        details["trace"] = list(details.get("trace") or []) + [f"MANUAL_OVERRIDE:applied({_manual_country})"]
+    try:
+        # Keep the legacy country cache consistent with the authoritative HQ/manual decision.
+        if _gr_get_settings().get("cache_mode", "on") == "on":
+            _gr_sync_cache_entry(clean, details.get("company_country"))
+    except Exception:
+        pass
+    details["schema_version"] = _GR_RESOLVER_SCHEMA_VERSION
+    details["investigation_id"] = hashlib.sha256((clean + "|" + str(details.get("checked_at") or "") + "|" + str(details.get("settings_fingerprint") or "")).encode("utf-8")).hexdigest()[:20]
+    details["country_dimensions"] = {
+        "company_hq": details.get("company_country"),
+        "registrant": details.get("registrant_country"),
+        "hosting": details.get("hosting_country"),
+        "tld_namespace_hint": details.get("tld_namespace_country"),
+        "market": details.get("market_country"),
+    }
+    # Ensure provider status semantics are visible in every per-domain trace.
+    tr = list(details.get("trace") or [])
+    for idx, line in enumerate(tr):
+        low = str(line).lower()
+        if "ddg" in low and "http 202" in low and "challenge" not in low:
+            tr[idx] = str(line) + " [BLOCKED:HTTP_202_CHALLENGE_NOT_ZERO_RESULTS]"
+        elif "http 403" in low and "blocked" not in low:
+            tr[idx] = str(line) + " [BLOCKED:HTTP_403]"
+        elif "http 429" in low and "rate" not in low:
+            tr[idx] = str(line) + " [RATE_LIMITED:HTTP_429]"
+    details["trace"] = tr
+    details["reasoning"] = _gr_intel_reasoning(details)
+    details["review_status"] = details["reasoning"].get("status", "unresolved")
+    details["evidence_count"] = len(details.get("evidence") or [])
+    details["investigation_state"] = "resolved" if details.get("company_country") in _CS_BY_NAME else "unresolved"
+    # Persist the exact record used by the UI, keyed by normalized domain.
+    try:
+        # Investigation history is durable UI data, not merely a lookup cache.
+        # cache_mode=off bypasses cache reads but must not erase per-domain traces.
+        if clean:
+            cache = _gr_load_details_cache()
+            cache[clean] = details
+            _gr_save_details_cache(cache)
+            _gr_review_upsert(clean, details)
+    except Exception:
+        pass
+    return details
+
+
+def _cs_country_of(domain, mapping):
+    """Canonical sorter lookup: persisted manual override > verified HQ > legacy map."""
+    d = _gr_normalize_domain_input(domain)
+    if not d:
+        return _CS_GLOBAL
+    manual = _cs_load_manual_overrides()
+    try:
+        state_manual = str_lit.session_state.get("cs_manual_overrides")
+        if isinstance(state_manual, dict):
+            manual.update(state_manual)
+    except Exception:
+        pass
+    chosen = manual.get(d)
+    if chosen in _CS_COUNTRY_NAMES:
+        return chosen
+    try:
+        detail = _gr_load_details_cache().get(d) or {}
+        company = detail.get("company_country")
+        if company in _CS_BY_NAME:
+            return company
+    except Exception:
+        pass
+    # Legacy map country values may have originated from the old TLD/IP heuristic.
+    # Only manual overrides and verified investigation records can assign company HQ.
+    hit = (mapping or {}).get(d)
+    if hit == _CS_PROVIDERS_GROUP:
+        return hit
+    root = _cs_provider_root(d)
+    if root in _CS_PROVIDERS:
+        return _CS_PROVIDERS_GROUP
+    reg_isp = _CS_REGIONAL_ISP_COUNTRIES.get(d) or _CS_REGIONAL_ISP_COUNTRIES.get(root)
+    if reg_isp:
+        return reg_isp
+    # Crucial v13.95 change: ccTLD hints do not become company-country decisions.
+    return _CS_GLOBAL
+
+
+def _cs_set_manual_override(domain, country):
+    """Persist an authoritative human decision, including a deliberate Global choice."""
+    d = _gr_normalize_domain_input(domain)
+    if not d or country not in _CS_COUNTRY_NAMES:
+        return False
+    overrides = _cs_load_manual_overrides()
+    overrides[d] = country
+    if not _cs_save_manual_overrides(overrides):
+        return False
+    try:
+        str_lit.session_state["cs_manual_overrides"] = dict(overrides)
+        str_lit.session_state["cs_manual_override_ver"] = _gr_int_setting(str_lit.session_state.get("cs_manual_override_ver"), 0, 0, 1_000_000_000) + 1
+        str_lit.session_state["_cs_rows_cache"] = {}
+        mapping = dict(str_lit.session_state.get("cs_map") or {})
+        mapping[d] = country
+        str_lit.session_state["cs_map"] = mapping
+        str_lit.session_state["cs_map_ver"] = _gr_int_setting(str_lit.session_state.get("cs_map_ver"), 0, 0, 1_000_000_000) + 1
+    except Exception:
+        pass
+    try:
+        cache = _gr_load_details_cache()
+        record = dict(cache.get(d) or {"domain": d, "evidence": [], "trace": []})
+        prior_manual = record.get("manual_decision")
+        if "automatic_company_country" not in record:
+            _automatic = (record.get("company_candidate") if prior_manual
+                          else (record.get("company_country") or record.get("company_candidate")))
+            record["automatic_company_country"] = _automatic if _automatic in _CS_BY_NAME else None
+        if "automatic_company_candidate" not in record:
+            record["automatic_company_candidate"] = (
+                record.get("company_candidate") if prior_manual
+                else (record.get("company_candidate") if record.get("company_country") not in _CS_BY_NAME else None)
+            )
+        if "automatic_confidence" not in record:
+            record["automatic_confidence"] = record.get("confidence", "unknown")
+        now = datetime.utcnow().replace(microsecond=0).isoformat() + "Z"
+        history = list(record.get("manual_decision_history") or [])
+        history.append({"country": country, "decision_source": "human", "decided_at": now})
+        record["manual_decision_history"] = history[-50:]
+        record["manual_decision"] = {"country": country, "decision_source": "human", "decided_at": now}
+        if country in _CS_BY_NAME:
+            record["company_country"] = country
+            record["company_candidate"] = None
+            record["confidence"] = "human"
+        else:
+            record["company_country"] = None
+            record["company_candidate"] = (record.get("automatic_company_country")
+                                            or record.get("automatic_company_candidate"))
+            record["confidence"] = "human"
+        record["trace"] = list(record.get("trace") or []) + [f"MANUAL_OVERRIDE:saved({country})"]
+        record["country_dimensions"] = dict(record.get("country_dimensions") or {})
+        record["country_dimensions"]["company_hq"] = country if country in _CS_BY_NAME else None
+        cache[d] = record
+        _gr_save_details_cache(cache)
+        if _gr_get_settings().get("cache_mode", "on") == "on":
+            _gr_sync_cache_entry(d, record.get("company_country"))
+        queue = _gr_load_review_queue()
+        queue.pop(d, None)
+        queue["schema_version"] = _GR_REVIEW_SCHEMA_VERSION
+        queue[d] = {"decision": "accepted", "country": country, "decision_source": "human", "reviewed_at": now}
+        _gr_save_review_queue(queue)
+    except Exception:
+        pass
+    return _cs_load_manual_overrides().get(d) == country
+
+
+def _cs_remove_manual_override(domain):
+    d = _gr_normalize_domain_input(domain)
+    overrides = _cs_load_manual_overrides()
+    if d not in overrides:
+        return False
+    overrides.pop(d, None)
+    if not _cs_save_manual_overrides(overrides):
+        return False
+    try:
+        str_lit.session_state["cs_manual_overrides"] = dict(overrides)
+        str_lit.session_state["cs_manual_override_ver"] = _gr_int_setting(str_lit.session_state.get("cs_manual_override_ver"), 0, 0, 1_000_000_000) + 1
+        str_lit.session_state["_cs_rows_cache"] = {}
+        _map_now = dict(str_lit.session_state.get("cs_map") or {})
+        cache = _gr_load_details_cache()
+        record = dict(cache.get(d) or {})
+        automatic = record.get("automatic_company_country")
+        candidate = record.get("automatic_company_candidate")
+        if automatic not in _CS_BY_NAME:
+            automatic = None
+        record["company_country"] = automatic
+        record["company_candidate"] = candidate if not automatic else None
+        record["confidence"] = record.get("automatic_confidence") or ("unknown" if not automatic else "medium")
+        record.pop("manual_decision", None)
+        record["manual_decision_removed_at"] = datetime.utcnow().replace(microsecond=0).isoformat() + "Z"
+        history = list(record.get("manual_decision_history") or [])
+        history.append({"action": "removed", "decision_source": "human", "decided_at": record["manual_decision_removed_at"]})
+        record["manual_decision_history"] = history[-50:]
+        record["trace"] = list(record.get("trace") or []) + ["MANUAL_OVERRIDE:removed; automatic HQ restored if verified"]
+        record["country_dimensions"] = dict(record.get("country_dimensions") or {})
+        record["country_dimensions"]["company_hq"] = automatic
+        if record:
+            cache[d] = record
+            _gr_save_details_cache(cache)
+        if _gr_get_settings().get("cache_mode", "on") == "on":
+            _gr_sync_cache_entry(d, automatic)
+        if automatic:
+            _map_now[d] = automatic
+        else:
+            _map_now.pop(d, None)
+        str_lit.session_state["cs_map"] = _map_now
+        str_lit.session_state["cs_map_ver"] = _gr_int_setting(str_lit.session_state.get("cs_map_ver"), 0, 0, 1_000_000_000) + 1
+        queue = _gr_load_review_queue()
+        queue.pop(d, None)
+        queue["schema_version"] = _GR_REVIEW_SCHEMA_VERSION
+        _gr_save_review_queue(queue)
+    except Exception:
+        pass
+    return d not in _cs_load_manual_overrides()
+
+
+def _gr_review_decide(domain: str, action: str, country: Optional[str] = None, note: str = "") -> bool:
+    """Public callback for review UI: accept, edit-and-accept, or decline."""
+    d = _gr_normalize_domain_input(domain)
+    act = str(action or "").strip().lower()
+    if not d or act not in ("accept", "edit_accept", "decline"):
+        return False
+    queue = _gr_load_review_queue()
+    item = queue.get(d) if isinstance(queue.get(d), dict) else {}
+    if act in ("accept", "edit_accept"):
+        selected = country if act == "edit_accept" else (item.get("candidate_country") or country)
+        if selected not in _CS_BY_NAME and selected != _CS_GLOBAL:
+            return False
+        if not _cs_set_manual_override(d, selected):
+            return False
+        queue = _gr_load_review_queue()
+        queue[d] = {"decision": "accepted", "country": selected,
+                    "decision_source": "human", "note": str(note or "")[:500],
+                    "reviewed_at": datetime.utcnow().replace(microsecond=0).isoformat() + "Z"}
+        return _gr_save_review_queue(queue)
+    # Declining a country suggestion means keep this domain in Global until the
+    # user explicitly resets the manual decision; otherwise the next batch could
+    # automatically assign the same declined candidate again.
+    if not _cs_set_manual_override(d, _CS_GLOBAL):
+        return False
+    cache = _gr_load_details_cache()
+    record = dict(cache.get(d) or {"domain": d})
+    now = datetime.utcnow().replace(microsecond=0).isoformat() + "Z"
+    record["rejected_candidate"] = {"country": item.get("candidate_country") or item.get("country"),
+                                    "reason": str(note or "declined")[:500],
+                                    "decided_at": now}
+    record["manual_decision"] = dict(record.get("manual_decision") or {})
+    record["manual_decision"].update({"action": "decline", "note": str(note or "declined")[:500]})
+    record["trace"] = list(record.get("trace") or []) + ["MANUAL_REVIEW:declined_candidate; kept_in_Global"]
+    cache[d] = record
+    _gr_save_details_cache(cache)
+    queue = _gr_load_review_queue()
+    queue[d] = {"decision": "declined", "country": _CS_GLOBAL,
+                "suggested_country": item.get("candidate_country") or item.get("country"),
+                "decision_source": "human", "note": str(note or "")[:500],
+                "reviewed_at": now}
+    return _gr_save_review_queue(queue)
+
+
 _cs_owner = _cache_owner()
 if str_lit.session_state.get(_CS_OWNER_KEY) != _cs_owner:
     for _k in ("cs_mode", "cs_source", "cs_keys", "cs_sent", "cs_map", "cs_map_ver",
@@ -17309,7 +18096,7 @@ if "cs_gr_settings" not in str_lit.session_state:
     str_lit.session_state["cs_gr_settings"] = _gr_normalize_cfg(_gr_load_saved_settings())
 else:
     _session_gr = dict(str_lit.session_state.get("cs_gr_settings") or {})
-    if int(_session_gr.get("resolver_preferences_version", 0) or 0) < 1:
+    if _gr_int_setting(_session_gr.get("resolver_preferences_version", 0), 0, 0, 100) < 1:
         # Apply the one-time v13.93 baseline to long-lived Streamlit sessions too,
         # not just to the on-disk settings file.
         _saved_gr_migrated = _gr_load_saved_settings()
@@ -17338,6 +18125,48 @@ if "cs_manual_override_ver" not in str_lit.session_state:
     str_lit.session_state["cs_manual_override_ver"] = 0
 if "cs_map_ver" not in str_lit.session_state:
     str_lit.session_state["cs_map_ver"] = 0
+
+# One-time canonical cleanup: legacy map entries may have been auto-assigned from
+# IP/TLD hints. Keep only explicit human overrides, verified HQ records, and the
+# generic-provider grouping; regional/provider groups are derived at lookup time.
+try:
+    _manual_canonical = dict(_cs_load_manual_overrides())
+    _manual_canonical.update(str_lit.session_state.get("cs_manual_overrides") or {})
+    _detail_canonical = _gr_load_details_cache()
+    # Recover prior human decisions from the durable investigation record if an
+    # older deployment wrote the decision there before the separate override file.
+    for _d, _rec in (_detail_canonical.items() if isinstance(_detail_canonical, dict) else []):
+        _decision = (_rec or {}).get("manual_decision") if isinstance(_rec, dict) else None
+        _decision_country = (_decision or {}).get("country") if isinstance(_decision, dict) else None
+        _clean_d = _gr_normalize_domain_input(_d)
+        if _clean_d and _decision_country in _CS_COUNTRY_NAMES:
+            _manual_canonical[_clean_d] = _decision_country
+    if _manual_canonical != _cs_load_manual_overrides():
+        _cs_save_manual_overrides(_manual_canonical)
+        str_lit.session_state["cs_manual_overrides"] = dict(_manual_canonical)
+    _old_map_canonical = dict(str_lit.session_state.get("cs_map") or {})
+    _new_map_canonical = {}
+    for _d, _c in _manual_canonical.items():
+        _clean_d = _gr_normalize_domain_input(_d)
+        if _clean_d and _c in _CS_COUNTRY_NAMES:
+            _new_map_canonical[_clean_d] = _c
+    for _d, _rec in (_detail_canonical.items() if isinstance(_detail_canonical, dict) else []):
+        _clean_d = _gr_normalize_domain_input(_d)
+        _verified = (_rec or {}).get("company_country") if isinstance(_rec, dict) else None
+        if _clean_d and _clean_d not in _manual_canonical and _verified in _CS_BY_NAME:
+            _new_map_canonical[_clean_d] = _verified
+    for _d, _c in _old_map_canonical.items():
+        _clean_d = _gr_normalize_domain_input(_d)
+        if (_clean_d and _c == _CS_PROVIDERS_GROUP
+                and _cs_provider_root(_clean_d) in _CS_PROVIDERS
+                and _clean_d not in _new_map_canonical):
+            _new_map_canonical[_clean_d] = _CS_PROVIDERS_GROUP
+    if _new_map_canonical != _old_map_canonical:
+        str_lit.session_state["cs_map"] = _new_map_canonical
+        str_lit.session_state["cs_map_ver"] = _gr_int_setting(str_lit.session_state.get("cs_map_ver"), 0, 0, 1_000_000_000) + 1
+        _cs_save_map(_new_map_canonical)
+except Exception:
+    pass
 if not str_lit.session_state.get("_cs_sel_loaded"):
     str_lit.session_state["_cs_sel_loaded"] = True
     _saved = {}
@@ -17377,7 +18206,7 @@ if _cs_flash:
 _cs_mode = str_lit.session_state["cs_mode"]
 _cs_source = str_lit.session_state["cs_source"]
 _cs_map = dict(str_lit.session_state.get("cs_map") or {})
-_cs_ver = int(str_lit.session_state.get("cs_map_ver") or 0)
+_cs_ver = _gr_int_setting(str_lit.session_state.get("cs_map_ver"), 0, 0, 1_000_000_000)
 _cs_all_rows = _cs_rows(_cs_source, _cs_map, _cs_ver)
 _cs_groups_now = _cs_groups(_cs_all_rows, _cs_mode)
 _cs_options = sorted(_cs_groups_now,
@@ -17500,7 +18329,7 @@ else:
                 "Cache", ["on", "off"],
                 index=0 if _cur_gr["cache_mode"] == "on" else 1,
                 key="cs_gr_cache_mode",
-                help="On: read/write/preserve country evidence cache. Off: ignore and do not write it.",
+                help="On: use the 15-minute resolver result cache. Off: bypass resolver result-cache reads/writes. Per-domain investigation history and review decisions are still saved for Inspect.",
             )
         with _gr_e2:
             _gr_use_rdap = str_lit.selectbox(
@@ -17875,11 +18704,9 @@ else:
                        on_click=_cs_on_clear_click)
     with _cs_b3:
         if str_lit.button("🌍 Auto-assign from the rows", width="stretch",
-                          help="Fills a country for every domain the built-in "
-                               "provider set, regional/ISP map, hints or TLD table "
-                               "can answer for - generic providers get Global "
-                               "providers. Domains already taught are left alone; "
-                               "the rest stay under Global."):
+                          help="Assigns only verified company-country records and known provider groups. "
+                               "TLD and hosting locations are not treated as company HQ. "
+                               "Domains without verified evidence remain Global."):
             _m = dict(_cs_map)
             _added = 0
             _manual_now = _cs_load_manual_overrides()
@@ -18315,11 +19142,22 @@ if _cs_map_on:
                         _reviewed[_rkey] = {"decision":"accepted", "country":_r_country, "edited_from":_rsuggested, "reviewed_at":datetime.utcnow().isoformat()+"Z"}; _gr_save_review_queue(_reviewed); str_lit.session_state["_cs_flash"] = ("success", f"Saved your edited country for {_rkey}: {_r_country}."); str_lit.rerun()
             with _rv3:
                 if str_lit.button("🚫 Decline", key="cs_review_decline", width="stretch"):
-                    _audit_cache = _gr_load_details_cache(); _audit_rec = dict(_audit_cache.get(_rkey) or {"domain":_rkey})
-                    _audit_rec["rejected_candidate"] = {"country":_rsuggested, "reason":"Declined from country review queue", "decided_at":datetime.utcnow().isoformat()+"Z"}
-                    _audit_rec["trace"] = list(_audit_rec.get("trace") or []) + ["MANUAL_REVIEW:declined_candidate"]
-                    _audit_cache[_rkey] = _audit_rec; _gr_save_details_cache(_audit_cache)
-                    _reviewed[_rkey] = {"decision":"declined", "suggested_country":_rsuggested, "reviewed_at":datetime.utcnow().isoformat()+"Z"}; _gr_save_review_queue(_reviewed); str_lit.session_state["_cs_flash"] = ("info", f"Declined the suggested country for {_rkey}. No country override was applied."); str_lit.rerun()
+                    if _cs_set_manual_override(_rkey, _CS_GLOBAL):
+                        _m2 = dict(str_lit.session_state.get("cs_map") or {})
+                        _m2[_rkey] = _CS_GLOBAL
+                        str_lit.session_state["cs_map"] = _m2
+                        _cs_save_map(_m2)
+                        _audit_cache = _gr_load_details_cache(); _audit_rec = dict(_audit_cache.get(_rkey) or {"domain":_rkey})
+                        _audit_rec["rejected_candidate"] = {"country":_rsuggested, "reason":"Declined from country review queue", "decided_at":datetime.utcnow().isoformat()+"Z"}
+                        _audit_rec["manual_decision"] = dict(_audit_rec.get("manual_decision") or {})
+                        _audit_rec["manual_decision"].update({"action":"decline", "note":"Declined from country review queue"})
+                        _audit_rec["trace"] = list(_audit_rec.get("trace") or []) + ["MANUAL_REVIEW:declined_candidate; kept_in_Global"]
+                        _audit_cache[_rkey] = _audit_rec; _gr_save_details_cache(_audit_cache)
+                        _reviewed[_rkey] = {"decision":"declined", "country":_CS_GLOBAL, "suggested_country":_rsuggested, "reviewed_at":datetime.utcnow().isoformat()+"Z"}; _gr_save_review_queue(_reviewed)
+                        str_lit.session_state["_cs_flash"] = ("info", f"Declined the suggested country for {_rkey}. It will remain Global until you reset the manual decision.")
+                    else:
+                        str_lit.session_state["_cs_flash"] = ("error", f"Could not save the decline decision for {_rkey}.")
+                    str_lit.rerun()
         else:
             str_lit.caption("No pending country suggestions. Unresolved domains remain available for further investigation.")
     else:
@@ -18332,8 +19170,9 @@ if _cs_map_on:
             str_lit.dataframe(pd.DataFrame(_cs_taught), width="stretch",
                               hide_index=True, height=240)
     else:
-        str_lit.caption("Nothing taught yet - every country above came from the "
-                        "built-in provider set, regional/ISP map, hints and TLDs.")
+        str_lit.caption("Nothing taught yet - verified company-country records and known "
+                        "provider groups determine the assignments. TLD and hosting "
+                        "locations are not treated as company headquarters.")
 
 inspect_options = list(PREFILTER_LABELS) + [label for label, _ in BUCKETS]
 if _cs_label():
@@ -18409,435 +19248,6 @@ if str_lit.checkbox("🔍 Inspect the contents of one category",
             str_lit.code("\n".join(_clean_items), language="text")
 
 # ============================================================================
-# v13.95.3 AUDIT PATCH — independent provider stages and decision consistency.
-# Fixes: multilingual official address extraction, provider challenge semantics,
-# per-domain durable investigations, review queue, evidence dimension separation,
-# stale-cache handling, and authoritative manual override precedence.
-# ============================================================================
-
-_GR_RESOLVER_SCHEMA_VERSION = 5
-_GR_REVIEW_SCHEMA_VERSION = 2
-_GR_REVIEW_LOCK = threading.RLock()
-
-
-def _gr_extract_org_country_from_text(text: str) -> Optional[str]:
-    """Extract country from explicit company/address context, including IT/ES locality clues.
-
-    Language alone is deliberately never enough to assign a country.
-    """
-    raw = _html_mod.unescape(re.sub(r"\s+", " ", str(text or ""))).strip()
-    if not raw:
-        return None
-    low = raw.casefold()
-    address_context = bool(re.search(
-        r"\b(address|contact|office|headquarters|head office|registered office|"
-        r"postal address|legal seat|sede legale|sede operativa|domicilio|"
-        r"oficinas centrales|oficina central|dirección|direccion|domicilio social)\b",
-        low, re.I))
-
-    # Explicit country and country-code values in a business/contact context.
-    for country, aliases in (
-        ("Italy", (r"\bitaly\b", r"\bitalia\b", r"\bitalien\b")),
-        ("Spain", (r"\bspain\b", r"\bespaña\b", r"\bespana\b", r"\bespanya\b")),
-    ):
-        if any(re.search(a, low, re.I) for a in aliases):
-            if address_context or re.search(r"\b(headquartered|headquarters|based in|registered in|located in)\b", low):
-                return country
-
-    # Italian postal-address patterns. A street type + street number + five-digit
-    # postal code is itself a strong address anchor; do not require the page to
-    # contain an English word such as "contact" (many official pages are Italian).
-    if re.search(r"\b(?:via|viale|piazza|corso|strada)\b.{0,120}\b\d{1,4}\b.{0,80}\b\d{5}\b", low):
-        return "Italy"
-    if address_context:
-        if re.search(r"\b(verona|venezia|venice|milano|milan|roma|rome|torino|turin|firenze|florence|bologna|napoli|naples|genova|genoa|padova|pisa|brescia)\b", low):
-            return "Italy"
-        if re.search(r"\b(?:vr|mi|rm|to|fi|bo|na|ge|pd|bs)\b", low) and re.search(r"\b\d{5}\b", low):
-            return "Italy"
-
-    # Spanish Canary Islands are Spain; distinguish the autonomous region from a country.
-    if re.search(r"\b(islas canarias|canary islands|las palmas|tenerife|santa cruz de tenerife)\b", low):
-        if address_context or re.search(r"\b(oficinas centrales|sede|headquarters|head office)\b", low):
-            return "Spain"
-    if address_context and re.search(r"\b(madrid|barcelona|valencia|sevilla|seville|bilbao|málaga|malaga|alicante|las palmas)\b", low):
-        return "Spain"
-
-    # Other previously supported strong signals and explicitly contextualized country names.
-    legacy = globals().get("_gr_extract_country_from_text")
-    if callable(legacy):
-        hit = legacy(raw)
-        if hit in _CS_BY_NAME and (address_context or re.search(r"\b(headquartered|headquarters|based in|registered in|located in)\b", low)):
-            return hit
-    for name in sorted(_CS_BY_NAME, key=len, reverse=True):
-        nm = re.escape(name.casefold())
-        if re.search(rf"\b(?:headquartered|headquarters|head office|based in|located in|registered in|incorporated in)\b[^.;]{{0,180}}\b{nm}\b", low, re.I):
-            return name
-        if address_context and re.search(rf"\b{nm}\b", low, re.I):
-            return name
-    # UK postcode only when the surrounding text is explicitly an address.
-    if address_context and re.search(r"\b(?:[A-Z]{1,2}\d[A-Z\d]?\s*\d[A-Z]{2})\b", raw, re.I):
-        return "United Kingdom"
-    return None
-
-
-def _gr_company_site_evidence(domain: str):
-    """Fetch likely official pages and parse JSON-LD, address tags and visible text.
-
-    A 403/202 is a blocked fetch, not evidence that the page contains no address.
-    Country is returned only when a location/address signal is actually present.
-    """
-    notes = []
-    base = [
-        f"https://{domain}/", f"https://www.{domain}/",
-        f"https://{domain}/contact", f"https://{domain}/contact-us",
-        f"https://{domain}/contatti", f"https://{domain}/contatti/",
-        f"https://{domain}/info-contatti", f"https://{domain}/info-e-contatti",
-        f"https://{domain}/verona/", f"https://{domain}/about",
-        f"https://{domain}/about-us", f"https://{domain}/imprint",
-        f"https://{domain}/impressum", f"https://{domain}/legal",
-    ]
-    urls = list(dict.fromkeys(base))
-
-    def _probe(url):
-        try:
-            resp = _gr_http_get(url, timeout=4.5, domain=domain, is_site_probe=True)
-            code, html_txt = _gr_extract_resp_code_and_body(resp, max_bytes=220_000)
-            if code != 200 or not html_txt:
-                return url, None, None, f"{urlparse(url).netloc}{urlparse(url).path}:HTTP {code}"
-            structured_country = _gr_extract_structured_country_from_html(html_txt)
-            structured_address = _gr_extract_structured_org_address_from_html(html_txt)
-            visible = _gr_extract_text_from_html(html_txt, cap=24000)
-            address_blocks = []
-            if _HAS_BS4 and _BeautifulSoup is not None:
-                try:
-                    soup = _BeautifulSoup(html_txt, "html.parser")
-                    for node in soup.find_all("address")[:8]:
-                        t = re.sub(r"\s+", " ", node.get_text(" ", strip=True))
-                        if t:
-                            address_blocks.append(t)
-                    for node in soup.select('[itemprop="address"], [class*="address" i], [id*="address" i]')[:12]:
-                        t = re.sub(r"\s+", " ", node.get_text(" ", strip=True))
-                        if t and len(t) <= 1200:
-                            address_blocks.append(t)
-                except Exception:
-                    pass
-            candidates = []
-            if structured_address:
-                candidates.append(structured_address)
-            candidates.extend(address_blocks)
-            candidates.append(visible)
-            country = structured_country
-            chosen = structured_address
-            if not country:
-                for candidate in candidates:
-                    country = _gr_extract_org_country_from_text(candidate)
-                    if country:
-                        chosen = candidate[:1000]
-                        break
-            if country:
-                if not chosen:
-                    chosen = next((x[:1000] for x in candidates if x), "")
-                return url, country, chosen, f"{urlparse(url).netloc}{urlparse(url).path}:HTTP 200;ADDRESS_COUNTRY:{country}"
-            return url, None, None, f"{urlparse(url).netloc}{urlparse(url).path}:HTTP 200;NO_ADDRESS_COUNTRY"
-        except Exception as exc:
-            code = getattr(exc, "code", None)
-            tag = f"HTTP {code}" if code else f"ERR {type(exc).__name__}"
-            return url, None, None, f"{urlparse(url).netloc}{urlparse(url).path}:{tag}"
-
-    try:
-        with ThreadPoolExecutor(max_workers=5, thread_name_prefix="gr-official-site") as pool:
-            results = list(pool.map(_probe, urls))
-    except Exception as exc:
-        results = []
-        notes.append(f"site_workers:{type(exc).__name__}")
-    # Prefer an explicit structured address, then address-tag text, over a broad body match.
-    for url, country, address, note in results:
-        notes.append(note)
-        if country in _CS_BY_NAME:
-            label = "official_address_excerpt" if address else "official_location_evidence"
-            return country, f"OFFICIAL_SITE:{label}({country}; {url})", "high", address, url
-    if any(":HTTP 202" in n or ":HTTP 403" in n for n in notes):
-        state = "blocked_or_challenged"
-    elif any(":HTTP 200;NO_ADDRESS_COUNTRY" in n for n in notes):
-        state = "fetched_no_address_country"
-    else:
-        state = "unreachable_or_error"
-    return None, f"OFFICIAL_SITE:{state}(" + ",".join(notes[:10]) + ")", "unknown", None, None
-
-
-# Keep a stable alias to the v13.94 resolver. Its provider adapters and UI contracts
-# remain intact; this wrapper upgrades persistence and per-domain trace semantics.
-_gr_v1394_resolve_global_domain_details = resolve_global_domain_details
-
-
-def _gr_review_upsert(domain: str, details: dict) -> None:
-    """Persist a per-domain pending review item in the UI's canonical flat schema."""
-    if not domain or not isinstance(details, dict):
-        return
-    status = (details.get("reasoning") or {}).get("status", "unresolved")
-    needs_review = status in ("unresolved", "needs_review", "conflicting_evidence_review", "provisional_match")
-    try:
-        with _GR_REVIEW_LOCK:
-            queue = _gr_load_review_queue()
-            queue["schema_version"] = _GR_REVIEW_SCHEMA_VERSION
-            previous = queue.get(domain) if isinstance(queue.get(domain), dict) else {}
-            # A saved human decision (including Global) must not be re-queued by
-            # subsequent automatic investigations.
-            if previous.get("decision") in ("accepted", "declined"):
-                return
-            manual = _cs_load_manual_overrides().get(domain)
-            if manual in _CS_COUNTRY_NAMES:
-                queue[domain] = {
-                    "decision": "accepted", "country": manual,
-                    "decision_source": "human", "updated_at": datetime.utcnow().replace(microsecond=0).isoformat() + "Z",
-                }
-            elif needs_review:
-                queue[domain] = {
-                    "decision": "pending",
-                    "domain": domain,
-                    "candidate_country": details.get("company_candidate") or details.get("company_country"),
-                    "confidence": details.get("confidence", "unknown"),
-                    "status": status,
-                    "evidence_count": len(details.get("evidence") or []),
-                    "reasoning": details.get("reasoning") or {},
-                    "updated_at": details.get("checked_at"),
-                }
-            else:
-                queue.pop(domain, None)
-            queue["updated_at"] = datetime.utcnow().replace(microsecond=0).isoformat() + "Z"
-            _gr_save_review_queue(queue)
-    except Exception:
-        pass
-
-
-def resolve_global_domain_details(domain: str, force_refresh: bool = False) -> dict:
-    clean = _gr_normalize_domain_input(domain)
-    details = _gr_v1394_resolve_global_domain_details(domain, force_refresh=force_refresh)
-    if not isinstance(details, dict):
-        details = {"domain": clean, "company_country": None, "evidence": [], "trace": []}
-    details.setdefault("domain", clean)
-    details.setdefault("evidence", [])
-    details.setdefault("trace", [])
-    details.setdefault("company_candidate", None)
-    details.setdefault("related_domains", [])
-    details.setdefault("registrant_country", None)
-    details.setdefault("hosting_country", None)
-    details.setdefault("tld_namespace_country", None)
-    details.setdefault("confidence", "unknown")
-    # The persisted manual decision is authoritative for both bucket assignment
-    # and the intelligence panel. Preserve the automatic result separately so a
-    # deliberate Global decision does not destroy the underlying investigation.
-    try:
-        _manual_country = _cs_load_manual_overrides().get(clean)
-    except Exception:
-        _manual_country = None
-    if _manual_country in _CS_COUNTRY_NAMES:
-        _automatic_country = details.get("company_country") or details.get("company_candidate")
-        details["automatic_company_country"] = _automatic_country
-        details["automatic_confidence"] = details.get("confidence")
-        details["manual_decision"] = {
-            "country": _manual_country, "decision_source": "human",
-            "decided_at": (details.get("manual_decision") or {}).get("decided_at"),
-        }
-        if _manual_country in _CS_BY_NAME:
-            details["company_country"] = _manual_country
-            details["company_candidate"] = None
-            details["confidence"] = "human"
-        else:
-            details["company_country"] = None
-            details["company_candidate"] = _automatic_country
-            details["confidence"] = "human"
-        details["trace"] = list(details.get("trace") or []) + [f"MANUAL_OVERRIDE:applied({_manual_country})"]
-    details["schema_version"] = _GR_RESOLVER_SCHEMA_VERSION
-    details["investigation_id"] = hashlib.sha256((clean + "|" + str(details.get("checked_at") or "") + "|" + str(details.get("settings_fingerprint") or "")).encode("utf-8")).hexdigest()[:20]
-    details["country_dimensions"] = {
-        "company_hq": details.get("company_country"),
-        "registrant": details.get("registrant_country"),
-        "hosting": details.get("hosting_country"),
-        "tld_namespace_hint": details.get("tld_namespace_country"),
-        "market": details.get("market_country"),
-    }
-    # Ensure provider status semantics are visible in every per-domain trace.
-    tr = list(details.get("trace") or [])
-    for idx, line in enumerate(tr):
-        low = str(line).lower()
-        if "ddg" in low and "http 202" in low and "challenge" not in low:
-            tr[idx] = str(line) + " [BLOCKED:HTTP_202_CHALLENGE_NOT_ZERO_RESULTS]"
-        elif "http 403" in low and "blocked" not in low:
-            tr[idx] = str(line) + " [BLOCKED:HTTP_403]"
-        elif "http 429" in low and "rate" not in low:
-            tr[idx] = str(line) + " [RATE_LIMITED:HTTP_429]"
-    details["trace"] = tr
-    details["reasoning"] = _gr_intel_reasoning(details)
-    details["review_status"] = details["reasoning"].get("status", "unresolved")
-    details["evidence_count"] = len(details.get("evidence") or [])
-    details["investigation_state"] = "resolved" if details.get("company_country") in _CS_BY_NAME else "unresolved"
-    # Persist the exact record used by the UI, keyed by normalized domain.
-    try:
-        # Investigation history is durable UI data, not merely a lookup cache.
-        # cache_mode=off bypasses cache reads but must not erase per-domain traces.
-        if clean:
-            cache = _gr_load_details_cache()
-            cache[clean] = details
-            _gr_save_details_cache(cache)
-            _gr_review_upsert(clean, details)
-    except Exception:
-        pass
-    return details
-
-
-def _cs_country_of(domain, mapping):
-    """Canonical sorter lookup: persisted manual override > verified HQ > legacy map."""
-    d = _gr_normalize_domain_input(domain)
-    if not d:
-        return _CS_GLOBAL
-    manual = _cs_load_manual_overrides()
-    try:
-        state_manual = str_lit.session_state.get("cs_manual_overrides")
-        if isinstance(state_manual, dict):
-            manual.update(state_manual)
-    except Exception:
-        pass
-    chosen = manual.get(d)
-    if chosen in _CS_COUNTRY_NAMES:
-        return chosen
-    try:
-        detail = _gr_load_details_cache().get(d) or {}
-        company = detail.get("company_country")
-        if company in _CS_BY_NAME:
-            return company
-    except Exception:
-        pass
-    hit = (mapping or {}).get(d)
-    if hit in _CS_BY_NAME or hit == _CS_PROVIDERS_GROUP:
-        return hit
-    root = _cs_provider_root(d)
-    if root in _CS_PROVIDERS:
-        return _CS_PROVIDERS_GROUP
-    reg_isp = _CS_REGIONAL_ISP_COUNTRIES.get(d) or _CS_REGIONAL_ISP_COUNTRIES.get(root)
-    if reg_isp:
-        return reg_isp
-    # Crucial v13.95 change: ccTLD hints do not become company-country decisions.
-    return _CS_GLOBAL
-
-
-def _cs_set_manual_override(domain, country):
-    """Atomic, durable human decision; deliberate Global is a valid override."""
-    d = _gr_normalize_domain_input(domain)
-    if not d or country not in _CS_COUNTRY_NAMES:
-        return False
-    overrides = _cs_load_manual_overrides()
-    overrides[d] = country
-    if not _cs_save_manual_overrides(overrides):
-        return False
-    try:
-        str_lit.session_state["cs_manual_overrides"] = dict(overrides)
-        str_lit.session_state["cs_manual_override_ver"] = int(str_lit.session_state.get("cs_manual_override_ver") or 0) + 1
-        str_lit.session_state["_cs_rows_cache"] = {}
-        mapping = dict(str_lit.session_state.get("cs_map") or {})
-        mapping[d] = country
-        str_lit.session_state["cs_map"] = mapping
-        str_lit.session_state["cs_map_ver"] = int(str_lit.session_state.get("cs_map_ver") or 0) + 1
-    except Exception:
-        pass
-    # Record the human decision in the per-domain investigation record.
-    try:
-        cache = _gr_load_details_cache()
-        record = dict(cache.get(d) or {"domain": d, "evidence": [], "trace": []})
-        _automatic_country = record.get("company_country") or record.get("company_candidate")
-        record["automatic_company_country"] = record.get("automatic_company_country") or _automatic_country
-        record["automatic_confidence"] = record.get("automatic_confidence") or record.get("confidence")
-        record["manual_decision"] = {"country": country, "decision_source": "human", "decided_at": datetime.utcnow().replace(microsecond=0).isoformat() + "Z"}
-        if country in _CS_BY_NAME:
-            record["company_country"] = country
-            record["company_candidate"] = None
-            record["confidence"] = "human"
-        else:
-            record["company_country"] = None
-            record["company_candidate"] = record.get("automatic_company_country")
-            record["confidence"] = "human"
-        record["trace"] = list(record.get("trace") or []) + [f"MANUAL_OVERRIDE:saved({country})"]
-        record["country_dimensions"] = dict(record.get("country_dimensions") or {})
-        record["country_dimensions"]["company_hq"] = country if country in _CS_BY_NAME else None
-        cache[d] = record
-        _gr_save_details_cache(cache)
-        queue = _gr_load_review_queue()
-        queue.pop(d, None)
-        queue["schema_version"] = _GR_REVIEW_SCHEMA_VERSION
-        queue[d] = {"decision": "accepted", "country": country, "decision_source": "human", "reviewed_at": record["manual_decision"]["decided_at"]}
-        _gr_save_review_queue(queue)
-    except Exception:
-        pass
-    return _cs_load_manual_overrides().get(d) == country
-
-
-def _cs_remove_manual_override(domain):
-    d = _gr_normalize_domain_input(domain)
-    overrides = _cs_load_manual_overrides()
-    if d not in overrides:
-        return False
-    overrides.pop(d, None)
-    if not _cs_save_manual_overrides(overrides):
-        return False
-    try:
-        str_lit.session_state["cs_manual_overrides"] = dict(overrides)
-        str_lit.session_state["cs_manual_override_ver"] = int(str_lit.session_state.get("cs_manual_override_ver") or 0) + 1
-        str_lit.session_state["_cs_rows_cache"] = {}
-        _map_now = dict(str_lit.session_state.get("cs_map") or {})
-        _record = _gr_load_details_cache().get(d) or {}
-        _automatic = _record.get("automatic_company_country")
-        if _automatic not in _CS_BY_NAME:
-            _automatic = None
-        if _automatic:
-            _map_now[d] = _automatic
-        else:
-            _map_now.pop(d, None)
-        str_lit.session_state["cs_map"] = _map_now
-        str_lit.session_state["cs_map_ver"] = int(str_lit.session_state.get("cs_map_ver") or 0) + 1
-        if isinstance(_record, dict) and _record:
-            _record["company_country"] = _automatic
-            _record["company_candidate"] = None
-            _record["confidence"] = _record.get("automatic_confidence") or ("unknown" if not _automatic else "medium")
-            _record["manual_decision_removed_at"] = datetime.utcnow().replace(microsecond=0).isoformat() + "Z"
-            _record["trace"] = list(_record.get("trace") or []) + ["MANUAL_OVERRIDE:removed; automatic HQ restored if verified"]
-            _record["country_dimensions"] = dict(_record.get("country_dimensions") or {})
-            _record["country_dimensions"]["company_hq"] = _automatic
-            _cache = _gr_load_details_cache(); _cache[d] = _record; _gr_save_details_cache(_cache)
-    except Exception:
-        pass
-    return d not in _cs_load_manual_overrides()
-
-
-def _gr_review_decide(domain: str, action: str, country: Optional[str] = None, note: str = "") -> bool:
-    """Public callback for review UI: accept, edit-and-accept, or decline."""
-    d = _gr_normalize_domain_input(domain)
-    act = str(action or "").strip().lower()
-    if not d or act not in ("accept", "edit_accept", "decline"):
-        return False
-    queue = _gr_load_review_queue()
-    item = queue.get(d) if isinstance(queue.get(d), dict) else {}
-    if act in ("accept", "edit_accept"):
-        selected = country if act == "edit_accept" else (item.get("candidate_country") or country)
-        if selected not in _CS_BY_NAME and selected != _CS_GLOBAL:
-            return False
-        if not _cs_set_manual_override(d, selected):
-            return False
-        queue = _gr_load_review_queue()
-        queue[d] = {"decision": "accepted", "country": selected,
-                    "decision_source": "human", "note": str(note or "")[:500],
-                    "reviewed_at": datetime.utcnow().replace(microsecond=0).isoformat() + "Z"}
-        return _gr_save_review_queue(queue)
-    record = _gr_load_details_cache().get(d) or {"domain": d}
-    record["rejected_candidate"] = {"country": item.get("candidate_country"),
-                                    "reason": str(note or "declined")[:500],
-                                    "decided_at": datetime.utcnow().replace(microsecond=0).isoformat() + "Z"}
-    record["company_candidate"] = None
-    record["trace"] = list(record.get("trace") or []) + ["MANUAL_REVIEW:declined_candidate"]
-    cache = _gr_load_details_cache(); cache[d] = record; _gr_save_details_cache(cache)
-    queue[d] = {"decision": "declined", "decision_source": "human",
-                "note": str(note or "")[:500],
-                "reviewed_at": datetime.utcnow().replace(microsecond=0).isoformat() + "Z"}
-    return _gr_save_review_queue(queue)
 # @@END 087 INPUT_UI
 
 # @@BLOCK 088 PROVIDER_TABLES deps=002,052
