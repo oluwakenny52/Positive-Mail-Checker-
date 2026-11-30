@@ -12734,8 +12734,8 @@ def process_accounts(text, previous_valid, progress=None):
 # @@END 086 PROCESS_ACCOUNTS
 
 # @@BLOCK 087 INPUT_UI deps=019,034,035,039,055,082,083,085,086
-# v13.94 GLOBAL COUNTRY RESOLVER: company identity + related-domain discovery,
-# v13.94: batch-result intelligence persistence, always-visible per-domain evidence, human review queue,
+# v13.95.1 GLOBAL COUNTRY RESOLVER: company identity + related-domain discovery,
+# v13.95.1: durable per-domain investigations, consistent review decisions, unresolved-domain review,
 # deterministic evidence scoring/conflict checks, and accept/edit/decline decisions.
 # v13.93: migration-aware public search defaults, email-bridged related-domain evidence,
 # Jakarta/Indonesia address recognition, Brave NG market fallback, and per-domain intelligence UI.
@@ -15699,7 +15699,7 @@ def resolve_global_domain(domain: str, rdap_country: Optional[str] = None,
 
 
 # === END: GLOBAL_RESOLVER ===
-# v13.94: per-domain result persistence, evidence trace visibility, reasoning score and human review queue.
+# v13.95.1: per-domain persistence, evidence trace visibility, reasoning score and human review queue.
 # v13.93: search provider fallbacks, domain-alias evidence, cache fingerprinting and override refresh fixes.
 
 # ---- single BUCKET table (was RESULT_INSPECT + RESULT_ACTION_MODES duplicated) ----
@@ -18200,23 +18200,24 @@ if _cs_map_on:
             _suggested = _rec.get("company_country") or _rec.get("company_candidate")
             _decision = (_reviewed.get(_key) or {}).get("decision")
             _confidence_for_review = str(_rec.get("confidence") or "unknown").lower()
-            if (_suggested in _CS_BY_NAME
-                    and _confidence_for_review in ("low", "medium", "unknown")
+            _is_unresolved = not _rec.get("company_country") and not _rec.get("company_candidate")
+            if ((_suggested in _CS_BY_NAME or _is_unresolved)
+                    and (_confidence_for_review in ("low", "medium", "unknown") or _is_unresolved)
                     and _decision not in ("accepted", "declined")):
                 _review_candidates.append((_dom, _key, _rec, _suggested))
         str_lit.markdown("#### 🧠 Country decisions needing your review")
         if _review_candidates:
-            _review_labels = [f"{d} → {c} ({r.get('confidence','unknown')} confidence)" for d, _, r, c in _review_candidates]
+            _review_labels = [f"{d} → {c or 'No candidate — choose manually'} ({r.get('confidence','unknown')} confidence)" for d, _, r, c in _review_candidates]
             _review_pick = str_lit.selectbox("Choose an individual domain to review", _review_labels, key="cs_review_domain_pick")
             _ri = _review_labels.index(_review_pick)
             _rdomain, _rkey, _rrec, _rsuggested = _review_candidates[_ri]
             str_lit.caption(f"Suggested country: {_rsuggested} · Confidence: {_rrec.get('confidence','unknown')} · Evidence: {len(_rrec.get('evidence') or [])} record(s)")
             with str_lit.expander(f"Inspect supporting evidence — {_rdomain}", expanded=True):
                 str_lit.json({"reasoning": _rrec.get("reasoning") or _gr_intel_reasoning(_rrec), "evidence": _rrec.get("evidence", []), "trace": _rrec.get("trace", [])})
-            _r_country = str_lit.selectbox("Country to send", list(_CS_COUNTRY_NAMES), index=list(_CS_COUNTRY_NAMES).index(_rsuggested), key="cs_review_country_edit")
+            _r_country = str_lit.selectbox("Country to send", list(_CS_COUNTRY_NAMES), index=(list(_CS_COUNTRY_NAMES).index(_rsuggested) if _rsuggested in _CS_COUNTRY_NAMES else 0), key="cs_review_country_edit")
             _rv1, _rv2, _rv3 = str_lit.columns(3)
             with _rv1:
-                if str_lit.button("✅ Accept & send", key="cs_review_accept", width="stretch"):
+                if str_lit.button("✅ Accept & send", key="cs_review_accept", width="stretch", disabled=_rsuggested not in _CS_BY_NAME):
                     if _cs_set_manual_override(_rkey, _rsuggested):
                         _m2 = dict(str_lit.session_state.get("cs_map") or {}); _m2[_rkey] = _rsuggested; str_lit.session_state["cs_map"] = _m2; _cs_save_map(_m2)
                         _reviewed[_rkey] = {"decision":"accepted", "country":_rsuggested, "reviewed_at":datetime.utcnow().isoformat()+"Z"}; _gr_save_review_queue(_reviewed); str_lit.session_state["_cs_flash"] = ("success", f"Accepted {_rkey} → {_rsuggested} and saved the manual override."); str_lit.rerun()
@@ -18315,9 +18316,10 @@ if str_lit.checkbox("🔍 Inspect the contents of one category",
                 mime="text/plain", width="stretch", key=f"inspdl_{_safe_cat}")
         with str_lit.container(height=420):
             str_lit.code("\n".join(_clean_items), language="text")
+# @@END 087 INPUT_UI
 
 # ============================================================================
-# v13.95 HARDENING PATCH — append-only overrides; preserves the surrounding app.
+# v13.95.1 AUDIT PATCH — persistence, manual decisions, and unresolved review coverage.
 # Fixes: multilingual official address extraction, provider challenge semantics,
 # per-domain durable investigations, review queue, evidence dimension separation,
 # stale-cache handling, and authoritative manual override precedence.
@@ -18352,13 +18354,15 @@ def _gr_extract_org_country_from_text(text: str) -> Optional[str]:
             if address_context or re.search(r"\b(headquartered|headquarters|based in|registered in|located in)\b", low):
                 return country
 
-    # Italian city/province/postal cues: require a legal/contact/address label.
+    # Italian postal-address patterns. A street type + street number + five-digit
+    # postal code is itself a strong address anchor; do not require the page to
+    # contain an English word such as "contact" (many official pages are Italian).
+    if re.search(r"\b(?:via|viale|piazza|corso|strada)\b.{0,120}\b\d{1,4}\b.{0,80}\b\d{5}\b", low):
+        return "Italy"
     if address_context:
         if re.search(r"\b(verona|venezia|venice|milano|milan|roma|rome|torino|turin|firenze|florence|bologna|napoli|naples|genova|genoa|padova|pisa|brescia)\b", low):
             return "Italy"
         if re.search(r"\b(?:vr|mi|rm|to|fi|bo|na|ge|pd|bs)\b", low) and re.search(r"\b\d{5}\b", low):
-            return "Italy"
-        if re.search(r"\b(?:via|viale|piazza|corso|strada)\b.{0,100}\b\d{5}\b", low):
             return "Italy"
 
     # Spanish Canary Islands are Spain; distinguish the autonomous region from a country.
@@ -18396,7 +18400,9 @@ def _gr_company_site_evidence(domain: str):
     base = [
         f"https://{domain}/", f"https://www.{domain}/",
         f"https://{domain}/contact", f"https://{domain}/contact-us",
-        f"https://{domain}/info-e-contatti", f"https://{domain}/about",
+        f"https://{domain}/contatti", f"https://{domain}/contatti/",
+        f"https://{domain}/info-contatti", f"https://{domain}/info-e-contatti",
+        f"https://{domain}/verona/", f"https://{domain}/about",
         f"https://{domain}/about-us", f"https://{domain}/imprint",
         f"https://{domain}/impressum", f"https://{domain}/legal",
     ]
@@ -18475,7 +18481,7 @@ _gr_v1394_resolve_global_domain_details = resolve_global_domain_details
 
 
 def _gr_review_upsert(domain: str, details: dict) -> None:
-    """Persist only unresolved/conflicting/provisional cases into the review queue."""
+    """Persist a per-domain pending review item in the UI's canonical flat schema."""
     if not domain or not isinstance(details, dict):
         return
     status = (details.get("reasoning") or {}).get("status", "unresolved")
@@ -18483,12 +18489,23 @@ def _gr_review_upsert(domain: str, details: dict) -> None:
     try:
         with _GR_REVIEW_LOCK:
             queue = _gr_load_review_queue()
-            queue.setdefault("schema_version", _GR_REVIEW_SCHEMA_VERSION)
-            items = queue.setdefault("items", {})
-            if needs_review:
-                items[domain] = {
+            queue["schema_version"] = _GR_REVIEW_SCHEMA_VERSION
+            previous = queue.get(domain) if isinstance(queue.get(domain), dict) else {}
+            # A saved human decision (including Global) must not be re-queued by
+            # subsequent automatic investigations.
+            if previous.get("decision") in ("accepted", "declined"):
+                return
+            manual = _cs_load_manual_overrides().get(domain)
+            if manual in _CS_COUNTRY_NAMES:
+                queue[domain] = {
+                    "decision": "accepted", "country": manual,
+                    "decision_source": "human", "updated_at": datetime.utcnow().replace(microsecond=0).isoformat() + "Z",
+                }
+            elif needs_review:
+                queue[domain] = {
+                    "decision": "pending",
                     "domain": domain,
-                    "candidate_country": details.get("company_candidate"),
+                    "candidate_country": details.get("company_candidate") or details.get("company_country"),
                     "confidence": details.get("confidence", "unknown"),
                     "status": status,
                     "evidence_count": len(details.get("evidence") or []),
@@ -18496,10 +18513,7 @@ def _gr_review_upsert(domain: str, details: dict) -> None:
                     "updated_at": details.get("checked_at"),
                 }
             else:
-                # Do not erase accepted human decisions; remove only stale automated queue entries.
-                old = items.get(domain)
-                if isinstance(old, dict) and old.get("decision_source") != "human":
-                    items.pop(domain, None)
+                queue.pop(domain, None)
             queue["updated_at"] = datetime.utcnow().replace(microsecond=0).isoformat() + "Z"
             _gr_save_review_queue(queue)
     except Exception:
@@ -18520,6 +18534,29 @@ def resolve_global_domain_details(domain: str, force_refresh: bool = False) -> d
     details.setdefault("hosting_country", None)
     details.setdefault("tld_namespace_country", None)
     details.setdefault("confidence", "unknown")
+    # The persisted manual decision is authoritative for both bucket assignment
+    # and the intelligence panel. Preserve the automatic result separately so a
+    # deliberate Global decision does not destroy the underlying investigation.
+    try:
+        _manual_country = _cs_load_manual_overrides().get(clean)
+    except Exception:
+        _manual_country = None
+    if _manual_country in _CS_COUNTRY_NAMES:
+        _automatic_country = details.get("company_country") or details.get("company_candidate")
+        details["automatic_company_country"] = _automatic_country
+        details["manual_decision"] = {
+            "country": _manual_country, "decision_source": "human",
+            "decided_at": (details.get("manual_decision") or {}).get("decided_at"),
+        }
+        if _manual_country in _CS_BY_NAME:
+            details["company_country"] = _manual_country
+            details["company_candidate"] = None
+            details["confidence"] = "human"
+        else:
+            details["company_country"] = None
+            details["company_candidate"] = _automatic_country
+            details["confidence"] = "human"
+        details["trace"] = list(details.get("trace") or []) + [f"MANUAL_OVERRIDE:applied({_manual_country})"]
     details["schema_version"] = _GR_RESOLVER_SCHEMA_VERSION
     details["investigation_id"] = hashlib.sha256((clean + "|" + str(details.get("checked_at") or "") + "|" + str(details.get("settings_fingerprint") or "")).encode("utf-8")).hexdigest()[:20]
     details["country_dimensions"] = {
@@ -18546,12 +18583,12 @@ def resolve_global_domain_details(domain: str, force_refresh: bool = False) -> d
     details["investigation_state"] = "resolved" if details.get("company_country") in _CS_BY_NAME else "unresolved"
     # Persist the exact record used by the UI, keyed by normalized domain.
     try:
-        cfg = _gr_get_settings()
-        if cfg.get("cache_mode", "on") == "on" and clean:
+        # Investigation history is durable UI data, not merely a lookup cache.
+        # cache_mode=off bypasses cache reads but must not erase per-domain traces.
+        if clean:
             cache = _gr_load_details_cache()
             cache[clean] = details
             _gr_save_details_cache(cache)
-        if clean:
             _gr_review_upsert(clean, details)
     except Exception:
         pass
@@ -18616,15 +18653,26 @@ def _cs_set_manual_override(domain, country):
     try:
         cache = _gr_load_details_cache()
         record = dict(cache.get(d) or {"domain": d, "evidence": [], "trace": []})
+        _automatic_country = record.get("company_country") or record.get("company_candidate")
+        record["automatic_company_country"] = record.get("automatic_company_country") or _automatic_country
         record["manual_decision"] = {"country": country, "decision_source": "human", "decided_at": datetime.utcnow().replace(microsecond=0).isoformat() + "Z"}
+        if country in _CS_BY_NAME:
+            record["company_country"] = country
+            record["company_candidate"] = None
+            record["confidence"] = "human"
+        else:
+            record["company_country"] = None
+            record["company_candidate"] = record.get("automatic_company_country")
+            record["confidence"] = "human"
         record["trace"] = list(record.get("trace") or []) + [f"MANUAL_OVERRIDE:saved({country})"]
         record["country_dimensions"] = dict(record.get("country_dimensions") or {})
         record["country_dimensions"]["company_hq"] = country if country in _CS_BY_NAME else None
         cache[d] = record
         _gr_save_details_cache(cache)
         queue = _gr_load_review_queue()
-        queue.setdefault("items", {}).pop(d, None)
-        queue.setdefault("decisions", {})[d] = record["manual_decision"]
+        queue.pop(d, None)
+        queue["schema_version"] = _GR_REVIEW_SCHEMA_VERSION
+        queue[d] = {"decision": "accepted", "country": country, "decision_source": "human", "reviewed_at": record["manual_decision"]["decided_at"]}
         _gr_save_review_queue(queue)
     except Exception:
         pass
@@ -18655,8 +18703,7 @@ def _gr_review_decide(domain: str, action: str, country: Optional[str] = None, n
     if not d or act not in ("accept", "edit_accept", "decline"):
         return False
     queue = _gr_load_review_queue()
-    items = queue.setdefault("items", {})
-    item = items.get(d) or {}
+    item = queue.get(d) if isinstance(queue.get(d), dict) else {}
     if act in ("accept", "edit_accept"):
         selected = country if act == "edit_accept" else (item.get("candidate_country") or country)
         if selected not in _CS_BY_NAME and selected != _CS_GLOBAL:
@@ -18664,19 +18711,22 @@ def _gr_review_decide(domain: str, action: str, country: Optional[str] = None, n
         if not _cs_set_manual_override(d, selected):
             return False
         queue = _gr_load_review_queue()
-        queue.setdefault("items", {}).pop(d, None)
-        queue.setdefault("decisions", {})[d] = {"country": selected, "action": act, "decision_source": "human", "note": str(note or "")[:500], "decided_at": datetime.utcnow().replace(microsecond=0).isoformat() + "Z"}
+        queue[d] = {"decision": "accepted", "country": selected,
+                    "decision_source": "human", "note": str(note or "")[:500],
+                    "reviewed_at": datetime.utcnow().replace(microsecond=0).isoformat() + "Z"}
         return _gr_save_review_queue(queue)
-    # Decline means reject the candidate; it does not silently assign Global.
     record = _gr_load_details_cache().get(d) or {"domain": d}
-    record["rejected_candidate"] = {"country": item.get("candidate_country"), "reason": str(note or "declined")[:500], "decided_at": datetime.utcnow().replace(microsecond=0).isoformat() + "Z"}
+    record["rejected_candidate"] = {"country": item.get("candidate_country"),
+                                    "reason": str(note or "declined")[:500],
+                                    "decided_at": datetime.utcnow().replace(microsecond=0).isoformat() + "Z"}
     record["company_candidate"] = None
     record["trace"] = list(record.get("trace") or []) + ["MANUAL_REVIEW:declined_candidate"]
     cache = _gr_load_details_cache(); cache[d] = record; _gr_save_details_cache(cache)
-    items.pop(d, None)
-    queue.setdefault("decisions", {})[d] = {"action": "decline", "decision_source": "human", "note": str(note or "")[:500], "decided_at": datetime.utcnow().replace(microsecond=0).isoformat() + "Z"}
+    queue[d] = {"decision": "declined", "decision_source": "human",
+                "note": str(note or "")[:500],
+                "reviewed_at": datetime.utcnow().replace(microsecond=0).isoformat() + "Z"}
     return _gr_save_review_queue(queue)
-# @@END 087 INPUT_UI
+
 
 # @@BLOCK 088 PROVIDER_TABLES deps=002,052
 PROVIDER_MAP = {
