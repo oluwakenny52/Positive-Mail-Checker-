@@ -415,15 +415,23 @@ def hit_line(hit):
 
     The combo comes first and alone before the first " | " on purpose: the
     re-run path cuts there, and every renderer shows only that much.
+
+    v13.86: THE MESSAGE DATE IS PART OF THE LINE. It is a fixed `date:` field
+    sitting between the folder and the matched-in marker, so the panel can show
+    when the mail arrived instead of only what it says. A Date header never
+    contains " | ", so the field needs no escaping and _kw_parse_line() reads it
+    by position. A line written by an older build has no `date:` field at all
+    and the parser simply falls back to the old offsets, so nothing old breaks.
     """
     _kw = []
     _counts_ = hit.get("counts") or {}
     for _k in hit.get("keywords") or []:
         _n = int(_counts_.get(_k) or 0)
         _kw.append("%s(%d)" % (_k, _n) if _n else str(_k))
-    return ("%s:%s | kw:%s | folder:%s | %s | %s"
+    _date = " ".join(str(hit.get("date") or "").split()) or "(no date)"
+    return ("%s:%s | kw:%s | folder:%s | date:%s | %s | %s"
             % (hit.get("email", ""), hit.get("password", ""), ",".join(_kw),
-               hit.get("folder", ""), hit.get("where", ""),
+               hit.get("folder", ""), _date, hit.get("where", ""),
                (hit.get("subject") or "")[:90]))
 
 
