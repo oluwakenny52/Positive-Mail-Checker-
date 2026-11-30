@@ -12734,7 +12734,21 @@ def process_accounts(text, previous_valid, progress=None):
 # @@END 086 PROCESS_ACCOUNTS
 
 # @@BLOCK 087 INPUT_UI deps=019,034,035,039,055,082,083,085,086
-# v13.95.3 GLOBAL COUNTRY RESOLVER: company identity + related-domain discovery,
+# v13.95.6 GLOBAL COUNTRY RESOLVER: company identity + related-domain discovery,
+# v13.95.6 FIX BRAVE-1: a Brave 402 is a billing state, not a broken key. The JSON
+# error body is now read so the trace names error.code (CREDIT_EXHAUSTED,
+# USAGE_LIMIT_EXCEEDED, ...) instead of a bare "HTTP 402", and the first billing
+# 402 stops Brave for the rest of the run instead of repeating it per query and
+# per domain. A 401 stays a 401 - that one really is the key.
+# v13.95.6 FIX BING-1: every organic Bing href is a bing.com/ck/a wrapper, so
+# urlsplit returned www.bing.com for all ten results and same_site could never
+# match - a perfectly good SERP produced "0 exact-domain evidence". The u=a1
+# base64url payload is decoded before any host is read.
+# v13.95.6 FIX DDG-1: _gr_record_ddg_status wrote _GR_DDG_COOLDOWN_UNTIL but
+# nothing read it, so both endpoints kept firing into the 202 wall on every
+# domain. _gr_ddg_cooling reads it before the first endpoint now.
+# v13.95.6 FIX BRAVE-2: brave_queries (1..4, default 2) caps Brave calls per
+# domain. Failed calls are free, but a 402 still counts against the plan limit.
 # v13.95.3: independent evidence-stage toggles, registrant-safe conflicts, override removal repair,
 # deterministic evidence scoring/conflict checks, and accept/edit/decline decisions.
 # v13.93: migration-aware public search defaults, email-bridged related-domain evidence,
@@ -12791,8 +12805,9 @@ def process_accounts(text, previous_valid, progress=None):
 # proxies off every lookup goes straight out direct. Proxy tries accepts 0, which
 # means "use every alive proxy", and the direct fallback is taken the moment the
 # pool is empty or the last attempt fails - it never waits on a proxy it does not
-# have. The DDG test flight, its flight file, its proxy-mode picker and its pacing
-# controls are removed; DDG search itself is untouched.
+# have. The DDG test flight and its flight file, proxy-mode picker and pacing
+# controls are still here for the DDG proxy diagnostic, but the Global Country
+# Resolver no longer depends on them; DDG search itself is untouched.
 try:
     import mailsearch
 except Exception:
@@ -12800,6 +12815,7 @@ except Exception:
 
 from collections import defaultdict, deque
 from datetime import datetime, timezone
+import base64
 import glob
 import hashlib
 import html as _html_mod
@@ -12886,6 +12902,20 @@ _GR_DDG_202_STREAK = 0
 _GR_DDG_COOLDOWN_UNTIL = 0.0
 _GR_DDG_COOLDOWN_SECS = 45.0
 
+# v13.95.6 BRAVE-1: a billing 402 is a plan state, not a per-query hiccup. Once
+# it appears, further Brave calls in the run are pointless, so stop instead of
+# burning one 402 per query per domain.
+_GR_BRAVE_LOCK = threading.Lock()
+_GR_BRAVE_HALT_UNTIL = 0.0
+_GR_BRAVE_HALT_SECS = 300.0
+_GR_BRAVE_HALT_CODES = ("CREDIT_EXHAUSTED", "USAGE_LIMIT_EXCEEDED", "QUOTA_LIMITED")
+
+# v13.95.6 BING-1: every organic Bing href is a bing.com/ck/a wrapper whose real
+# destination is in the base64url u=a1... parameter. Without decoding it,
+# urlsplit returns www.bing.com and same_site can never match.
+_BING_REDIRECT_RE = re.compile(r"^https?://(?:www\.)?bing\.com/ck/a\b", re.I)
+_BING_U_PARAM_RE = re.compile(r"[?&]u=a1([A-Za-z0-9_\-=%]+)")
+
 _GR_PROXY_LOCK = threading.Lock()
 _GR_SESSION_LOCK = threading.Lock()
 _GR_PROXY_SESSIONS = {}
@@ -12933,6 +12963,7 @@ _GR_DEFAULT_SETTINGS = {
     "use_bing_html": "on",
     "use_microsoft_web_iq": "on",
     "use_brave": "on",
+    "brave_queries": 2,  # v13.95.6 BRAVE-2: Brave calls allowed per domain, 1..4
     "global_search_workers": 3,
     "global_search_batch": 120,
 }
@@ -13082,6 +13113,9 @@ def _gr_normalize_cfg(raw_cfg: Optional[dict]) -> dict:
     cfg["use_microsoft_web_iq"] = "off" if str(_ms_setting or "on").strip().lower() == "off" else "on"
     cfg["use_bing"] = cfg["use_microsoft_web_iq"]
     cfg["use_brave"] = "off" if str(cfg.get("use_brave") or "on").strip().lower() == "off" else "on"
+    # v13.95.6 BRAVE-2: Brave calls per domain. Failed calls are free, but a
+    # billing 402 still counts against the plan limit, so keep this small.
+    cfg["brave_queries"] = _gr_int_setting(cfg.get("brave_queries", 2), 2, 1, 4)
     cfg["global_search_workers"] = _gr_int_setting(cfg.get("global_search_workers", 3), 3, 1, 16)
     cfg["global_search_batch"] = _gr_int_setting(cfg.get("global_search_batch", 120), 120, 1, 1000)
     return cfg
@@ -13240,7 +13274,7 @@ def _gr_warmup_session_endpoint(sess, proxy_url: Optional[str], endpoint_tag: st
 
 def gr_begin_run(run_id: Optional[str] = None) -> dict:
     """Resets per-run proxy failure counts, skip list, and per-proxy sessions at the start of a Global search batch."""
-    global _GR_IP_FAIL_COUNTS, _GR_SKIPPED_IPS, _GR_STICKY_PROXY, _GR_ACTIVE_RUN_ID
+    global _GR_IP_FAIL_COUNTS, _GR_SKIPPED_IPS, _GR_STICKY_PROXY, _GR_ACTIVE_RUN_ID, _GR_BRAVE_HALT_UNTIL
     snap = _gr_snapshot_settings()
     _gr_reset_proxy_sessions()
     _gr_clear_candidate_cache()
@@ -13249,6 +13283,9 @@ def gr_begin_run(run_id: Optional[str] = None) -> dict:
         _GR_SKIPPED_IPS = {}
         _GR_STICKY_PROXY = None
         _GR_ACTIVE_RUN_ID = run_id or f"run_{time.monotonic():.3f}"
+    # A new batch gets one fresh Brave probe instead of inheriting a stale halt.
+    with _GR_BRAVE_LOCK:
+        _GR_BRAVE_HALT_UNTIL = 0.0
     return snap
 
 
@@ -13906,6 +13943,20 @@ def _gr_record_ddg_status(status_code: int) -> Optional[str]:
     return None
 
 
+def _gr_ddg_cooling() -> str:
+    """v13.95.6 DDG-1: read the cooldown before the first endpoint, not after.
+
+    _gr_record_ddg_status() has always written _GR_DDG_COOLDOWN_UNTIL, but the
+    evidence path never consulted it, so every domain still fired both endpoints
+    straight into the 202 wall. This is the missing read side.
+    """
+    with _GR_DDG_LOCK:
+        remaining = _GR_DDG_COOLDOWN_UNTIL - time.time()
+    if remaining > 0:
+        return f"cooldown({int(round(remaining))}s left after 202 streak)"
+    return ""
+
+
 def _gr_extract_text_from_html(html_txt: str, cap: int = 5000) -> str:
     if _HAS_BS4 and _BeautifulSoup is not None:
         soup = _BeautifulSoup(html_txt, "html.parser")
@@ -14160,10 +14211,46 @@ def _gr_result_country(item: dict, domain: str, provider: str):
     }
 
 
+def _gr_brave_body_code(exc) -> str:
+    """v13.95.6 BRAVE-1: read Brave's JSON error body and return error.code.
+
+    A 402 names its own cause (CREDIT_EXHAUSTED, USAGE_LIMIT_EXCEEDED, ...). The
+    old code threw the body away and reported a bare "HTTP 402", which is why a
+    billing state looked like a broken key. Never raises.
+    """
+    try:
+        raw = exc.read()
+    except Exception:
+        return ""
+    if not raw:
+        return ""
+    try:
+        payload = json.loads(raw.decode("utf-8", "replace") or "{}")
+    except Exception:
+        return ""
+    err = payload.get("error") if isinstance(payload, dict) else None
+    if isinstance(err, dict):
+        return str(err.get("code") or "").strip().upper()
+    return ""
+
+
+def _gr_brave_halted() -> bool:
+    with _GR_BRAVE_LOCK:
+        return time.monotonic() < _GR_BRAVE_HALT_UNTIL
+
+
+def _gr_brave_halt() -> None:
+    global _GR_BRAVE_HALT_UNTIL
+    with _GR_BRAVE_LOCK:
+        _GR_BRAVE_HALT_UNTIL = time.monotonic() + _GR_BRAVE_HALT_SECS
+
+
 def _gr_brave_api_evidence(query: str, domain: str = "", country: str = "US"):
     key = _gr_get_brave_api_key()
     if not key:
         return [], "BRAVE_API:skipped(no key)"
+    if _gr_brave_halted():
+        return [], "BRAVE_API:halted(402 billing state earlier in this run)"
     endpoint = "https://api.search.brave.com/res/v1/web/search"
     params = urllib.parse.urlencode({"q": query, "count": 20, "country": str(country or "US").upper(), "search_lang": "en", "spellcheck": 1})
     req = urllib.request.Request(endpoint + "?" + params, headers={
@@ -14179,7 +14266,14 @@ def _gr_brave_api_evidence(query: str, domain: str = "", country: str = "US"):
         hits = [h for h in (_gr_result_country(x, domain, "Brave") for x in results if isinstance(x, dict)) if h]
         return hits, f"BRAVE_API:HTTP 200 ({len(results)} results, {len(hits)} anchored evidence)"
     except urllib.error.HTTPError as exc:
-        return [], f"BRAVE_API:HTTP {getattr(exc, 'code', 'error')}"
+        status = int(getattr(exc, "code", 0) or 0)
+        body_code = _gr_brave_body_code(exc)
+        # v13.95.6 BRAVE-1: a 402 is a billing state. Name it, and stop the run
+        # instead of repeating the same 402 for every remaining query and domain.
+        if status == 402 and (not body_code or body_code in _GR_BRAVE_HALT_CODES):
+            _gr_brave_halt()
+            return [], f"BRAVE_API:HTTP 402 {body_code or 'BILLING'} (halted for this run)"
+        return [], f"BRAVE_API:HTTP {status}{(' ' + body_code) if body_code else ''}"
     except Exception as exc:
         return [], f"BRAVE_API:ERR {type(exc).__name__}"
 
@@ -14187,6 +14281,10 @@ def _gr_brave_api_evidence(query: str, domain: str = "", country: str = "US"):
 
 def _gr_ddg_html_evidence(query: str, domain: str = ""):
     """Best-effort DuckDuckGo HTML search evidence, with Lite fallback."""
+    # v13.95.6 DDG-1: honour the 202 cooldown before the first endpoint fires.
+    _cooling = _gr_ddg_cooling()
+    if _cooling:
+        return [], f"DDG:{_cooling}; both endpoints skipped"
     headers = {
         "Origin": "https://html.duckduckgo.com",
         "Referer": "https://html.duckduckgo.com/",
@@ -14226,7 +14324,7 @@ def _gr_ddg_html_evidence(query: str, domain: str = ""):
                     if not a or "result-link" not in a.group(1).lower():
                         continue
                     href_m = re.search(r"href=[\"']([^\"']+)", a.group(1), flags=re.I)
-                    href = html.unescape(href_m.group(1)) if href_m else ""
+                    href = _html_mod.unescape(href_m.group(1)) if href_m else ""
                     if "uddg=" in href:
                         href = unquote(parse_qs(urlparse(href).query).get("uddg", [href])[0])
                     nxt = trs[i + 1] if i + 1 < len(trs) else ""
@@ -14247,7 +14345,7 @@ def _gr_ddg_html_evidence(query: str, domain: str = ""):
                     if "result__a" not in attrs.lower():
                         continue
                     href_m = re.search(r"href=[\"']([^\"']+)", attrs, flags=re.I)
-                    href = html.unescape(href_m.group(1)) if href_m else ""
+                    href = _html_mod.unescape(href_m.group(1)) if href_m else ""
                     if "uddg=" in href:
                         href = unquote(parse_qs(urlparse(href).query).get("uddg", [href])[0])
                     title = re.sub(r"\s+", " ", re.sub(r"<[^>]+>", " ", item[item.find(">") + 1:item.rfind("</a>")])).strip()
@@ -14333,12 +14431,36 @@ def _gr_microsoft_web_iq_evidence(query: str, domain: str = ""):
         return [], f"MICROSOFT_WEB_IQ:ERR {type(exc).__name__}"
 
 
+def _gr_unwrap_bing_url(url: str) -> str:
+    """v13.95.6 BING-1: decode a bing.com/ck/a redirect wrapper to the real URL.
+
+    Bing wraps every organic href in /ck/a?...&u=a1<base64url>&... . urlsplit on
+    the wrapper always yields www.bing.com, so the parser could never match the
+    result host and every SERP read as "0 exact-domain evidence". Decoding the u=
+    payload restores the true host before any matching runs.
+    """
+    raw = _html_mod.unescape(str(url or "")).strip()
+    if not raw or not _BING_REDIRECT_RE.match(raw):
+        return raw
+    match = _BING_U_PARAM_RE.search(raw)
+    if not match:
+        return raw
+    token = unquote(match.group(1))
+    token += "=" * (-len(token) % 4)
+    try:
+        decoded = base64.urlsafe_b64decode(token.encode("ascii")).decode("utf-8", "replace")
+    except Exception:
+        return raw
+    return decoded if decoded.startswith("http") else raw
+
+
 def _gr_bing_html_evidence(query: str, domain: str = ""):
     """Best-effort public Bing SERP fallback; no Microsoft API key required.
 
     Only results whose result host is the queried domain or whose title/snippet
     explicitly contains the exact queried domain can contribute evidence.
     Similar company names and unrelated result domains are ignored.
+    Every href is a bing.com/ck/a wrapper, so it is decoded before the host is read.
     """
     global _GR_LAST_BING_CALL
     with _GR_BING_LOCK:
@@ -14372,7 +14494,7 @@ def _gr_bing_html_evidence(query: str, domain: str = ""):
                 para = node.select_one(".b_caption p") or node.select_one("p")
                 rows.append({
                     "title": a.get_text(" ", strip=True) if a else "",
-                    "url": a.get("href", "") if a else "",
+                    "url": _gr_unwrap_bing_url(a.get("href", "") if a else ""),
                     "content": para.get_text(" ", strip=True) if para else node.get_text(" ", strip=True),
                 })
         else:
@@ -14383,7 +14505,7 @@ def _gr_bing_html_evidence(query: str, domain: str = ""):
                 if a:
                     rows.append({
                         "title": re.sub(r"\s+", " ", re.sub(r"<[^>]+>", " ", a.group(2))).strip(),
-                        "url": html.unescape(a.group(1)),
+                        "url": _gr_unwrap_bing_url(_html_mod.unescape(a.group(1))),
                         "content": re.sub(r"\s+", " ", re.sub(r"<[^>]+>", " ", para.group(1) if para else match)).strip(),
                     })
         hits = [h for h in (_gr_result_country(x, domain, "Bing HTML") for x in rows) if h]
@@ -14603,9 +14725,21 @@ def resolve_global_domain_details(domain: str, force_refresh: bool = False) -> d
             # Use different query intents across markets rather than repeating one query.
             # Brave requires a valid two-letter country code; use four distinct
             # regional indexes rather than the invalid pseudo-code "ALL".
-            for _market, _q in zip(("US", "GB", "CA", "ID"),
-                                   (queries[0], queries[4] if len(queries) > 4 else queries[1], queries[2], queries[5] if len(queries) > 5 else queries[3])):
+            # v13.95.6 BRAVE-2: brave_queries (1..4) caps how many of those the
+            # domain may spend, so a metered or dead key cannot burn four calls
+            # per domain across a whole batch.
+            _brave_budget = _gr_int_setting(cfg.get("brave_queries", 2), 2, 1, 4)
+            _brave_plan = list(zip(
+                ("US", "GB", "CA", "ID"),
+                (queries[0],
+                 queries[4] if len(queries) > 4 else queries[1],
+                 queries[2],
+                 queries[5] if len(queries) > 5 else queries[3]),
+            ))[:_brave_budget]
+            for _market, _q in _brave_plan:
                 tasks.append(("Brave", _q, _market))
+            if _brave_budget < 4:
+                trace.append(f"BRAVE_API:budget({_brave_budget} query(ies) this domain)")
         else:
             trace.append("BRAVE_API:off")
         if cfg.get("use_microsoft_web_iq", "on") == "on":
@@ -17211,6 +17345,7 @@ if str_lit.session_state.get(_CS_OWNER_KEY) != _cs_owner:
                "cs_gr_reuse", "cs_gr_wait_val", "cs_gr_wait_unit", "cs_gr_scheme",
                "cs_gr_cache_mode", "cs_gr_use_rdap",
                "cs_gr_use_ddg_search", "cs_gr_use_bing_html", "cs_gr_use_brave",
+               "cs_gr_brave_queries",
                "cs_gr_use_microsoft_web_iq", "cs_gr_use_company", "cs_gr_use_official_site",
                "cs_gr_use_company_search", "cs_gr_use_related_domains", "cs_gr_use_registrant",
                "cs_gr_use_hosting", "cs_gr_direct_fb", "cs_gr_global_workers",
@@ -17549,6 +17684,19 @@ else:
             f"Bing HTML **{_gr_use_bing_html.upper()}** · Brave API **{_gr_use_brave.upper()}**. "
             "Public Bing does not require a Microsoft API key; Microsoft Web IQ is a separate optional API."
         )
+        _gr_bq1, _gr_bq2 = str_lit.columns([0.4, 0.6])
+        with _gr_bq1:
+            _gr_brave_queries = str_lit.number_input(
+                "Brave queries per domain", min_value=1, max_value=4, step=1,
+                value=int(_cur_gr.get("brave_queries", 2)), key="cs_gr_brave_queries",
+                help="How many Brave queries one domain may spend. 2 is the default; "
+                     "1 is the leanest. A billing 402 stops Brave for the rest of the "
+                     "run after the first one, instead of repeating per domain.",
+            )
+        with _gr_bq2:
+            str_lit.caption("")
+            str_lit.caption("Each Brave query is a separate billable call. Failed "
+                            "calls are free; a 402 is not.")
         _gr_dim1, _gr_dim2, _gr_dim3 = str_lit.columns(3)
         with _gr_dim1:
             _gr_use_company = str_lit.selectbox(
@@ -17636,6 +17784,7 @@ else:
             "use_bing_html": str(_gr_use_bing_html),
             "use_microsoft_web_iq": str(_gr_use_microsoft),
             "use_brave": str(_gr_use_brave),
+            "brave_queries": int(_gr_brave_queries),
             "global_search_workers": int(_gr_global_workers),
             "global_search_batch": int(_batch_size),
             "direct_fallback": bool(_gr_direct_fb),
@@ -17647,7 +17796,8 @@ else:
             _gr_snapshot_settings()
             # Only a provider/dimension switch invalidates stored investigations.
             # A batch-size, worker or proxy change does not, so the per-domain
-            # records and their traces survive it.
+            # records and their traces survive it. brave_queries only changes how
+            # many calls a domain may spend, so it does not wipe either.
             _gr_wipe_keys = (
                 "use_company", "use_official_site", "use_company_search",
                 "use_related_domain_discovery", "use_registrant", "use_hosting",
@@ -18324,7 +18474,7 @@ if str_lit.checkbox("🔍 Inspect the contents of one category",
         _ih1, _ih2 = str_lit.columns([0.6, 0.4])
         with _ih1:
             str_lit.info(f"Showing **{_cs_combo_n}** items for "
-                         f"**{filter_category_chat}** - the box scrolls, the page "
+                         f"**{filter_category_choice}** - the box scrolls, the page "
                          f"does not grow.")
         with _ih2:
             _safe_cat = _insp_safe(filter_category_choice)
