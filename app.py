@@ -12759,6 +12759,15 @@ def process_accounts(text, previous_valid, progress=None):
 # are collapsed to one definition each, and the v13.93 DDG/Bing search chain that
 # only the removed resolver called is gone, so nothing is shadowed and nothing
 # is dead.
+# v13.86 FIX CHECKED-1: the batch size was the frozen constant _CS_LOOKUP_CAP, and
+# a domain that came back with no country was searched again on every press with
+# no record that it had already been tried. "Domains per search" is now a real
+# setting (global_search_batch, 1..1000, default 120) and a searched-but-unresolved
+# domain moves to the per-user checked list in global_checked_unresolved.json, so
+# it leaves the Global list and stays out of the next batch. The checked list has
+# its own section with move-back controls, one at a time or all at once, and every
+# path that makes a domain unresolved again (Global reset, override reset, Forget)
+# puts it straight back in the queue.
 try:
     import mailsearch
 except Exception:
@@ -12900,6 +12909,7 @@ _GR_DEFAULT_SETTINGS = {
     "ddg_flight_delay_sec": 1.2,
     "ddg_flight_workers": 1,
     "global_search_workers": 3,
+    "global_search_batch": 120,
 }
 
 _GR_CCTLD_TO_COUNTRY = {
@@ -13110,6 +13120,7 @@ def _gr_normalize_cfg(raw_cfg: Optional[dict]) -> dict:
         cfg["ddg_flight_delay_sec"] = 1.2
     cfg["ddg_flight_workers"] = _gr_int_setting(cfg.get("ddg_flight_workers", 1), 1, 1, 16)
     cfg["global_search_workers"] = _gr_int_setting(cfg.get("global_search_workers", 3), 3, 1, 16)
+    cfg["global_search_batch"] = _gr_int_setting(cfg.get("global_search_batch", 120), 120, 1, 1000)
     return cfg
 
 
@@ -16110,6 +16121,7 @@ def kw_drain(wait=0.0):
 # ==========================================================================
 _CS_GLOBAL, _CS_MODES, _CS_OWNER_KEY = "Global", ("Domain", "Country", "Region"), "_cs_owner"
 _CS_FILE_NAME, _CS_SEL_NAME = "domain_countries.json", "sorter_selection.json"
+_CS_CHECKED_NAME = "global_checked_unresolved.json"
 _CS_GLOBAL_FLAG, _CS_MARK = "\U0001F310", "\U0001F5C2"
 
 _CS_PROVIDERS_GROUP = _CS_PROVIDERS_REGION = "Global providers"
@@ -16290,6 +16302,15 @@ def _cs_get_global_workers() -> int:
         return _CS_LOOKUP_WORKERS
 
 
+def _cs_lookup_batch() -> int:
+    """How many unresolved domains one Search Global press may take."""
+    try:
+        return _gr_int_setting(_gr_get_settings().get("global_search_batch"),
+                               _CS_LOOKUP_CAP, 1, 1000)
+    except Exception:
+        return _CS_LOOKUP_CAP
+
+
 def _cs_flag(country):
     if country == _CS_PROVIDERS_GROUP:
         return _CS_PROVIDERS_FLAG
@@ -16340,6 +16361,13 @@ def _cs_sel_path():
         return _CS_SEL_NAME
 
 
+def _cs_checked_path():
+    try:
+        return user_file(_CS_CHECKED_NAME)
+    except Exception:
+        return _CS_CHECKED_NAME
+
+
 def _cs_load_map():
     _p = _cs_path()
     if not os.path.exists(_p):
@@ -16382,6 +16410,80 @@ def _cs_save_sel():
             _atomic_write_text(_cs_sel_path(), json.dumps(_payload, indent=1))
     except Exception as _e:
         warnings.warn(f"could not save {_CS_SEL_NAME}: {_e}")
+
+
+def _cs_load_checked():
+    """Domains already searched and still unresolved, per user."""
+    try:
+        _p = _cs_checked_path()
+        if not os.path.exists(_p):
+            return {}
+        with open(_p, encoding="utf-8") as _f:
+            _data = json.load(_f)
+        if not isinstance(_data, dict):
+            return {}
+        _out = {}
+        for _k, _v in _data.items():
+            _k = _gr_normalize_domain_input(_k)
+            if not _k:
+                continue
+            _out[_k] = dict(_v) if isinstance(_v, dict) else {}
+        return _out
+    except Exception:
+        return {}
+
+
+def _cs_save_checked(mapping):
+    try:
+        with file_write_lock:
+            _atomic_write_text(_cs_checked_path(),
+                               json.dumps(mapping or {}, indent=1, sort_keys=True))
+        return True
+    except Exception as _e:
+        warnings.warn(f"could not save {_CS_CHECKED_NAME}: {_e}")
+        return False
+
+
+def _cs_mark_checked(domains):
+    """Move searched-but-unresolved domains out of the unresolved list."""
+    _now = _gr_utc_iso()
+    _cur = dict(str_lit.session_state.get("cs_checked_map") or {})
+    _added = 0
+    for _d in domains or []:
+        _clean = _gr_normalize_domain_input(_d)
+        if not _clean:
+            continue
+        _rec = dict(_cur.get(_clean) or {})
+        _rec["attempts"] = int(_rec.get("attempts") or 0) + 1
+        _rec["last_checked_at"] = _now
+        _rec.setdefault("first_checked_at", _now)
+        if _clean not in _cur:
+            _added += 1
+        _cur[_clean] = _rec
+    if _added or domains:
+        if _cs_save_checked(_cur):
+            str_lit.session_state["cs_checked_map"] = _cur
+            str_lit.session_state["cs_checked_ver"] = _gr_int_setting(
+                str_lit.session_state.get("cs_checked_ver"), 0, 0, 1_000_000_000) + 1
+    return _added
+
+
+def _cs_uncheck(domains):
+    """Put checked domains back into the unresolved Global list."""
+    if isinstance(domains, str):
+        domains = [domains]
+    _cur = dict(str_lit.session_state.get("cs_checked_map") or {})
+    _removed = 0
+    for _d in domains or []:
+        _clean = _gr_normalize_domain_input(_d)
+        if _clean and _clean in _cur:
+            _cur.pop(_clean, None)
+            _removed += 1
+    if _removed and _cs_save_checked(_cur):
+        str_lit.session_state["cs_checked_map"] = _cur
+        str_lit.session_state["cs_checked_ver"] = _gr_int_setting(
+            str_lit.session_state.get("cs_checked_ver"), 0, 0, 1_000_000_000) + 1
+    return _removed
 
 
 def _cs_provider_root(domain):
@@ -16436,7 +16538,8 @@ def _cs_discover_batch(domains, progress_cb=None, workers=None, force_refresh=Fa
         "", _GR_SETTINGS_FILE, _GR_DDG_FLIGHT_FILE,
         "global_country_cache.json", "global_country_details_v2.json",
         "global_country_review_queue_v1.json", "domain_country_manual_overrides.json",
-        "global_search_trace_log.json", _CS_FILE_NAME, _CS_SEL_NAME, "paste_accounts.txt", "inspect_cat.txt", "mail_results",
+        "global_search_trace_log.json", _CS_FILE_NAME, _CS_SEL_NAME, _CS_CHECKED_NAME,
+        "paste_accounts.txt", "inspect_cat.txt", "mail_results",
     }
     _worker_context = {
         "file_map": {_name: _GR_ORIGINAL_USER_FILE(_name) for _name in _file_names},
@@ -17439,9 +17542,10 @@ if str_lit.session_state.get(_CS_OWNER_KEY) != _cs_owner:
                "cs_gr_use_microsoft_web_iq", "cs_gr_use_company", "cs_gr_use_official_site",
                "cs_gr_use_company_search", "cs_gr_use_related_domains", "cs_gr_use_registrant",
                "cs_gr_use_hosting", "cs_gr_direct_fb", "cs_gr_ddg_mode", "cs_gr_ddg_max", "cs_gr_ddg_delay",
-               "cs_gr_flight_workers", "cs_gr_global_workers",
+               "cs_gr_flight_workers", "cs_gr_global_workers", "cs_gr_search_batch",
                "cs_manual_overrides", "cs_manual_override_ver", "cs_last_domain_intel",
-               "cs_show_gr_settings"):
+               "cs_checked_map", "cs_checked_ver", "cs_search_batch", "cs_requeue_pick",
+               "cs_checked_open", "cs_show_gr_settings"):
         str_lit.session_state.pop(_k, None)
     str_lit.session_state[_CS_OWNER_KEY] = _cs_owner
 if "cs_lookup_trace" not in str_lit.session_state:
@@ -17479,6 +17583,12 @@ if "cs_manual_override_ver" not in str_lit.session_state:
     str_lit.session_state["cs_manual_override_ver"] = 0
 if "cs_map_ver" not in str_lit.session_state:
     str_lit.session_state["cs_map_ver"] = 0
+if "cs_checked_map" not in str_lit.session_state:
+    str_lit.session_state["cs_checked_map"] = _cs_load_checked()
+if "cs_checked_ver" not in str_lit.session_state:
+    str_lit.session_state["cs_checked_ver"] = 0
+if "cs_search_batch" not in str_lit.session_state:
+    str_lit.session_state["cs_search_batch"] = _cs_lookup_batch()
 
 # One-time canonical cleanup: legacy map entries may have been auto-assigned from
 # IP/TLD hints. Keep only explicit human overrides, verified HQ records, and the
@@ -17620,6 +17730,20 @@ else:
         help="Several are allowed. The number beside each group is how many "
              "accounts it holds. The sent section names them as one line, e.g. "
              "US, CA, DE and Global, and runs exactly those accounts.")
+
+    _batch_size = _gr_int_setting(str_lit.session_state.get("cs_search_batch"),
+                                  _cs_lookup_batch(), 1, 1000)
+    _bs1, _bs2 = str_lit.columns([0.36, 0.64])
+    with _bs1:
+        _batch_size = str_lit.number_input(
+            "Domains per search", min_value=1, max_value=1000, step=10,
+            key="cs_search_batch",
+            help="How many unresolved Global domains one Search Global press may "
+                 "take. It is saved with the other resolver settings. 120 is the "
+                 "default; raise it to clear a long list in fewer presses, lower it "
+                 "for a slow or rate-limited proxy pool.")
+    with _bs2:
+        str_lit.caption("")
 
     _show_gr_settings = str_lit.checkbox(
         "⚙️ Global Resolver Settings — Company, RDAP, Hosting, Brave & Microsoft",
@@ -17862,20 +17986,30 @@ else:
             "ddg_flight_delay_sec": float(_gr_ddg_delay),
             "ddg_flight_workers": int(_gr_flight_workers),
             "global_search_workers": int(_gr_global_workers),
+            "global_search_batch": int(_batch_size),
             "direct_fallback": bool(_gr_direct_fb),
         })
-        if _new_gr != _gr_normalize_cfg(str_lit.session_state.get("cs_gr_settings")):
+        _prev_gr = _gr_normalize_cfg(str_lit.session_state.get("cs_gr_settings"))
+        if _new_gr != _prev_gr:
             str_lit.session_state["cs_gr_settings"] = _new_gr
             _gr_save_settings(_new_gr)
             _gr_snapshot_settings()
-            # Details-cache entries are fingerprinted as well; removing old negative
-            # entries prevents a stale miss from looking like the new setting did nothing.
-            try:
-                _gr_save_details_cache({})
-                str_lit.session_state.pop("cs_last_domain_intel", None)
-                str_lit.session_state["_cs_rows_cache"] = {}
-            except Exception:
-                pass
+            # Only a provider/dimension switch invalidates stored investigations.
+            # A batch-size or worker change does not, so the per-domain records and
+            # their traces survive it.
+            _gr_wipe_keys = (
+                "use_company", "use_official_site", "use_company_search",
+                "use_related_domain_discovery", "use_registrant", "use_hosting",
+                "use_rdap", "use_ddg_search", "use_bing_html", "use_brave",
+                "use_microsoft_web_iq",
+            )
+            if any(_new_gr.get(_k) != _prev_gr.get(_k) for _k in _gr_wipe_keys):
+                try:
+                    _gr_save_details_cache({})
+                    str_lit.session_state.pop("cs_last_domain_intel", None)
+                    str_lit.session_state["_cs_rows_cache"] = {}
+                except Exception:
+                    pass
 
         _flight_data = _gr_load_ddg_flight()
         _passed_list = _flight_data.get("passed") or []
@@ -18093,29 +18227,51 @@ else:
             str_lit.rerun()
     with _cs_b4:
         _manual_now = _cs_load_manual_overrides()
+        _checked_now = dict(str_lit.session_state.get("cs_checked_map") or {})
         _global_all_domains = sorted({
             _r[1] for _r in _cs_all_rows if _r[2] == _CS_GLOBAL
         })
+        _global_all_set = set(_global_all_domains)
+        _checked_in_scope = [d for d in sorted(_checked_now) if d in _global_all_set]
+        _checked_scope_set = set(_checked_in_scope)
         _global_unmapped = sorted({
             _r[1] for _r in _cs_all_rows
             if _r[2] == _CS_GLOBAL and _cs_map.get(_r[1], _CS_GLOBAL) == _CS_GLOBAL
-            and _r[1] not in _manual_now
+            and _r[1] not in _manual_now and _r[1] not in _checked_scope_set
         })
         _global_manual_count = sum(1 for _d in _global_all_domains if _d in _manual_now)
         _active_gw = _cs_get_global_workers()
         if str_lit.button(
             f"🔍 Search {_CS_GLOBAL_FLAG} Global ({len(_global_unmapped)} unresolved / {len(_global_all_domains)} total)",
             width="stretch",
-            help=f"Looks up up to {_CS_LOOKUP_CAP} unresolved domains. { _global_manual_count } manually assigned domain(s) are protected and intentionally skipped. Company, registrant and hosting dimensions have independent settings. Search does not depend on proxy test flight.",
+            help=f"Looks up up to {int(_batch_size)} unresolved domains per press. "
+                 f"**{len(_checked_in_scope)}** domain(s) already searched and still "
+                 f"unresolved are marked checked and skipped - re-queue them below to "
+                 f"search again. {_global_manual_count} manually assigned domain(s) are "
+                 f"protected and intentionally skipped. Company, registrant and hosting "
+                 f"dimensions have independent settings. Search does not depend on proxy "
+                 f"test flight.",
         ):
             if not _global_unmapped:
                 str_lit.session_state["_cs_flash"] = (
-                    "info", f"No unresolved {_CS_GLOBAL_FLAG} Global domains in this source.")
+                    "info",
+                    f"No unresolved {_CS_GLOBAL_FLAG} Global domains in this source."
+                    + (f" **{len(_checked_in_scope)}** are marked checked - re-queue "
+                       f"them below to search them again."
+                       if _checked_in_scope else ""))
             else:
+                # Persist the chosen batch size with the other resolver settings.
+                try:
+                    _saved_batch = _gr_load_saved_settings()
+                    _saved_batch["global_search_batch"] = int(_batch_size)
+                    _gr_save_settings(_gr_normalize_cfg(_saved_batch))
+                    _gr_snapshot_settings()
+                except Exception:
+                    pass
                 _run_cfg = gr_begin_run()
                 _run_cache_on = (_run_cfg or _gr_get_settings()).get("cache_mode", "on") == "on"
                 _batch_workers = max(1, min(16, int((_run_cfg or _gr_get_settings()).get("global_search_workers") or _CS_LOOKUP_WORKERS)))
-                _batch = _global_unmapped[:_CS_LOOKUP_CAP]
+                _batch = _global_unmapped[:max(1, int(_batch_size))]
                 _m = dict(_cs_map)
                 _gr_cache = _gr_load_cache() if _run_cache_on else {}
                 _bar = str_lit.progress(0.0, text=f"0/{len(_batch)} - searching Global domains ({_batch_workers} worker(s))...")
@@ -18133,6 +18289,7 @@ else:
                     force_refresh=True,
                 )
                 _manual_after_search = _cs_load_manual_overrides()
+                _still_unresolved = []
                 for _dom, (_ctry, _) in zip(_batch, _results):
                     _clean_dom = _gr_normalize_domain_input(_dom)
                     if _clean_dom in _manual_after_search:
@@ -18141,11 +18298,16 @@ else:
                         _m[_clean_dom] = _ctry
                         if _run_cache_on:
                             _gr_cache[_clean_dom] = _ctry
+                    else:
+                        _still_unresolved.append(_clean_dom)
+                _moved_to_checked = _cs_mark_checked(_still_unresolved)
                 _bar.empty()
                 _prev_trace = list(str_lit.session_state.get("cs_lookup_trace") or [])
                 _prev_trace.extend(_new_traces)
                 str_lit.session_state["cs_lookup_trace"] = _prev_trace[-250:]
                 _cs_save_trace_log(str_lit.session_state["cs_lookup_trace"])
+                _checked_note = (f" **{_moved_to_checked}** unresolved domain(s) were "
+                                 f"moved to the checked list." if _moved_to_checked else "")
                 if _found:
                     if _run_cache_on:
                         _gr_save_cache(_gr_cache)
@@ -18158,13 +18320,15 @@ else:
                         "success",
                         f"Found countries for **{_found}** of **{len(_batch)}** "
                         f"{_CS_GLOBAL_FLAG} Global domain(s)"
-                        f"{' and synced both caches' if _run_cache_on else ''}.{_extra}",
+                        f"{' and synced both caches' if _run_cache_on else ''}.{_extra}"
+                        f"{_checked_note}",
                     )
                 else:
                     str_lit.session_state["_cs_flash"] = (
                         "warning",
                         f"Searched **{len(_batch)}** {_CS_GLOBAL_FLAG} Global domain(s), "
-                        f"but none returned a clear country. See Global Search Trace Log below.",
+                        f"but none returned a clear country.{_checked_note} "
+                        f"See Global Search Trace Log below.",
                     )
             str_lit.rerun()
 
@@ -18190,6 +18354,60 @@ else:
                     str_lit.rerun()
             with str_lit.container(height=240):
                 str_lit.code("\n".join(reversed(_cs_traces)), language="text")
+
+    _checked_now = dict(str_lit.session_state.get("cs_checked_map") or {})
+    _global_all_set = {_r[1] for _r in _cs_all_rows if _r[2] == _CS_GLOBAL}
+    _checked_in_scope = [d for d in sorted(_checked_now) if d in _global_all_set]
+    if _checked_in_scope:
+        with str_lit.expander(
+            f"☑️ Checked, still unresolved ({len(_checked_in_scope)})",
+            expanded=False,
+        ):
+            str_lit.caption(
+                "These domains were already searched and came back with no country, so "
+                "they left the Global list and are skipped by Search Global. Put any of "
+                "them back into the unresolved list to search them again."
+            )
+            _rq_pick = str_lit.multiselect(
+                "Domains to put back into the unresolved list",
+                _checked_in_scope, key="cs_requeue_pick",
+                format_func=lambda _d: "%s (checked %d×, last %s)"
+                % (_d,
+                   int((_checked_now.get(_d) or {}).get("attempts") or 1),
+                   str((_checked_now.get(_d) or {}).get("last_checked_at") or "?")[:10]),
+            )
+            _rq1, _rq2 = str_lit.columns(2)
+            with _rq1:
+                if str_lit.button("↩️ Move back to unresolved", width="stretch",
+                                  key="cs_requeue_sel"):
+                    _moved_back = _cs_uncheck(_rq_pick)
+                    if _moved_back:
+                        str_lit.session_state["_cs_flash"] = (
+                            "success", f"Moved **{_moved_back}** domain(s) back to "
+                                       f"{_CS_GLOBAL_FLAG} Global unresolved.")
+                    else:
+                        str_lit.session_state["_cs_flash"] = (
+                            "warning", "Nothing picked - tick at least one domain first.")
+                    str_lit.rerun()
+            with _rq2:
+                if str_lit.button("↩️ Move all back", width="stretch",
+                                  key="cs_requeue_all"):
+                    _moved_back = _cs_uncheck(_checked_in_scope)
+                    str_lit.session_state["_cs_flash"] = (
+                        "success", f"Moved **{_moved_back}** checked domain(s) back to "
+                                   f"{_CS_GLOBAL_FLAG} Global unresolved.")
+                    str_lit.rerun()
+            with str_lit.expander(f"📋 Checked domain list ({len(_checked_in_scope)})",
+                                  expanded=False):
+                _checked_rows = [
+                    {"Domain": _d,
+                     "Attempts": int((_checked_now.get(_d) or {}).get("attempts") or 1),
+                     "First checked": str((_checked_now.get(_d) or {}).get("first_checked_at") or "?"),
+                     "Last checked": str((_checked_now.get(_d) or {}).get("last_checked_at") or "?")}
+                    for _d in _checked_in_scope
+                ]
+                str_lit.dataframe(pd.DataFrame(_checked_rows), width="stretch",
+                                  hide_index=True, height=240)
 
     if _cs_label():
         str_lit.caption(f"Sent section: **{_cs_label()}** - "
@@ -18222,6 +18440,8 @@ with str_lit.expander("🏷 Teach a domain its country", expanded=False):
                 str_lit.session_state["cs_map"] = _m
                 str_lit.session_state["cs_map_ver"] = _cs_ver + 1
                 _cs_save_map(_m)
+                if _cs_teach_ctry == _CS_GLOBAL:
+                    _cs_uncheck(_dom)
                 str_lit.session_state["_cs_flash"] = (
                     "success", f"**{_dom}** is now **{_cs_flag(_cs_teach_ctry)} "
                                f"{_cs_teach_ctry}**.")
@@ -18230,10 +18450,12 @@ with str_lit.expander("🏷 Teach a domain its country", expanded=False):
         if str_lit.button("🧽 Forget this domain", width="stretch",
                           help="Drops the teaching, so the domain falls back to the "
                                "provider set, regional/ISP map, hints, country code and "
-                               "then Global."):
+                               "then Global. It also goes back into the unresolved "
+                               "list."):
             _dom = str(_cs_teach_dom or "").lower().strip().lstrip("@")
             _m = dict(_cs_map)
             _cs_remove_manual_override(_dom)
+            _cs_uncheck(_dom)
             if _dom in _m:
                 _m.pop(_dom, None)
                 str_lit.session_state["cs_map"] = _m
@@ -18327,9 +18549,11 @@ if _cs_map_on:
                     _m = dict(_cs_map)
                     if _cs_edit_ctry == _CS_GLOBAL:
                         _m.pop(_dom_to_move, None)
+                        _cs_uncheck(_dom_to_move)
                         _move_message = (
                             f"Reset **{_dom_to_move}** to **Global / unresolved**. "
-                            "Its manual override was cleared; Search Global will include it again."
+                            "Its manual override was cleared and it is back in the "
+                            "unresolved list for Search Global."
                         )
                     else:
                         _m[_dom_to_move] = _cs_edit_ctry
@@ -18345,12 +18569,13 @@ if _cs_map_on:
             if _cs_edit_dom in _cs_load_manual_overrides():
                 if str_lit.button("↩️ Reset manual override", key="cs_reset_manual_override", width="stretch"):
                     _cs_remove_manual_override(_cs_edit_dom)
+                    _cs_uncheck(_cs_edit_dom)
                     _m = dict(_cs_map)
                     _m.pop(_gr_normalize_domain_input(_cs_edit_dom), None)
                     str_lit.session_state["cs_map"] = _m
                     str_lit.session_state["cs_map_ver"] = _cs_ver + 1
                     _cs_save_map(_m)
-                    str_lit.session_state["_cs_flash"] = ("success", f"Manual override cleared for **{_cs_edit_dom}**. The next automatic lookup can resolve it again.")
+                    str_lit.session_state["_cs_flash"] = ("success", f"Manual override cleared for **{_cs_edit_dom}**. It is back in the unresolved list and the next automatic lookup can resolve it again.")
                     str_lit.rerun()
             _ins1, _ins2 = str_lit.columns(2)
             with _ins1:
