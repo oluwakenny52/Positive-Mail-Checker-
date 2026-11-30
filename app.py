@@ -15534,7 +15534,20 @@ def resolve_global_domain_details(domain: str, force_refresh: bool = False) -> d
         trace.append("HOSTING:off")
 
     if cfg.get("use_company", "on") == "on" and cfg.get("use_official_site", "on") == "on":
-        company, site_note, confidence, company_address, site_url = _gr_company_site_evidence(clean)
+        # Backward-compatible adapter: older resolver helpers returned four
+        # fields; the current contract returns five (including the source URL).
+        # Accept either shape so a partial/older helper definition cannot crash
+        # the entire Streamlit inspection or batch worker.
+        _site_result = _gr_company_site_evidence(clean)
+        if isinstance(_site_result, (tuple, list)) and len(_site_result) >= 5:
+            company, site_note, confidence, company_address, site_url = _site_result[:5]
+        elif isinstance(_site_result, (tuple, list)) and len(_site_result) == 4:
+            company, site_note, confidence, company_address = _site_result
+            site_url = None
+        else:
+            company, site_note, confidence, company_address, site_url = (
+                None, "OFFICIAL_SITE:invalid_helper_result", "unknown", None, None
+            )
         trace.append(site_note)
         if company in _CS_BY_NAME:
             details["company_country"] = company
