@@ -12734,8 +12734,8 @@ def process_accounts(text, previous_valid, progress=None):
 # @@END 086 PROCESS_ACCOUNTS
 
 # @@BLOCK 087 INPUT_UI deps=019,034,035,039,055,082,083,085,086
-# v13.95.1 GLOBAL COUNTRY RESOLVER: company identity + related-domain discovery,
-# v13.95.1: durable per-domain investigations, consistent review decisions, unresolved-domain review,
+# v13.95.3 GLOBAL COUNTRY RESOLVER: company identity + related-domain discovery,
+# v13.95.3: independent evidence-stage toggles, registrant-safe conflicts, override removal repair,
 # deterministic evidence scoring/conflict checks, and accept/edit/decline decisions.
 # v13.93: migration-aware public search defaults, email-bridged related-domain evidence,
 # Jakarta/Indonesia address recognition, Brave NG market fallback, and per-domain intelligence UI.
@@ -12828,6 +12828,9 @@ _GR_DEFAULT_SETTINGS = {
     "cache_mode": "on",
     "use_rdap": "on",
     "use_company": "on",
+    "use_official_site": "on",
+    "use_company_search": "on",
+    "use_related_domain_discovery": "on",
     "use_registrant": "on",
     "use_hosting": "on",
     "use_ddg": "on",  # legacy proxy test-flight diagnostic toggle
@@ -13016,7 +13019,8 @@ def _gr_normalize_cfg(raw_cfg: Optional[dict]) -> dict:
     cfg["direct_fallback"] = bool(cfg.get("direct_fallback", True))
     cfg["cache_mode"] = "off" if str(cfg.get("cache_mode") or "on").strip().lower() == "off" else "on"
     cfg["use_rdap"] = "off" if str(cfg.get("use_rdap") or "on").strip().lower() == "off" else "on"
-    for _dim in ("use_company", "use_registrant", "use_hosting"):
+    for _dim in ("use_company", "use_official_site", "use_company_search",
+                 "use_related_domain_discovery", "use_registrant", "use_hosting"):
         cfg[_dim] = "off" if str(cfg.get(_dim) or "on").strip().lower() == "off" else "on"
     cfg["use_ddg"] = "off" if str(cfg.get("use_ddg") or "on").strip().lower() == "off" else "on"
     # Public DuckDuckGo HTML/Lite is an independent company-search fallback.
@@ -14946,7 +14950,12 @@ def _gr_intel_reasoning(details: dict) -> dict:
             continue
         score = 0
         source = str(item.get("source") or item.get("provider") or item.get("type") or "").lower()
-        if item.get("type") == "company" and item.get("source") == "official_site":
+        evidence_type = str(item.get("type") or "").lower()
+        # Registrant, hosting and namespace hints are separate dimensions. They
+        # must never create a company-HQ score or a false company-country conflict.
+        if evidence_type in ("registrant", "hosting", "tld", "namespace") or "rdap" in source:
+            continue
+        if evidence_type == "company" and item.get("source") == "official_site":
             score = 95
         elif item.get("email_domain_match") and item.get("related_domain"):
             score = 85
@@ -14956,11 +14965,10 @@ def _gr_intel_reasoning(details: dict) -> dict:
             score = 55
         else:
             score = 25
-        if "rdap" in source or item.get("type") == "registrant":
-            score = 0
         countries.setdefault(country, []).append(score)
     ranked = sorted(((c, max(v)) for c, v in countries.items()), key=lambda x: x[1], reverse=True)
-    conflict = len(countries) > 1
+    # Conflicts require competing company evidence, not merely a different RDAP country.
+    conflict = len([c for c, score in ranked if score >= 25]) > 1
     best_score = ranked[0][1] if ranked else 0
     if company in _CS_BY_NAME:
         status = "verified_match" if details.get("confidence") in ("high", "medium-high") else "provisional_match"
@@ -15170,7 +15178,13 @@ def _gr_ddg_html_evidence(query: str, domain: str = ""):
         else:
             notes.append(f"DDG_HTML:HTTP {code}")
     except Exception as exc:
-        notes.append(f"DDG_HTML:ERR {type(exc).__name__}")
+        _status = getattr(exc, "code", None)
+        if _status in (202, 401, 403, 407, 429):
+            _gr_record_ddg_status(_status)
+            _tag = "BLOCKED_CHALLENGE" if _status in (202, 403) else "REQUEST_REJECTED"
+            notes.append(f"DDG_HTML:HTTP {_status} [{_tag}]")
+        else:
+            notes.append(f"DDG_HTML:ERR {type(exc).__name__}")
     # Lite is a true alternate endpoint, not a proxy-test-flight check.
     try:
         lite_headers={"Origin":"https://lite.duckduckgo.com", "Referer":"https://lite.duckduckgo.com/lite/",
@@ -15181,6 +15195,7 @@ def _gr_ddg_html_evidence(query: str, domain: str = ""):
             fail_on_codes=(202,401,403,407,429), warmup_tag="ddg_lite",
             is_search_engine=True, **px_kw)
         code,body=_gr_extract_resp_code_and_body(resp,max_bytes=260000)
+        _gr_record_ddg_status(code)
         if code == 200:
             rows=parse_rows(body,lite=True)
             hits=[h for h in (_gr_result_country(x,domain,"DuckDuckGo Lite") for x in rows) if h]
@@ -15188,7 +15203,13 @@ def _gr_ddg_html_evidence(query: str, domain: str = ""):
             return hits, " | ".join(notes)
         notes.append(f"DDG_LITE:HTTP {code}")
     except Exception as exc:
-        notes.append(f"DDG_LITE:ERR {type(exc).__name__}")
+        _status = getattr(exc, "code", None)
+        if _status in (202, 401, 403, 407, 429):
+            _gr_record_ddg_status(_status)
+            _tag = "BLOCKED_CHALLENGE" if _status in (202, 403) else "REQUEST_REJECTED"
+            notes.append(f"DDG_LITE:HTTP {_status} [{_tag}]")
+        else:
+            notes.append(f"DDG_LITE:ERR {type(exc).__name__}")
     return [], " | ".join(notes)
 
 def _gr_microsoft_web_iq_evidence(query: str, domain: str = ""):
@@ -15441,7 +15462,8 @@ def _gr_lookup_rdap_registrant(domain: str, timeout: float = 7.0):
 
 def _gr_details_settings_fingerprint(cfg: dict) -> str:
     """Fingerprint every switch/provider that can change a domain investigation."""
-    keys = ("use_company", "use_registrant", "use_hosting", "use_rdap",
+    keys = ("use_company", "use_official_site", "use_company_search",
+            "use_related_domain_discovery", "use_registrant", "use_hosting", "use_rdap",
             "use_ddg_search", "use_bing_html", "use_brave", "use_microsoft_web_iq")
     payload = {k: str(cfg.get(k, "on")) for k in keys}
     _brave_key = _gr_get_brave_api_key()
@@ -15511,19 +15533,24 @@ def resolve_global_domain_details(domain: str, force_refresh: bool = False) -> d
     else:
         trace.append("HOSTING:off")
 
-    if cfg.get("use_company", "on") == "on":
-        company, site_note, confidence, company_address = _gr_company_site_evidence(clean)
+    if cfg.get("use_company", "on") == "on" and cfg.get("use_official_site", "on") == "on":
+        company, site_note, confidence, company_address, site_url = _gr_company_site_evidence(clean)
         trace.append(site_note)
         if company in _CS_BY_NAME:
             details["company_country"] = company
             details["company_address"] = company_address
             details["confidence"] = confidence
             evidence.append({"type": "company", "source": "official_site", "country": company,
-                             "address": company_address})
-    else:
+                             "address": company_address, "excerpt": company_address,
+                             "url": site_url, "exact_domain": clean})
+    elif cfg.get("use_company", "on") != "on":
         trace.append("COMPANY:off")
+    else:
+        trace.append("OFFICIAL_SITE:off")
 
-    if cfg.get("use_company", "on") == "on" and not details["company_country"]:
+    if (cfg.get("use_company", "on") == "on"
+            and cfg.get("use_company_search", "on") == "on"
+            and not details["company_country"]):
         brand = _gr_domain_brand(clean)
         # Search exact domain first, then the distinctive full brand token to find
         # legitimate domain migrations/aliases (e.g. .com -> .co.id). Alias results
@@ -15534,11 +15561,13 @@ def resolve_global_domain_details(domain: str, force_refresh: bool = False) -> d
             f'"{clean}" contact address company location',
             f'"{clean}" about registered office address',
         ]
-        if len(brand) >= 5:
+        if cfg.get("use_related_domain_discovery", "on") == "on" and len(brand) >= 5:
             queries.extend([
                 f'"{brand}" "{clean}" company country headquarters address',
                 f'"{brand}" headquarters OR contact OR address country',
             ])
+        elif cfg.get("use_related_domain_discovery", "on") != "on":
+            trace.append("RELATED_DOMAIN_DISCOVERY:off")
         queries = list(dict.fromkeys(queries))[:6]
         provider_hits = []
         tasks = []
@@ -15599,6 +15628,13 @@ def resolve_global_domain_details(domain: str, force_refresh: bool = False) -> d
             except Exception as exc:
                 trace.append(f"COMPANY_SEARCH:worker_error({type(exc).__name__})")
 
+        if cfg.get("use_related_domain_discovery", "on") != "on":
+            provider_hits = [
+                h for h in provider_hits
+                if not h.get("related_domain")
+                and not (h.get("brand_anchored") and not h.get("same_site")
+                         and not h.get("exact_domain_mention"))
+            ]
         for hit in provider_hits:
             evidence.append({"type": "company_search", **hit})
 
@@ -17249,7 +17285,8 @@ if str_lit.session_state.get(_CS_OWNER_KEY) != _cs_owner:
                "cs_gr_wait_val", "cs_gr_wait_unit", "cs_gr_scheme",
                "cs_gr_cache_mode", "cs_gr_use_rdap", "cs_gr_use_ddg", "cs_gr_use_bing",
                "cs_gr_use_ddg_search", "cs_gr_use_bing_html", "cs_gr_use_brave",
-               "cs_gr_use_microsoft_web_iq", "cs_gr_use_company", "cs_gr_use_registrant",
+               "cs_gr_use_microsoft_web_iq", "cs_gr_use_company", "cs_gr_use_official_site",
+               "cs_gr_use_company_search", "cs_gr_use_related_domains", "cs_gr_use_registrant",
                "cs_gr_use_hosting", "cs_gr_direct_fb", "cs_gr_ddg_mode", "cs_gr_ddg_max", "cs_gr_ddg_delay",
                "cs_gr_flight_workers", "cs_gr_global_workers",
                "cs_manual_overrides", "cs_manual_override_ver", "cs_last_domain_intel"):
@@ -17264,7 +17301,8 @@ else:
         # not just to the on-disk settings file.
         _saved_gr_migrated = _gr_load_saved_settings()
         for _pref_key in (
-            "use_company", "use_registrant", "use_hosting", "use_rdap",
+            "use_company", "use_official_site", "use_company_search",
+            "use_related_domain_discovery", "use_registrant", "use_hosting", "use_rdap",
             "use_ddg_search", "use_bing_html", "use_brave",
             "resolver_preferences_version",
         ):
@@ -17524,6 +17562,29 @@ else:
                 key="cs_gr_use_hosting",
                 help="Public DNS IP geolocation. CDN/anycast locations are approximate and are not company locations.",
             )
+        _gr_stage1, _gr_stage2, _gr_stage3 = str_lit.columns(3)
+        with _gr_stage1:
+            _gr_use_official_site = str_lit.selectbox(
+                "Official company-site fetch", ["on", "off"],
+                index=0 if _cur_gr.get("use_official_site", "on") == "on" else 1,
+                key="cs_gr_use_official_site",
+                help="Fetch official homepage/contact/about/legal pages and parse structured or visible company-address evidence.",
+            )
+        with _gr_stage2:
+            _gr_use_company_search = str_lit.selectbox(
+                "Company web search", ["on", "off"],
+                index=0 if _cur_gr.get("use_company_search", "on") == "on" else 1,
+                key="cs_gr_use_company_search",
+                help="Run enabled DDG, Bing, Brave and Microsoft providers for company identity and HQ evidence.",
+            )
+        with _gr_stage3:
+            _gr_use_related_domains = str_lit.selectbox(
+                "Related / migrated domains", ["on", "off"],
+                index=0 if _cur_gr.get("use_related_domain_discovery", "on") == "on" else 1,
+                key="cs_gr_use_related_domains",
+                help="Allow identity-anchored brand aliases and published original-domain email bridges. OFF restricts search evidence to the queried domain.",
+            )
+
         _brave_ready = bool(_gr_get_brave_api_key())
         _ms_ready = bool(_gr_get_microsoft_web_iq_key())
         str_lit.caption(f"Search readiness: DuckDuckGo public search needs no API key · Bing public search needs no API key · Brave API {'configured' if _brave_ready else 'missing'} · Microsoft Web IQ {'configured' if _ms_ready else 'missing'}.")
@@ -17584,6 +17645,9 @@ else:
             "cache_mode": str(_gr_cache_mode),
             "use_rdap": str(_gr_use_rdap),
             "use_company": str(_gr_use_company),
+            "use_official_site": str(_gr_use_official_site),
+            "use_company_search": str(_gr_use_company_search),
+            "use_related_domain_discovery": str(_gr_use_related_domains),
             "use_registrant": str(_gr_use_registrant),
             "use_hosting": str(_gr_use_hosting),
             "use_ddg": str(_gr_use_ddg),
@@ -18220,14 +18284,28 @@ if _cs_map_on:
                 if str_lit.button("✅ Accept & send", key="cs_review_accept", width="stretch", disabled=_rsuggested not in _CS_BY_NAME):
                     if _cs_set_manual_override(_rkey, _rsuggested):
                         _m2 = dict(str_lit.session_state.get("cs_map") or {}); _m2[_rkey] = _rsuggested; str_lit.session_state["cs_map"] = _m2; _cs_save_map(_m2)
+                        _audit_cache = _gr_load_details_cache(); _audit_rec = dict(_audit_cache.get(_rkey) or {})
+                        _audit_rec["manual_decision"] = dict(_audit_rec.get("manual_decision") or {})
+                        _audit_rec["manual_decision"].update({"action":"accept", "note":"Accepted from country review queue"})
+                        _audit_rec["trace"] = list(_audit_rec.get("trace") or []) + ["MANUAL_REVIEW:accepted_candidate"]
+                        _audit_cache[_rkey] = _audit_rec; _gr_save_details_cache(_audit_cache)
                         _reviewed[_rkey] = {"decision":"accepted", "country":_rsuggested, "reviewed_at":datetime.utcnow().isoformat()+"Z"}; _gr_save_review_queue(_reviewed); str_lit.session_state["_cs_flash"] = ("success", f"Accepted {_rkey} → {_rsuggested} and saved the manual override."); str_lit.rerun()
             with _rv2:
                 if str_lit.button("✏️ Edit & send", key="cs_review_edit_send", width="stretch"):
                     if _cs_set_manual_override(_rkey, _r_country):
                         _m2 = dict(str_lit.session_state.get("cs_map") or {}); _m2[_rkey] = _r_country; str_lit.session_state["cs_map"] = _m2; _cs_save_map(_m2)
+                        _audit_cache = _gr_load_details_cache(); _audit_rec = dict(_audit_cache.get(_rkey) or {})
+                        _audit_rec["manual_decision"] = dict(_audit_rec.get("manual_decision") or {})
+                        _audit_rec["manual_decision"].update({"action":"edit_accept", "note":"Edited and accepted from country review queue", "edited_from":_rsuggested})
+                        _audit_rec["trace"] = list(_audit_rec.get("trace") or []) + ["MANUAL_REVIEW:edited_and_accepted"]
+                        _audit_cache[_rkey] = _audit_rec; _gr_save_details_cache(_audit_cache)
                         _reviewed[_rkey] = {"decision":"accepted", "country":_r_country, "edited_from":_rsuggested, "reviewed_at":datetime.utcnow().isoformat()+"Z"}; _gr_save_review_queue(_reviewed); str_lit.session_state["_cs_flash"] = ("success", f"Saved your edited country for {_rkey}: {_r_country}."); str_lit.rerun()
             with _rv3:
                 if str_lit.button("🚫 Decline", key="cs_review_decline", width="stretch"):
+                    _audit_cache = _gr_load_details_cache(); _audit_rec = dict(_audit_cache.get(_rkey) or {"domain":_rkey})
+                    _audit_rec["rejected_candidate"] = {"country":_rsuggested, "reason":"Declined from country review queue", "decided_at":datetime.utcnow().isoformat()+"Z"}
+                    _audit_rec["trace"] = list(_audit_rec.get("trace") or []) + ["MANUAL_REVIEW:declined_candidate"]
+                    _audit_cache[_rkey] = _audit_rec; _gr_save_details_cache(_audit_cache)
                     _reviewed[_rkey] = {"decision":"declined", "suggested_country":_rsuggested, "reviewed_at":datetime.utcnow().isoformat()+"Z"}; _gr_save_review_queue(_reviewed); str_lit.session_state["_cs_flash"] = ("info", f"Declined the suggested country for {_rkey}. No country override was applied."); str_lit.rerun()
         else:
             str_lit.caption("No pending country suggestions. Unresolved domains remain available for further investigation.")
@@ -18318,7 +18396,7 @@ if str_lit.checkbox("🔍 Inspect the contents of one category",
             str_lit.code("\n".join(_clean_items), language="text")
 
 # ============================================================================
-# v13.95.1 AUDIT PATCH — persistence, manual decisions, and unresolved review coverage.
+# v13.95.3 AUDIT PATCH — independent provider stages and decision consistency.
 # Fixes: multilingual official address extraction, provider challenge semantics,
 # per-domain durable investigations, review queue, evidence dimension separation,
 # stale-cache handling, and authoritative manual override precedence.
@@ -18463,15 +18541,15 @@ def _gr_company_site_evidence(domain: str):
     for url, country, address, note in results:
         notes.append(note)
         if country in _CS_BY_NAME:
-            label = "structured_address" if address and _gr_extract_structured_org_address_from_html(address) else "official_contact_address"
-            return country, f"OFFICIAL_SITE:{label}({country}; {url})", "high", address
+            label = "official_address_excerpt" if address else "official_location_evidence"
+            return country, f"OFFICIAL_SITE:{label}({country}; {url})", "high", address, url
     if any(":HTTP 202" in n or ":HTTP 403" in n for n in notes):
         state = "blocked_or_challenged"
     elif any(":HTTP 200;NO_ADDRESS_COUNTRY" in n for n in notes):
         state = "fetched_no_address_country"
     else:
         state = "unreachable_or_error"
-    return None, f"OFFICIAL_SITE:{state}(" + ",".join(notes[:10]) + ")", "unknown", None
+    return None, f"OFFICIAL_SITE:{state}(" + ",".join(notes[:10]) + ")", "unknown", None, None
 
 
 # Keep a stable alias to the v13.94 resolver. Its provider adapters and UI contracts
@@ -18543,6 +18621,7 @@ def resolve_global_domain_details(domain: str, force_refresh: bool = False) -> d
     if _manual_country in _CS_COUNTRY_NAMES:
         _automatic_country = details.get("company_country") or details.get("company_candidate")
         details["automatic_company_country"] = _automatic_country
+        details["automatic_confidence"] = details.get("confidence")
         details["manual_decision"] = {
             "country": _manual_country, "decision_source": "human",
             "decided_at": (details.get("manual_decision") or {}).get("decided_at"),
@@ -18609,9 +18688,6 @@ def _cs_country_of(domain, mapping):
     chosen = manual.get(d)
     if chosen in _CS_COUNTRY_NAMES:
         return chosen
-    hit = (mapping or {}).get(d)
-    if hit in _CS_BY_NAME or hit == _CS_PROVIDERS_GROUP:
-        return hit
     try:
         detail = _gr_load_details_cache().get(d) or {}
         company = detail.get("company_country")
@@ -18619,6 +18695,9 @@ def _cs_country_of(domain, mapping):
             return company
     except Exception:
         pass
+    hit = (mapping or {}).get(d)
+    if hit in _CS_BY_NAME or hit == _CS_PROVIDERS_GROUP:
+        return hit
     root = _cs_provider_root(d)
     if root in _CS_PROVIDERS:
         return _CS_PROVIDERS_GROUP
@@ -18654,6 +18733,7 @@ def _cs_set_manual_override(domain, country):
         record = dict(cache.get(d) or {"domain": d, "evidence": [], "trace": []})
         _automatic_country = record.get("company_country") or record.get("company_candidate")
         record["automatic_company_country"] = record.get("automatic_company_country") or _automatic_country
+        record["automatic_confidence"] = record.get("automatic_confidence") or record.get("confidence")
         record["manual_decision"] = {"country": country, "decision_source": "human", "decided_at": datetime.utcnow().replace(microsecond=0).isoformat() + "Z"}
         if country in _CS_BY_NAME:
             record["company_country"] = country
@@ -18690,6 +18770,26 @@ def _cs_remove_manual_override(domain):
         str_lit.session_state["cs_manual_overrides"] = dict(overrides)
         str_lit.session_state["cs_manual_override_ver"] = int(str_lit.session_state.get("cs_manual_override_ver") or 0) + 1
         str_lit.session_state["_cs_rows_cache"] = {}
+        _map_now = dict(str_lit.session_state.get("cs_map") or {})
+        _record = _gr_load_details_cache().get(d) or {}
+        _automatic = _record.get("automatic_company_country")
+        if _automatic not in _CS_BY_NAME:
+            _automatic = None
+        if _automatic:
+            _map_now[d] = _automatic
+        else:
+            _map_now.pop(d, None)
+        str_lit.session_state["cs_map"] = _map_now
+        str_lit.session_state["cs_map_ver"] = int(str_lit.session_state.get("cs_map_ver") or 0) + 1
+        if isinstance(_record, dict) and _record:
+            _record["company_country"] = _automatic
+            _record["company_candidate"] = None
+            _record["confidence"] = _record.get("automatic_confidence") or ("unknown" if not _automatic else "medium")
+            _record["manual_decision_removed_at"] = datetime.utcnow().replace(microsecond=0).isoformat() + "Z"
+            _record["trace"] = list(_record.get("trace") or []) + ["MANUAL_OVERRIDE:removed; automatic HQ restored if verified"]
+            _record["country_dimensions"] = dict(_record.get("country_dimensions") or {})
+            _record["country_dimensions"]["company_hq"] = _automatic
+            _cache = _gr_load_details_cache(); _cache[d] = _record; _gr_save_details_cache(_cache)
     except Exception:
         pass
     return d not in _cs_load_manual_overrides()
