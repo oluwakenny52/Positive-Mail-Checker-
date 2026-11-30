@@ -12768,6 +12768,23 @@ def process_accounts(text, previous_valid, progress=None):
 # its own section with move-back controls, one at a time or all at once, and every
 # path that makes a domain unresolved again (Global reset, override reset, Forget)
 # puts it straight back in the queue.
+# v13.86 FIX PRESET-1: the Global bucket was full of ordinary .com addresses that
+# nobody needs to investigate - amazon.com, comcast.net, rr.com, rediffmail.com.
+# _CS_WELL_KNOWN_COUNTRIES is a curated table for exactly the domains a country
+# code cannot answer (.com/.net/.org portals, mailbox hosts and large companies
+# across the US, UK, Germany, France, Italy, Japan, China, Korea, India, Russia,
+# Iran, Israel, Tunisia, Poland, Croatia, Portugal). It is consulted after the
+# provider and regional/ISP tables and before the hints and the TLD, exact domain
+# first and then the registrable root, so cfl.rr.com and mx6.ttcn.ne.jp answer
+# too. A verified HQ and a manual override still beat it.
+# v13.86 FIX SPEED-1: the proxy candidate pool was rebuilt from
+# sample_alive_proxy on EVERY HTTP request and again on every retry, so a batch sat
+# silent for seconds before the first domain was touched. The pool is now cached
+# for 20s per source filter, reset at the start of each run, and the official-site
+# fan-out is trimmed from 14 URLs to 8. Nothing about the evidence rules changes.
+# v13.86 FIX CHECKED-2: the checked list lived below the trace log, out of sight on
+# a phone. It now renders directly under the Search Global button, always, with a
+# plain "nothing checked yet" line instead of vanishing when empty.
 try:
     import mailsearch
 except Exception:
@@ -12866,6 +12883,12 @@ _GR_SESSION_LOCK = threading.Lock()
 _GR_PROXY_SESSIONS = {}
 _GR_WARMED_ENDPOINTS = set()
 _GR_MAX_SESSIONS = 96
+
+# Proxy candidate cache: rebuilding the pool from sample_alive_proxy on every
+# request is what made a batch sit silent before the first domain started.
+_GR_CAND_CACHE = {}
+_GR_CAND_CACHE_LOCK = threading.Lock()
+_GR_CAND_CACHE_TTL = 20.0
 
 _GR_IP_FAIL_COUNTS = {}
 _GR_SKIPPED_IPS = {}
@@ -13175,6 +13198,11 @@ def _gr_reset_proxy_sessions() -> None:
         _GR_WARMED_ENDPOINTS.clear()
 
 
+def _gr_clear_candidate_cache() -> None:
+    with _GR_CAND_CACHE_LOCK:
+        _GR_CAND_CACHE.clear()
+
+
 def _gr_drop_proxy_session(proxy_url: Optional[str]) -> None:
     key = str(proxy_url or "__direct__")
     with _GR_SESSION_LOCK:
@@ -13261,6 +13289,7 @@ def gr_begin_run(run_id: Optional[str] = None) -> dict:
     global _GR_IP_FAIL_COUNTS, _GR_SKIPPED_IPS, _GR_STICKY_PROXY, _GR_ACTIVE_RUN_ID
     snap = _gr_snapshot_settings()
     _gr_reset_proxy_sessions()
+    _gr_clear_candidate_cache()
     with _GR_PROXY_LOCK:
         _GR_IP_FAIL_COUNTS = {}
         _GR_SKIPPED_IPS = {}
@@ -13522,6 +13551,15 @@ def _gr_collect_proxy_candidates(
     seen = set()
     target_n = _gr_int_setting(max_candidates or 200, 200, 1, 200)
 
+    # The pool does not change from request to request inside one batch, so a
+    # short-lived cache stops sample_alive_proxy being walked hundreds of times.
+    _cache_key = (str(source_filter or "all"), target_n)
+    _now = time.monotonic()
+    with _GR_CAND_CACHE_LOCK:
+        _cached = _GR_CAND_CACHE.get(_cache_key)
+        if _cached is not None and _now - _cached[0] < _GR_CAND_CACHE_TTL:
+            return list(_cached[1])
+
     def _add(val):
         if not val or len(candidates) >= target_n:
             return
@@ -13577,7 +13615,12 @@ def _gr_collect_proxy_candidates(
                 if len(candidates) >= target_n:
                     break
 
-    return _gr_sort_proxies_silently(candidates[:target_n])
+    _sorted = _gr_sort_proxies_silently(candidates[:target_n])
+    with _GR_CAND_CACHE_LOCK:
+        if len(_GR_CAND_CACHE) > 32:
+            _GR_CAND_CACHE.clear()
+        _GR_CAND_CACHE[_cache_key] = (time.monotonic(), list(_sorted))
+    return _sorted
 
 
 def _gr_pick_proxy_for_attempt(
@@ -14170,6 +14213,7 @@ def run_ddg_proxy_test_flight(
     limit_n = max(1, min(200, int(max_candidates or active_cfg.get("ddg_flight_max_test") or 12)))
     pace_s = float(active_cfg.get("ddg_flight_delay_sec", 1.2) if delay_sec is None else delay_sec)
     worker_n = _gr_int_setting(workers or active_cfg.get("ddg_flight_workers") or 1, 1, 1, 16)
+    _gr_clear_candidate_cache()
     candidates = _gr_sort_proxies_silently(
         _gr_collect_proxy_candidates(
             domain="",
@@ -16144,6 +16188,95 @@ aol.com icloud.com me.com mac.com proton.me protonmail.com pm.me tuta.io tutanot
 tuta.com fastmail.com hushmail.com gmx.net gmx.com mail.com email.com zoho.com zohomail.com
 """.split())
 
+# Curated presets for the domains a country code CANNOT answer: .com/.net/.org
+# mailbox hosts, ISP portals and large companies. Exact domain first, then the
+# registrable root, so cfl.rr.com and mx6.ttcn.ne.jp resolve too. A verified HQ
+# and a manual override still win over this table.
+_CS_WELL_KNOWN_COUNTRIES = {
+    # --- United States: technology, retail, health, finance, energy, industry ---
+    "amazon.com": "United States", "apple.com": "United States",
+    "google.com": "United States", "alphabet.com": "United States",
+    "microsoft.com": "United States", "meta.com": "United States",
+    "fb.com": "United States", "nvidia.com": "United States",
+    "netflix.com": "United States", "salesforce.com": "United States",
+    "oracle.com": "United States", "walmart.com": "United States",
+    "costco.com": "United States", "target.com": "United States",
+    "homedepot.com": "United States", "kroger.com": "United States",
+    "pepsico.com": "United States", "pepsi.com": "United States",
+    "coca-cola.com": "United States", "unitedhealthgroup.com": "United States",
+    "cvshealth.com": "United States", "cvs.com": "United States",
+    "mckesson.com": "United States", "cencora.com": "United States",
+    "cardinalhealth.com": "United States", "pfizer.com": "United States",
+    "jpmorganchase.com": "United States", "jpmchase.com": "United States",
+    "bankofamerica.com": "United States", "citigroup.com": "United States",
+    "citi.com": "United States", "wellsfargo.com": "United States",
+    "goldmansachs.com": "United States", "morganstanley.com": "United States",
+    "berkshirehathaway.com": "United States", "exxonmobil.com": "United States",
+    "chevron.com": "United States", "att.com": "United States",
+    "verizon.com": "United States", "charter.com": "United States",
+    "comcast.com": "United States", "gm.com": "United States",
+    "ford.com": "United States", "tesla.com": "United States",
+    "ge.com": "United States", "boeing.com": "United States",
+    # --- United States: residential broadband, mailbox and legacy ISP portals ---
+    "rr.com": "United States", "roadrunner.com": "United States",
+    "charter.net": "United States", "twc.com": "United States",
+    "brighthouse.com": "United States", "adelphia.net": "United States",
+    "adephia.net": "United States", "att.net": "United States",
+    "sbcglobal.net": "United States", "sbcglobal.et": "United States",
+    "bellsouth.net": "United States", "bellsouth.ne": "United States",
+    "ameritech.net": "United States", "pacbell.net": "United States",
+    "prodigy.net": "United States", "flash.net": "United States",
+    "nvbell.net": "United States", "wans.net": "United States",
+    "verizon.net": "United States", "frontier.com": "United States",
+    "frontiernet.net": "United States", "myfrontiermail.com": "United States",
+    "citlink.net": "United States", "epix.net": "United States",
+    "gte.net": "United States", "comcast.net": "United States",
+    "cox.net": "United States", "optonline.net": "United States",
+    "centurylink.net": "United States", "suddenlink.net": "United States",
+    "windstream.net": "United States", "windstream.ne": "United States",
+    "mediacombb.net": "United States", "mchsi.com": "United States",
+    "earthlink.net": "United States", "breezeline.net": "United States",
+    "astound.net": "United States", "wavemail.com": "United States",
+    "armstrong.net": "United States", "peoplepc.com": "United States",
+    "peoplepc.co": "United States", "netzero.com": "United States",
+    "juno.com": "United States", "nctv.com": "United States",
+    "nescape.net": "United States", "telrad.net": "United States",
+    # --- United Kingdom ---
+    "fisher.uk.com": "United Kingdom", "hctcc.co.uk": "United Kingdom",
+    "rbteratuk.co.uk": "United Kingdom", "congyah.co.uk": "United Kingdom",
+    # --- Germany ---
+    "o2mail.de": "Germany", "nc-online.de": "Germany",
+    # --- France ---
+    "latecis.fr": "France", "ex-et-com.fr": "France",
+    # --- Italy ---
+    "cheapnet.it": "Italy", "mclink.it": "Italy", "giochi0.it": "Italy",
+    "hotil.it": "Italy",
+    # --- Portugal ---
+    "invictamix.pt": "Portugal",
+    # --- Poland ---
+    "weboz.pl": "Poland", "t.pl": "Poland",
+    # --- Croatia ---
+    "vip.hr": "Croatia",
+    # --- Japan ---
+    "zaq.ne.jp": "Japan", "dti.ne.jp": "Japan", "em-net.ne.jp": "Japan",
+    "cyberhome.ne.jp": "Japan", "ttcn.ne.jp": "Japan", "enjoy.ne.jp": "Japan",
+    "kanto.me": "Japan", "iij4u.or.jp": "Japan", "dream.jp": "Japan",
+    # --- China ---
+    "jsumail.com": "China", "domozmail.com": "China", "xfdw163.com": "China",
+    "erchong521.cn": "China", "mingxuan8.com": "China", "luoyue.cc": "China",
+    "luluxiao13.cn": "China", "chinaxqm.com": "China", "wang351.com": "China",
+    "chong-mail.net": "China", "sina.com": "China", "sina.cn": "China",
+    # --- South Korea ---
+    "nayobok.net": "South Korea", "daum.net": "South Korea",
+    # --- India ---
+    "rediffmail.com": "India", "rediff.com": "India",
+    # --- Russia ---
+    "urpmail.ru": "Russia", "shtorm.net": "Russia",
+    # --- Iran / Israel / Tunisia ---
+    "chmail.ir": "Iran", "netvision.net.il": "Israel", "013.net": "Israel",
+    "topnet.tn": "Tunisia",
+}
+
 _CS_REGIONAL_ISP_COUNTRIES = {
     dom: ctry
     for ctry, doms in {
@@ -16513,6 +16646,22 @@ def _cs_tld_country(domain):
     _hit = _CS_BY_CODE.get(_tld.upper())
     if _hit in _CS_BY_NAME:
         return _hit
+    return None
+
+
+def _cs_well_known_country(domain):
+    """Country from the curated preset table, exact domain first then the root."""
+    _d = str(domain or "").lower().strip().strip(".")
+    if not _d:
+        return None
+    _hit = _CS_WELL_KNOWN_COUNTRIES.get(_d)
+    if _hit in _CS_BY_NAME:
+        return _hit
+    _root = _cs_provider_root(_d)
+    if _root and _root != _d:
+        _hit = _CS_WELL_KNOWN_COUNTRIES.get(_root)
+        if _hit in _CS_BY_NAME:
+            return _hit
     return None
 
 
@@ -17036,14 +17185,13 @@ def _gr_company_site_evidence(domain: str):
     Country is returned only when a location/address signal is actually present.
     """
     notes = []
+    # Trimmed from 14 URLs: the eight that actually carry an address on a real
+    # company site, so one domain no longer stalls a whole batch on dead pages.
     base = [
         f"https://{domain}/", f"https://www.{domain}/",
         f"https://{domain}/contact", f"https://{domain}/contact-us",
-        f"https://{domain}/contatti", f"https://{domain}/contatti/",
-        f"https://{domain}/info-contatti", f"https://{domain}/info-e-contatti",
-        f"https://{domain}/verona/", f"https://{domain}/about",
-        f"https://{domain}/about-us", f"https://{domain}/imprint",
-        f"https://{domain}/impressum", f"https://{domain}/legal",
+        f"https://{domain}/contatti", f"https://{domain}/about",
+        f"https://{domain}/imprint", f"https://{domain}/impressum",
     ]
     urls = list(dict.fromkeys(base))
 
@@ -17261,9 +17409,10 @@ def _cs_country_of(domain, mapping):
     """Canonical sorter lookup, one definition only.
 
     Precedence: persisted manual override (including a deliberate Global) >
-    verified company-HQ record > provider group > regional/ISP map > known domain
-    hint > the domain's own country-code TLD > Global. A verified HQ always beats
-    the country code, and a manual override beats everything.
+    verified company-HQ record > provider group > regional/ISP map > curated
+    well-known preset > known domain hint > the domain's own country-code TLD >
+    Global. A verified HQ always beats the presets, and a manual override beats
+    everything.
     """
     d = _gr_normalize_domain_input(domain)
     if not d:
@@ -17300,6 +17449,11 @@ def _cs_country_of(domain, mapping):
     reg_isp = _CS_REGIONAL_ISP_COUNTRIES.get(d) or _CS_REGIONAL_ISP_COUNTRIES.get(root)
     if reg_isp:
         return reg_isp
+    # v13.86 FIX PRESET-1: the curated table answers the .com/.net/.org portals a
+    # country code cannot, before any hint or TLD guess is tried.
+    well_known = _cs_well_known_country(d)
+    if well_known:
+        return well_known
     hint = DOMAIN_COUNTRY_HINTS.get(d) or DOMAIN_COUNTRY_HINTS.get(root)
     if hint in _CS_BY_NAME:
         return hint
@@ -17688,10 +17842,10 @@ with _cs_m1:
                       on_change=_cs_on_mode_change,
                       help="Domain groups by the part after the @. Country groups "
                            "by the country the domain is taught, provider-matched, "
-                           "regional/ISP-mapped, hinted or country-code-resolved "
-                           "to - generic providers such as gmail.com and "
-                           "outlook.com collect under Global providers, and "
-                           "everything unresolved falls under Global. Region "
+                           "preset-matched, regional/ISP-mapped, hinted or "
+                           "country-code-resolved to - generic providers such as "
+                           "gmail.com and outlook.com collect under Global providers, "
+                           "and everything unresolved falls under Global. Region "
                            "groups those countries by continent.")
 with _cs_m2:
     str_lit.selectbox(f"Sort credentials from ({len(_CS_SOURCES)} sources)",
@@ -18065,6 +18219,7 @@ else:
         if _run_flight_clicked:
             _gr_snapshot_settings()
             _gr_reset_proxy_sessions()
+            _gr_clear_candidate_cache()
             _fl_target_n = int(_gr_ddg_max)
             _fl_workers_n = int(_gr_flight_workers)
             _fl_bar = str_lit.progress(
@@ -18176,6 +18331,21 @@ else:
                 with str_lit.container(height=240):
                     str_lit.code("\n".join(reversed(_flight_trace)), language="text")
 
+    _manual_now = _cs_load_manual_overrides()
+    _checked_now = dict(str_lit.session_state.get("cs_checked_map") or {})
+    _global_all_domains = sorted({
+        _r[1] for _r in _cs_all_rows if _r[2] == _CS_GLOBAL
+    })
+    _global_all_set = set(_global_all_domains)
+    _checked_in_scope = [d for d in sorted(_checked_now) if d in _global_all_set]
+    _checked_scope_set = set(_checked_in_scope)
+    _global_unmapped = sorted({
+        _r[1] for _r in _cs_all_rows
+        if _r[2] == _CS_GLOBAL and _cs_map.get(_r[1], _CS_GLOBAL) == _CS_GLOBAL
+        and _r[1] not in _manual_now and _r[1] not in _checked_scope_set
+    })
+    _global_manual_count = sum(1 for _d in _global_all_domains if _d in _manual_now)
+
     _cs_b1, _cs_b2, _cs_b3, _cs_b4 = str_lit.columns(4)
     with _cs_b1:
         if str_lit.button("➡️ Send selection", width="stretch", type="primary"):
@@ -18198,9 +18368,9 @@ else:
     with _cs_b3:
         if str_lit.button("🌍 Auto-assign from the rows", width="stretch",
                           help="Assigns verified company-country records, known provider groups, "
-                               "the regional/ISP map, the known-domain hints and each domain's own "
-                               "country code. Website hosting location is never used. Domains with "
-                               "none of those stay Global."):
+                               "the curated presets, the regional/ISP map, the known-domain hints "
+                               "and each domain's own country code. Website hosting location is "
+                               "never used. Domains with none of those stay Global."):
             _m = dict(_cs_map)
             _added = 0
             _manual_now = _cs_load_manual_overrides()
@@ -18217,8 +18387,8 @@ else:
                 _cs_save_map(_m)
                 str_lit.session_state["_cs_flash"] = (
                     "success", f"Assigned **{_added}** domain(s) from the provider "
-                               f"set, regional/ISP map, hints and country codes. "
-                               f"**{len(_cs_map)}** teaching(s) stored before, "
+                               f"set, presets, regional/ISP map, hints and country "
+                               f"codes. **{len(_cs_map)}** teaching(s) stored before, "
                                f"**{len(_m)}** now.")
             else:
                 str_lit.session_state["_cs_flash"] = (
@@ -18226,38 +18396,23 @@ else:
                                "already taught.")
             str_lit.rerun()
     with _cs_b4:
-        _manual_now = _cs_load_manual_overrides()
-        _checked_now = dict(str_lit.session_state.get("cs_checked_map") or {})
-        _global_all_domains = sorted({
-            _r[1] for _r in _cs_all_rows if _r[2] == _CS_GLOBAL
-        })
-        _global_all_set = set(_global_all_domains)
-        _checked_in_scope = [d for d in sorted(_checked_now) if d in _global_all_set]
-        _checked_scope_set = set(_checked_in_scope)
-        _global_unmapped = sorted({
-            _r[1] for _r in _cs_all_rows
-            if _r[2] == _CS_GLOBAL and _cs_map.get(_r[1], _CS_GLOBAL) == _CS_GLOBAL
-            and _r[1] not in _manual_now and _r[1] not in _checked_scope_set
-        })
-        _global_manual_count = sum(1 for _d in _global_all_domains if _d in _manual_now)
-        _active_gw = _cs_get_global_workers()
         if str_lit.button(
             f"🔍 Search {_CS_GLOBAL_FLAG} Global ({len(_global_unmapped)} unresolved / {len(_global_all_domains)} total)",
             width="stretch",
             help=f"Looks up up to {int(_batch_size)} unresolved domains per press. "
                  f"**{len(_checked_in_scope)}** domain(s) already searched and still "
-                 f"unresolved are marked checked and skipped - re-queue them below to "
-                 f"search again. {_global_manual_count} manually assigned domain(s) are "
-                 f"protected and intentionally skipped. Company, registrant and hosting "
-                 f"dimensions have independent settings. Search does not depend on proxy "
-                 f"test flight.",
+                 f"unresolved are marked checked and skipped - re-queue them in the "
+                 f"list directly below to search again. {_global_manual_count} manually "
+                 f"assigned domain(s) are protected and intentionally skipped. Company, "
+                 f"registrant and hosting dimensions have independent settings. Search "
+                 f"does not depend on proxy test flight.",
         ):
             if not _global_unmapped:
                 str_lit.session_state["_cs_flash"] = (
                     "info",
                     f"No unresolved {_CS_GLOBAL_FLAG} Global domains in this source."
                     + (f" **{len(_checked_in_scope)}** are marked checked - re-queue "
-                       f"them below to search them again."
+                       f"them in the list below to search them again."
                        if _checked_in_scope else ""))
             else:
                 # Persist the chosen batch size with the other resolver settings.
@@ -18274,7 +18429,10 @@ else:
                 _batch = _global_unmapped[:max(1, int(_batch_size))]
                 _m = dict(_cs_map)
                 _gr_cache = _gr_load_cache() if _run_cache_on else {}
-                _bar = str_lit.progress(0.0, text=f"0/{len(_batch)} - searching Global domains ({_batch_workers} worker(s))...")
+                _bar = str_lit.progress(
+                    0.0,
+                    text=f"0/{len(_batch)} - starting {_batch_workers} worker(s), first lookups running...",
+                )
 
                 def _on_geo_prog(_done, _total, _cur_dom, _cur_found):
                     _bar.progress(
@@ -18307,7 +18465,7 @@ else:
                 str_lit.session_state["cs_lookup_trace"] = _prev_trace[-250:]
                 _cs_save_trace_log(str_lit.session_state["cs_lookup_trace"])
                 _checked_note = (f" **{_moved_to_checked}** unresolved domain(s) were "
-                                 f"moved to the checked list." if _moved_to_checked else "")
+                                 f"moved to the checked list below." if _moved_to_checked else "")
                 if _found:
                     if _run_cache_on:
                         _gr_save_cache(_gr_cache)
@@ -18332,42 +18490,19 @@ else:
                     )
             str_lit.rerun()
 
-    _cs_traces = list(str_lit.session_state.get("cs_lookup_trace") or [])
-    if _cs_traces:
-        _cs_match_n = sum(1 for _l in _cs_traces if " MATCH " in _l)
-        _cs_miss_n = sum(1 for _l in _cs_traces if " MISS " in _l)
-        with str_lit.expander(
-            f"📜 Global Search Trace Log ({len(_cs_traces)} checked · "
-            f"{_cs_match_n} matched · {_cs_miss_n} missed)",
-            expanded=True,
-        ):
-            _tl1, _tl2 = str_lit.columns([0.75, 0.25])
-            with _tl1:
-                str_lit.caption(
-                    "Shows RDAP, official-site evidence, and optional Brave Search API status. "
-                    "Search is independent of proxy-test-flight availability."
-                )
-            with _tl2:
-                if str_lit.button("🧹 Clear trace", key="cs_clear_trace", width="stretch"):
-                    str_lit.session_state["cs_lookup_trace"] = []
-                    _cs_save_trace_log([])
-                    str_lit.rerun()
-            with str_lit.container(height=240):
-                str_lit.code("\n".join(reversed(_cs_traces)), language="text")
-
-    _checked_now = dict(str_lit.session_state.get("cs_checked_map") or {})
-    _global_all_set = {_r[1] for _r in _cs_all_rows if _r[2] == _CS_GLOBAL}
-    _checked_in_scope = [d for d in sorted(_checked_now) if d in _global_all_set]
-    if _checked_in_scope:
-        with str_lit.expander(
-            f"☑️ Checked, still unresolved ({len(_checked_in_scope)})",
-            expanded=False,
-        ):
-            str_lit.caption(
-                "These domains were already searched and came back with no country, so "
-                "they left the Global list and are skipped by Search Global. Put any of "
-                "them back into the unresolved list to search them again."
-            )
+    # Right under the Search button, always rendered, so the checked list is
+    # reachable on a phone without scrolling past the trace log.
+    with str_lit.expander(
+        f"☑️ Checked, still unresolved ({len(_checked_in_scope)})",
+        expanded=bool(_checked_in_scope),
+    ):
+        str_lit.caption(
+            "Every domain a search left unresolved lands here, out of the Global list, "
+            "and Search Global skips it. Tick any of them and move them back to re-check."
+        )
+        if not _checked_in_scope:
+            str_lit.caption("Nothing checked yet.")
+        else:
             _rq_pick = str_lit.multiselect(
                 "Domains to put back into the unresolved list",
                 _checked_in_scope, key="cs_requeue_pick",
@@ -18409,6 +18544,29 @@ else:
                 str_lit.dataframe(pd.DataFrame(_checked_rows), width="stretch",
                                   hide_index=True, height=240)
 
+    _cs_traces = list(str_lit.session_state.get("cs_lookup_trace") or [])
+    if _cs_traces:
+        _cs_match_n = sum(1 for _l in _cs_traces if " MATCH " in _l)
+        _cs_miss_n = sum(1 for _l in _cs_traces if " MISS " in _l)
+        with str_lit.expander(
+            f"📜 Global Search Trace Log ({len(_cs_traces)} checked · "
+            f"{_cs_match_n} matched · {_cs_miss_n} missed)",
+            expanded=True,
+        ):
+            _tl1, _tl2 = str_lit.columns([0.75, 0.25])
+            with _tl1:
+                str_lit.caption(
+                    "Shows RDAP, official-site evidence, and optional Brave Search API status. "
+                    "Search is independent of proxy-test-flight availability."
+                )
+            with _tl2:
+                if str_lit.button("🧹 Clear trace", key="cs_clear_trace", width="stretch"):
+                    str_lit.session_state["cs_lookup_trace"] = []
+                    _cs_save_trace_log([])
+                    str_lit.rerun()
+            with str_lit.container(height=240):
+                str_lit.code("\n".join(reversed(_cs_traces)), language="text")
+
     if _cs_label():
         str_lit.caption(f"Sent section: **{_cs_label()}** - "
                         f"**{len(_cs_selection_combos())}** account(s). It is listed "
@@ -18449,9 +18607,9 @@ with str_lit.expander("🏷 Teach a domain its country", expanded=False):
     with _cs_tb2:
         if str_lit.button("🧽 Forget this domain", width="stretch",
                           help="Drops the teaching, so the domain falls back to the "
-                               "provider set, regional/ISP map, hints, country code and "
-                               "then Global. It also goes back into the unresolved "
-                               "list."):
+                               "provider set, presets, regional/ISP map, hints, country "
+                               "code and then Global. It also goes back into the "
+                               "unresolved list."):
             _dom = str(_cs_teach_dom or "").lower().strip().lstrip("@")
             _m = dict(_cs_map)
             _cs_remove_manual_override(_dom)
@@ -18768,9 +18926,9 @@ if _cs_map_on:
                               hide_index=True, height=240)
     else:
         str_lit.caption("Nothing taught yet - a verified company-country record, a "
-                        "known provider group, a known ISP/hint, or the domain's own "
-                        "country code decides the group. Website hosting location is "
-                        "never treated as a company location.")
+                        "known provider group, a preset, a known ISP/hint, or the "
+                        "domain's own country code decides the group. Website hosting "
+                        "location is never treated as a company location.")
 
 inspect_options = list(PREFILTER_LABELS) + [label for label, _ in BUCKETS]
 if _cs_label():
