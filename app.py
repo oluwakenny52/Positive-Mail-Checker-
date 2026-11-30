@@ -18315,7 +18315,6 @@ if str_lit.checkbox("🔍 Inspect the contents of one category",
                 mime="text/plain", width="stretch", key=f"inspdl_{_safe_cat}")
         with str_lit.container(height=420):
             str_lit.code("\n".join(_clean_items), language="text")
-# @@END 087 INPUT_UI
 
 # ============================================================================
 # v13.95 HARDENING PATCH — append-only overrides; preserves the surrounding app.
@@ -18677,8 +18676,7 @@ def _gr_review_decide(domain: str, action: str, country: Optional[str] = None, n
     items.pop(d, None)
     queue.setdefault("decisions", {})[d] = {"action": "decline", "decision_source": "human", "note": str(note or "")[:500], "decided_at": datetime.utcnow().replace(microsecond=0).isoformat() + "Z"}
     return _gr_save_review_queue(queue)
-
-
+# @@END 087 INPUT_UI
 
 # @@BLOCK 088 PROVIDER_TABLES deps=002,052
 PROVIDER_MAP = {
