@@ -9746,8 +9746,8 @@ def _write_clean_valid(header, valids):
 #     ledger with it. Both are on the keep list, and a dedicated Breach panel
 #     below counts them, sizes them and clears them on their own buttons.
 #
-# v13.86 - THREE MORE, ALL IN THIS BLOCK
-# --------------------------------------
+# v13.86 - FOUR MORE, ALL IN THIS BLOCK
+# -------------------------------------
 # 11. THE PAYLOAD FIGURE OMITTED THE TWO HEAVIEST LISTS. _RES_SESSION_KEYS is
 #     what "My session payload" counts and what "Free my RAM" trims, and it
 #     carried neither kw_hits_detail (full message bodies, up to 120 of them)
@@ -9762,6 +9762,12 @@ def _write_clean_valid(header, valids):
 #     folder survived its own last body, and _res_own_files() walks the results
 #     tree - so a cleared session still paid a walk over a tree of empty folders
 #     on every load, and the file browser listed nothing.
+# 14. kw_panel_state.json WAS NOT ON THE KEEP LIST. It is the keyword panel's own
+#     gate ("open") and the name of the file the clear button last emptied
+#     ("cleared"). A cache sweep took it, so the panel shut itself and a cleared
+#     hit list came straight back on the next load, because the rehydrate had no
+#     stamp to compare against. It is a preference like theme.json and is on the
+#     keep list now.
 #
 # WHAT IS AND IS NOT PER USER - stated here because the numbers are easy to
 # misread:
@@ -9829,12 +9835,16 @@ _RES_SESSION_KEYS = (
 # reset to zero and every past RAM/disk warning vanished on the next load.
 # v13.86: breach_history.jsonl and breach_state.json are the breach ledger and
 # its saved results - history, not cache. A sweep used to take both.
+# v13.86 FIX KW-KEEP-1: kw_panel_state.json is the keyword panel's gate and the
+# stamp of the file it was last cleared from. Deleting it closed the panel and
+# let a cleared hit list rehydrate itself back on the next load. A preference,
+# so it is kept.
 _RES_KEEP_SUFFIX = (
     "clean_valid_accounts.txt", "settings.json", "paste_accounts.txt",
     "inspect_cat.txt", "theme.json", "download_presets.json", "proxies.txt",
     "mem_history.jsonl", "reader_state.json", "disposable_domains.txt",
     "notifications.jsonl", "notify_seen.json",
-    "breach_history.jsonl", "breach_state.json",
+    "breach_history.jsonl", "breach_state.json", "kw_panel_state.json",
 )
 
 _MEM_FILE = user_file("mem_history.jsonl")
@@ -10515,6 +10525,12 @@ def _on_clear_result_files():
             _ss[_k] = _v
         except Exception:
             pass
+    # v13.86 FIX KW-KEEP-2: and the rehydrate stamp, or the next load would pull
+    # the deleted hits straight back out of the bucket files.
+    try:
+        _ss.pop("_kw_rehydrated_stamp", None)
+    except Exception:
+        pass
     try:
         invalidate_valid_caches()
     except Exception:
@@ -10688,7 +10704,8 @@ if _res_open:
                             "backup and my data/ scratch directory. Keeps results, "
                             "settings, theme, presets, proxies.txt, my history, my "
                             "reader's remembered account, the disposable blocklist, "
-                            "my notifications and my breach ledger.")
+                            "my notifications, my breach ledger and my keyword "
+                            "panel gate.")
     with _rb3:
         str_lit.button("🗑 Delete my RESULT files", width="stretch",
                        on_click=_on_clear_result_files, disabled=not _res_ok,
@@ -12808,6 +12825,14 @@ def process_accounts(text, previous_valid, progress=None):
 # have. The DDG test flight and its flight file, proxy-mode picker and pacing
 # controls are still here for the DDG proxy diagnostic, but the Global Country
 # Resolver no longer depends on them; DDG search itself is untouched.
+# v13.86 FIX KW-PANEL-1: THE LIVE KEYWORD PANEL HAS A GATE, AND IT PERSISTS.
+# The panel used to be module-level element slots only - no checkbox, no clear,
+# no disk state - so a reload lost it and there was no way to shut it up. The
+# gate is a keyed checkbox whose value is written to this user's own
+# kw_panel_state.json, the clear button empties the panel AND records the cleared
+# file so a reload cannot undo it, and the hits are re-filled from this user's
+# newest kw_hits_*.txt when the gate is on and the bucket is empty. Nothing here
+# can reach another user: the state file goes through user_file().
 try:
     import mailsearch
 except Exception:
@@ -15223,31 +15248,146 @@ KW_HIT_LIVE = 60
 section_title("🔎", "Keyword Hits",
               "find words you care about in every valid inbox, as the run goes")
 
+# ---------------------------------------------------------------------------
+# v13.86 FIX KW-PANEL-1 - THE PANEL GATE, ITS CLEAR BUTTON, AND THE REHYDRATE
+#
+# The panel used to be module-level element slots and nothing else: it could not
+# be opened, could not be cleared, and did not survive a reload. Three pieces
+# fix that, and every one of them is keyed to THIS user:
+#
+#   kw_panel_state.json   {"open": bool, "cleared": "<newest file name>"} in the
+#                         unlocked prefix. "open" is the gate's memory, so the
+#                         panel is where the user left it after a refresh.
+#                         "cleared" is the file name the clear button last
+#                         emptied, so the rehydrate below cannot undo a clear.
+#   bb_kw_panel_show      the keyed checkbox. Its on_change writes "open".
+#   _kw_rehydrate_hits()  re-fills kw_hits_results from this user's NEWEST
+#                         kw_hits_*.txt when the gate is on and the bucket is
+#                         empty - and it is stamped, so a second load of the same
+#                         file is free and a clear is respected.
+# ---------------------------------------------------------------------------
+KW_PANEL_STATE_NAME = "kw_panel_state.json"
+
+
+def _kw_panel_state_path():
+    try:
+        return user_file(KW_PANEL_STATE_NAME)
+    except Exception:
+        return KW_PANEL_STATE_NAME
+
+
+def _kw_panel_state_load():
+    """This user's panel gate. Never raises, always a dict."""
+    out = {"open": False, "cleared": ""}
+    path = _kw_panel_state_path()
+    try:
+        if not os.path.exists(path):
+            return out
+        with open(path, encoding="utf-8") as f:
+            data = json.load(f)
+        if isinstance(data, dict):
+            out["open"] = bool(data.get("open"))
+            out["cleared"] = str(data.get("cleared") or "")
+    except Exception:
+        return {"open": False, "cleared": ""}
+    return out
+
+
+def _kw_panel_state_save(open_=None, cleared=None):
+    """Merge one field into this user's gate file and write it atomically."""
+    cur = _kw_panel_state_load()
+    if open_ is not None:
+        cur["open"] = bool(open_)
+    if cleared is not None:
+        cur["cleared"] = str(cleared or "")
+    path = _kw_panel_state_path()
+    tmp = path + ".tmp"
+    try:
+        with file_write_lock:
+            with open(tmp, "w", encoding="utf-8") as f:
+                json.dump(cur, f, indent=1)
+            os.replace(tmp, path)
+    except Exception as e:
+        warnings.warn(f"could not save {KW_PANEL_STATE_NAME}: {e}")
+    return cur
+
+
+def _on_kw_panel_gate():
+    """The gate moved: remember it on disk, for this user only."""
+    try:
+        _kw_panel_state_save(
+            open_=bool(str_lit.session_state.get("bb_kw_panel_show")))
+    except Exception:
+        pass
+
+
+def _kw_rehydrate_hits():
+    """Put this user's own newest kw_hits file back on the panel. Never twice.
+
+    Only while the gate is on and the bucket is empty, and only once per file -
+    the newest file name is the stamp, so the same file is loaded once and a
+    cleared one is skipped outright.
+    """
+    if not str_lit.session_state.get("bb_kw_panel_show"):
+        return 0
+    if str_lit.session_state.get("kw_hits_results"):
+        return 0
+    state = _kw_panel_state_load()
+    try:
+        found = sorted(glob.glob(os.path.join(user_file("mail_results"),
+                                              "kw_hits_*.txt")), reverse=True)
+    except Exception:
+        return 0
+    if not found:
+        return 0
+    newest = found[0]
+    stamp = os.path.basename(newest)
+    if str_lit.session_state.get("_kw_rehydrated_stamp") == stamp:
+        return 0
+    if state.get("cleared") == stamp:
+        return 0
+    loaded = []
+    try:
+        with open(newest, encoding="utf-8", errors="ignore") as fh:
+            loaded = [l.rstrip("\n") for l in fh
+                      if l.strip() and not l.startswith("#")]
+    except Exception:
+        return 0
+    if not loaded:
+        return 0
+    str_lit.session_state["_kw_rehydrated_stamp"] = stamp
+    str_lit.session_state["kw_hits_results"] = loaded
+    log_startup(f"Keyword hits restored from {stamp} ({len(loaded)} line(s)).")
+    return len(loaded)
+
+
+def _on_kw_clear():
+    """Empty the panel AND record the newest file as cleared, so it stays empty."""
+    for _k, _v in (("kw_hits_results", []), ("kw_hits_detail", []),
+                   ("kw_trace", []), ("kw_counts", {}), ("bb_kw_hits", [])):
+        try:
+            str_lit.session_state[_k] = _v
+        except Exception:
+            pass
+    try:
+        found = sorted(glob.glob(os.path.join(user_file("mail_results"),
+                                              "kw_hits_*.txt")), reverse=True)
+        stamp = os.path.basename(found[0]) if found else ""
+    except Exception:
+        stamp = ""
+    str_lit.session_state["_kw_rehydrated_stamp"] = stamp
+    _kw_panel_state_save(cleared=stamp)
+    str_lit.session_state["_kw_flash"] = ("success", "Keyword hits cleared.")
+
+
 _kw_run_owner = _cache_owner()
 if str_lit.session_state.get("_kw_run_owner") != _kw_run_owner:
     for _k in ("bb_kw_run_on", "bb_kw_run_words", "bb_kw_run_folder",
                "bb_kw_run_fields", "bb_kw_run_scope", "bb_kw_run_limit",
-               "kw_trace", "kw_counts", "kw_hits_detail", "_kw_rehydrated"):
+               "bb_kw_panel_show", "_kw_rehydrated_stamp", "_kw_flash",
+               "kw_trace", "kw_counts", "kw_hits_detail"):
         str_lit.session_state.pop(_k, None)
     str_lit.session_state["_kw_run_owner"] = _kw_run_owner
-
-if not str_lit.session_state.get("_kw_rehydrated"):
-    str_lit.session_state["_kw_rehydrated"] = True
-    if (not (str_lit.session_state.get("kw_hits_results") or [])
-            and str_lit.session_state.get("engine_has_run")):
-        try:
-            _kwf = sorted(glob.glob(os.path.join(user_file("mail_results"),
-                                                 "kw_hits_*.txt")), reverse=True)
-            for _kwp in _kwf[:1]:
-                with open(_kwp, encoding="utf-8", errors="ignore") as _kwfh:
-                    _kwrows = [l.rstrip("\n") for l in _kwfh
-                               if l.strip() and not l.startswith("#")]
-                if _kwrows:
-                    str_lit.session_state["kw_hits_results"] = _kwrows
-                    log_startup(f"Keyword hits restored from "
-                                f"{os.path.basename(_kwp)} ({len(_kwrows)} line(s)).")
-        except Exception as _kwre:
-            warnings.warn(f"keyword hits not restored: {_kwre}")
 
 for _k, _v in (("bb_kw_run_on", False), ("bb_kw_run_words", ""),
                ("bb_kw_run_folder", KW_SCOPE_INBOX),
@@ -15315,6 +15455,34 @@ if _kw_run_on:
     else:
         str_lit.caption("Hits land in the 🔎 Keyword Hits bucket and in the ZIP under "
                         "`keyword_bodies/`, with an occurrence count per keyword.")
+
+# ---- the gate, the clear button, the restore ----
+_kw_flash = str_lit.session_state.pop("_kw_flash", None)
+if _kw_flash:
+    getattr(str_lit, _kw_flash[0], str_lit.info)(_kw_flash[1])
+
+if "bb_kw_panel_show" not in str_lit.session_state:
+    str_lit.session_state["bb_kw_panel_show"] = bool(_kw_panel_state_load().get("open"))
+
+str_lit.checkbox("👁 Show the Live Keywords Hit panel", key="bb_kw_panel_show",
+                 on_change=_on_kw_panel_gate,
+                 help="On: the hit panel stays under these controls, survives a "
+                      "reload and is re-filled from your own newest kw_hits file. "
+                      "Off: it is hidden, and nothing is lost - the Keyword Hits "
+                      "bucket and the ZIP still carry every hit.")
+
+_kw_rehydrate_hits()
+
+if str_lit.session_state.get("bb_kw_panel_show"):
+    _kwc1, _kwc2 = str_lit.columns([0.62, 0.38])
+    with _kwc1:
+        str_lit.caption("Every hit stays on this panel and survives a refresh. Hits "
+                        "also land in the 🔎 Keyword Hits bucket and the ZIP.")
+    with _kwc2:
+        str_lit.button("🧽 Clear keyword hits", width="stretch", on_click=_on_kw_clear,
+                       help="Empties the panel, the trace and the counts, and records "
+                            "the cleared file so a reload does not bring it back. The "
+                            "files on disk are untouched.")
 
 _kw_live = str_lit.empty()
 
@@ -21065,9 +21233,18 @@ if _AI is not None:
 # on "No keyword scan yet this run" for the whole run while the hits landed in
 # the tab. The counts line and the per-keyword table go to both surfaces on every
 # repaint; the rows and the trace go to the tab when there is one.
+#
+# v13.86 FIX KW-PANEL-2: THE CAP AND THE GATE.
+#   * _KW_ROW_CAP was 60 and the renderer sliced the list to it, so a run with
+#     more than 60 hits hid everything past the sixtieth behind a "N more" line -
+#     the panel appeared to stop, and the oldest rows were the ones lost. It is
+#     0 now, meaning NO CAP: every row is drawn, inside the scroller. The name is
+#     kept so the intent stays readable.
+#   * render_kw_panel() returns immediately while the gate in block 087 is off,
+#     so the panel is genuinely hidden instead of being painted off-screen.
 _kw_panel = {"head": None, "hits": None, "trace": None}
 
-_KW_ROW_CAP = 60          # rows drawn at once; the bucket and the ZIP hold all
+_KW_ROW_CAP = 0           # 0 = no cap; every row is drawn, the scroller holds them
 _KW_TRACE_CAP = 40        # trace lines drawn at once
 _KW_SNIP = 170            # characters of body shown around a hit
 
@@ -21099,33 +21276,45 @@ def _kw_parse_line(line):
 
     The format is fixed by hit_line():
 
-        email:password | kw:a(2),b | folder:F | header|body | subject
+        email:password | kw:a(2),b | folder:F | date:D | header|body | subject
 
     The combo comes first and alone before the first " | " on purpose - the same
     split the re-run path uses - so a password containing a pipe cannot break it.
+
+    v13.86 FIX KW-DATE-1: the date field sits between the folder and the
+    matched-in marker, read BY POSITION and BY ITS OWN PREFIX. A line written
+    before this build has no date field at all, so when bits[2] does not start
+    with "date:" the old offsets are used and the date is simply empty - old
+    buckets keep parsing exactly as they did.
     """
-    out = {"email": "", "folder": "", "where": "", "subject": "",
+    out = {"email": "", "folder": "", "date": "", "where": "", "subject": "",
            "counts": {}, "total": 0}
     try:
         combo, _sep, rest = str(line).partition(" | ")
         out["email"] = combo.split(":", 1)[0].strip()
         bits = rest.split(" | ")
-        if len(bits) >= 4:
-            _kw = bits[0][3:] if bits[0].startswith("kw:") else bits[0]
-            for part in _kw.split(","):
-                part = part.strip()
-                if not part:
-                    continue
-                name, _sep2, num = part.partition("(")
-                try:
-                    n = int(num.rstrip(")"))
-                except Exception:
-                    n = 0
-                if name:
-                    out["counts"][name] = n
-                    out["total"] += n or 1
-            out["folder"] = (bits[1][7:] if bits[1].startswith("folder:")
-                             else bits[1])
+        if len(bits) < 4:
+            return out
+        _kw = bits[0][3:] if bits[0].startswith("kw:") else bits[0]
+        for part in _kw.split(","):
+            part = part.strip()
+            if not part:
+                continue
+            name, _sep2, num = part.partition("(")
+            try:
+                n = int(num.rstrip(")"))
+            except Exception:
+                n = 0
+            if name:
+                out["counts"][name] = n
+                out["total"] += n or 1
+        out["folder"] = (bits[1][7:] if bits[1].startswith("folder:")
+                         else bits[1])
+        if bits[2].startswith("date:"):
+            out["date"] = bits[2][5:]
+            out["where"] = bits[3]
+            out["subject"] = " | ".join(bits[4:])
+        else:
             out["where"] = bits[2]
             out["subject"] = " | ".join(bits[3:])
     except Exception:
@@ -21155,6 +21344,7 @@ def _kw_rows():
         counts = dict(h.get("counts") or {})
         rows.append({
             "email": h.get("email") or "", "folder": h.get("folder") or "",
+            "date": h.get("date") or "",
             "where": h.get("where") or "", "subject": h.get("subject") or "",
             "from": h.get("from") or "", "to": h.get("to") or "",
             "counts": counts,
@@ -21184,6 +21374,7 @@ def _kw_hit_html(row):
     pairs = [
         ("Account", row.get("email")),
         ("Folder", row.get("folder")),
+        ("Date", row.get("date")),
         ("Hit count", "%s occurrence(s) of %s" % (row.get("total") or 0, kw)),
         ("Matched in", row.get("where")),
         ("Subject", row.get("subject")),
@@ -21216,7 +21407,13 @@ def render_kw_panel():
     summary and the per-keyword table go to BOTH, so the slot above the controls
     is never left saying "no scan yet" while hits are landing; the rows go to the
     tab when there is one and to the slot when there is not.
+
+    v13.86 FIX KW-PANEL-2: the gate wins, and there is no row cap. With the gate
+    off nothing is drawn at all; with it on, EVERY row is drawn inside the
+    scroller, so the panel can no longer look finished at sixty hits.
     """
+    if not str_lit.session_state.get("bb_kw_panel_show"):
+        return
     tab_head = _kw_panel.get("head")
     tab_hits = _kw_panel.get("hits")
     tab_trace = _kw_panel.get("trace")
@@ -21233,7 +21430,7 @@ def render_kw_panel():
     if not counts and not rows and not trace:
         for _s in heads:
             _s.caption("No keyword scan yet this run. Hits appear here as they "
-                       "land, with the account, folder, count and headers.")
+                       "land, with the account, folder, date, count and headers.")
         return
 
     _occ = sum(int(v or 0) for v in counts.values()) or sum(r["total"] for r in rows)
@@ -21256,11 +21453,8 @@ def render_kw_panel():
             draw_into.markdown(
                 "<div style='max-height:420px;overflow-y:auto;overflow-x:hidden;"
                 "max-width:100%'>"
-                + "".join(_kw_hit_html(r) for r in rows[-_KW_ROW_CAP:]) + "</div>",
+                + "".join(_kw_hit_html(r) for r in rows) + "</div>",
                 unsafe_allow_html=True)
-            if len(rows) > _KW_ROW_CAP:
-                draw_into.caption("%d more - the Keyword Hits bucket and the ZIP carry "
-                                  "all of them." % (len(rows) - _KW_ROW_CAP))
         else:
             draw_into.caption("No hit rows to show.")
 
@@ -21581,10 +21775,11 @@ if start_engine_btn:
             # The elements the panel paints into. Kept in the module dict, not in
             # session_state - a container belongs to ONE script run.
             str_lit.caption(
-                "Every keyword hit as it lands: the account, the folder, how many "
-                "times the keyword hit, the headers and a window of the body around "
-                "it. The Keyword Hits bucket and the ZIP carry the full set, and the "
-                "bodies are on disk under mail_results/kw_hits_*.")
+                "Every keyword hit as it lands: the account, the folder, the email "
+                "date, how many times the keyword hit, the headers and a window of "
+                "the body around it. Nothing is capped - the box scrolls. The Keyword "
+                "Hits bucket and the ZIP carry the full set, and the bodies are on "
+                "disk under mail_results/kw_hits_*.")
             _kw_panel["head"] = str_lit.empty()
             _kw_panel["hits"] = str_lit.empty()
             _kw_panel["trace"] = str_lit.empty()
