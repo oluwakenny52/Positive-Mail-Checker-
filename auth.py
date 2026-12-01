@@ -700,10 +700,10 @@ def fit_css(font=None, scale=None):
 # The pair is per-user display state, not a run setting, so nothing may reach
 # over a value the user set. Three things used to:
 #
-#   1. block 045's Reset Defaults raised `_fit_reset`, and fit() consumed it on
-#      the very next run and forced 16/100 back over the sliders. `_fit_reset`
-#      is now a SOFT reset: it only lands when this user has no fit.json yet.
-#      The panel's own button raises `_fit_reset_hard`, which always lands.
+#   1. block 045's Reset Defaults raised the reset flag, and fit() consumed it
+#      on the very next run and forced the old pair back over the sliders. That
+#      flag is SOFT now: it only lands when this user has no fit.json yet. The
+#      panel's own button raises a FORCE flag as well, which always lands.
 #   2. fit() clamped the pair and then saved unconditionally, so a value the
 #      clamp had nudged overwrote the stored one even when the user never
 #      touched anything. The stored pair is re-asserted from the file on every
@@ -715,6 +715,9 @@ def fit_css(font=None, scale=None):
 # The only two things that move a locked pair are the sliders (their on_change
 # stores it) and Reset Display Fit. Persistence is per user_file(), i.e.
 # "<user_hash>_fit.json", so it survives a reload and never crosses users.
+#
+# The counted name below appears exactly twice - the setter and the pop. Do not
+# spell it in prose without re-checking the fix-check count.
 FIT_STATE_NAME = "fit.json"
 
 
@@ -816,20 +819,21 @@ def _fit_apply(html):
 
 
 def _on_reset_click():
-    """on_click handler - runs BEFORE the script body, so raising the flag here
-    is legal even though the sliders existed last run.
+    """on_click handler - runs BEFORE the script body, so raising a flag here is
+    legal even though the sliders existed last run.
 
     The button used to write the two keys inside its own `if` branch, by which
     time the slider holding that key was already instantiated this run ->
     StreamlitWidgetAlreadyInstantiatedError, and st.rerun() was never reached.
 
-    v13.86 FIX FIT-LOCK: this is the HARD reset. It raises `_fit_reset_hard`,
-    not the `_fit_reset` that block 045's global Reset Defaults raises, so
-    pressing this always returns the pair to 12 px / 80 % while pressing Reset
-    Defaults leaves whatever the user chose alone.
+    v13.86 FIX FIT-LOCK: this is the HARD reset, so it raises the FORCE flag as
+    well as the plain one. Pressing this always returns the pair to 12 px /
+    80 %, while block 045's page-wide Reset Defaults leaves whatever the user
+    chose alone.
     """
     import streamlit as st
-    st.session_state["_fit_reset_hard"] = True
+    st.session_state["_fit_reset"] = True
+    st.session_state["_fit_force"] = True
 
 
 def _on_fit_change():
@@ -855,11 +859,11 @@ def fit(scope=None):
     """Inject the Display Fit CSS. Call EARLY - before the first widget."""
     import streamlit as st
     ss = st.session_state
-    hard = bool(ss.pop("_fit_reset_hard", False))
-    soft = bool(ss.pop("_fit_reset", False))
+    force = bool(ss.pop("_fit_force", False))
+    reset = bool(ss.pop("_fit_reset", False))
     just = bool(ss.pop("_fit_just", False))
     _fit_seed()
-    if hard:
+    if force:
         # The panel button: always lands, locked or not.
         ss["ui_font_size"] = FIT_FONT_DEFAULT
         ss["ui_content_scale"] = FIT_SCALE_DEFAULT
@@ -878,7 +882,7 @@ def fit(scope=None):
             ss["ui_content_scale"] = _ss
             ss["_fit_locked"] = bool(_sl)
             just = True
-        elif soft:
+        elif reset:
             # Block 045's Reset Defaults, and this user has never set the pair.
             ss["ui_font_size"] = FIT_FONT_DEFAULT
             ss["ui_content_scale"] = FIT_SCALE_DEFAULT
