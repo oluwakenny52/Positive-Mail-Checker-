@@ -21859,7 +21859,7 @@ def _kw_hits_html(rows, counts):
             "<b>Never opened - these are NOT zero hits.</b> The mailbox could not "
             "be reached, so nothing was read for them.<div style="
             "'font-family:ui-monospace,monospace;white-space:pre-wrap;"
-            "word-break:break-all;overflow-wrap:anywhere;margin-top:4px'>"
+            "word-break:break-word;overflow-wrap:anywhere;margin-top:4px'>"
             + html.escape("\n".join(_shown))
             + ("\n… and " + str(_more) + " more" if _more > 0 else "")
             + "</div></div>")
