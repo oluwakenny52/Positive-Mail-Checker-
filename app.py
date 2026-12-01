@@ -12866,6 +12866,14 @@ def process_accounts(text, previous_valid, progress=None):
 # file so a reload cannot undo it, and the hits are re-filled from this user's
 # newest kw_hits_*.txt when the gate is on and the bucket is empty. Nothing here
 # can reach another user: the state file goes through user_file().
+# v13.86 FIX KW-PANEL-4: THE TRACE HAS ITS OWN GATE AND ITS OWN CLEAR BUTTON.
+# The trace log and the hit rows shared one surface and one switch, so hiding
+# the log meant losing the hits too, and clearing the hits also wiped the log of
+# the scan that was still running. They are two independent controls now:
+# bb_kw_trace_show hides only the log, "Clear trace log" empties only kw_trace,
+# and both are persisted in the SAME per-user state file as the panel gate
+# ("trace" beside "open" and "cleared"), so a reload puts the log exactly where
+# it was left. Neither button touches a file on disk.
 try:
     import mailsearch
 except Exception:
@@ -15298,6 +15306,12 @@ section_title("🔎", "Keyword Hits",
 #                         kw_hits_*.txt when the gate is on and the bucket is
 #                         empty - and it is stamped, so a second load of the same
 #                         file is free and a clear is respected.
+#
+# v13.86 FIX KW-PANEL-4: "trace" is the THIRD field in that same file - the log's
+# own gate. The log used to share the panel gate, so hiding it meant losing the
+# hits too. It has its own checkbox (bb_kw_trace_show), its own clear button
+# (_on_kw_trace_clear, which empties kw_trace and nothing else) and its own
+# persisted value, so the two surfaces are independent in every direction.
 # ---------------------------------------------------------------------------
 KW_PANEL_STATE_NAME = "kw_panel_state.json"
 
@@ -15311,7 +15325,7 @@ def _kw_panel_state_path():
 
 def _kw_panel_state_load():
     """This user's panel gate. Never raises, always a dict."""
-    out = {"open": False, "cleared": ""}
+    out = {"open": False, "cleared": "", "trace": True}
     path = _kw_panel_state_path()
     try:
         if not os.path.exists(path):
@@ -15321,18 +15335,21 @@ def _kw_panel_state_load():
         if isinstance(data, dict):
             out["open"] = bool(data.get("open"))
             out["cleared"] = str(data.get("cleared") or "")
+            out["trace"] = bool(data.get("trace", True))
     except Exception:
-        return {"open": False, "cleared": ""}
+        return {"open": False, "cleared": "", "trace": True}
     return out
 
 
-def _kw_panel_state_save(open_=None, cleared=None):
+def _kw_panel_state_save(open_=None, cleared=None, trace=None):
     """Merge one field into this user's gate file and write it atomically."""
     cur = _kw_panel_state_load()
     if open_ is not None:
         cur["open"] = bool(open_)
     if cleared is not None:
         cur["cleared"] = str(cleared or "")
+    if trace is not None:
+        cur["trace"] = bool(trace)
     path = _kw_panel_state_path()
     tmp = path + ".tmp"
     try:
@@ -15350,6 +15367,15 @@ def _on_kw_panel_gate():
     try:
         _kw_panel_state_save(
             open_=bool(str_lit.session_state.get("bb_kw_panel_show")))
+    except Exception:
+        pass
+
+
+def _on_kw_trace_gate():
+    """The TRACE gate moved: remember it, independently of the panel gate."""
+    try:
+        _kw_panel_state_save(
+            trace=bool(str_lit.session_state.get("bb_kw_trace_show")))
     except Exception:
         pass
 
@@ -15425,12 +15451,21 @@ def _on_kw_clear():
     str_lit.session_state["_kw_flash"] = ("success", "Keyword hits cleared.")
 
 
+def _on_kw_trace_clear():
+    """Empty ONLY the scan log. Hits, counts and the files on disk are untouched."""
+    try:
+        str_lit.session_state["kw_trace"] = []
+    except Exception:
+        pass
+    str_lit.session_state["_kw_flash"] = ("success", "Keyword scan trace cleared.")
+
+
 _kw_run_owner = _cache_owner()
 if str_lit.session_state.get("_kw_run_owner") != _kw_run_owner:
     for _k in ("bb_kw_run_on", "bb_kw_run_words", "bb_kw_run_folder",
                "bb_kw_run_fields", "bb_kw_run_scope", "bb_kw_run_limit",
-               "bb_kw_panel_show", "_kw_rehydrated_stamp", "_kw_flash",
-               "kw_trace", "kw_counts", "kw_hits_detail"):
+               "bb_kw_panel_show", "bb_kw_trace_show", "_kw_rehydrated_stamp",
+               "_kw_flash", "kw_trace", "kw_counts", "kw_hits_detail"):
         str_lit.session_state.pop(_k, None)
     str_lit.session_state["_kw_run_owner"] = _kw_run_owner
 
@@ -15507,13 +15542,16 @@ if _kw_run_on:
         str_lit.caption("Hits land in the 🔎 Keyword Hits bucket and in the ZIP under "
                         "`keyword_bodies/`, with an occurrence count per keyword.")
 
-# ---- the gate, the clear button, the restore ----
+# ---- the gate, the clear buttons, the trace gate, the restore ----
 _kw_flash = str_lit.session_state.pop("_kw_flash", None)
 if _kw_flash:
     getattr(str_lit, _kw_flash[0], str_lit.info)(_kw_flash[1])
 
 if "bb_kw_panel_show" not in str_lit.session_state:
     str_lit.session_state["bb_kw_panel_show"] = bool(_kw_panel_state_load().get("open"))
+if "bb_kw_trace_show" not in str_lit.session_state:
+    str_lit.session_state["bb_kw_trace_show"] = bool(
+        _kw_panel_state_load().get("trace", True))
 
 str_lit.checkbox("👁 Show the Live Keywords Hit panel", key="bb_kw_panel_show",
                  on_change=_kw_gate_and_save,
@@ -15525,15 +15563,25 @@ str_lit.checkbox("👁 Show the Live Keywords Hit panel", key="bb_kw_panel_show"
 _kw_rehydrate_hits()
 
 if str_lit.session_state.get("bb_kw_panel_show"):
-    _kwc1, _kwc2 = str_lit.columns([0.62, 0.38])
+    _kwc1, _kwc2, _kwc3 = str_lit.columns([0.52, 0.24, 0.24])
     with _kwc1:
         str_lit.caption("Every hit stays on this panel and survives a refresh. Hits "
                         "also land in the 🔎 Keyword Hits bucket and the ZIP.")
     with _kwc2:
         str_lit.button("🧽 Clear keyword hits", width="stretch", on_click=_on_kw_clear,
-                       help="Empties the panel, the trace and the counts, and records "
+                       help="Empties the panel, the counts and the trace, and records "
                             "the cleared file so a reload does not bring it back. The "
                             "files on disk are untouched.")
+    with _kwc3:
+        str_lit.button("🧽 Clear trace log", width="stretch",
+                       on_click=_on_kw_trace_clear,
+                       help="Empties ONLY the scan log. The hits, the counts and the "
+                            "files on disk are untouched.")
+    str_lit.checkbox("📜 Show the live scan trace log", key="bb_kw_trace_show",
+                     on_change=_on_kw_trace_gate,
+                     help="On: the scan's own step log is drawn under the hits. Off: "
+                          "the log is hidden and the hits stay exactly where they are. "
+                          "The setting survives a reload.")
 
 _kw_live = str_lit.empty()
 
@@ -21279,12 +21327,6 @@ if _AI is not None:
 # Block 106 already calls render_kw_panel() after every scan, so the panel
 # repaints on the scan's own event and nothing else has to know it exists.
 #
-# v13.86 FIX KW-4: AND IT PAINTS THE SUMMARY INTO BOTH SURFACES. Before this, the
-# slot above the controls was written once per load - before any scan - so it sat
-# on "No keyword scan yet this run" for the whole run while the hits landed in
-# the tab. The counts line and the per-keyword table go to both surfaces on every
-# repaint; the rows and the trace go to the tab when there is one.
-#
 # v13.86 FIX KW-PANEL-2: THE CAP AND THE GATE.
 #   * _KW_ROW_CAP was 60 and the renderer sliced the list to it, so a run with
 #     more than 60 hits hid everything past the sixtieth behind a "N more" line -
@@ -21303,10 +21345,23 @@ if _AI is not None:
 # There are three states now, they are mutually exclusive, and the trace can no
 # longer stand in for hits. _kw_rehydrate_here() is the panel's own last resort
 # and refills both the bucket and the counts from the newest file.
+#
+# v13.86 FIX KW-PANEL-5: THE ROWS WENT TO THE WRONG SURFACE, AND THE TRACE WENT
+# TO ONE SURFACE ONLY. `draw_into = tab_hits if tab_hits is not None else live`
+# meant that DURING A RUN the tab dict was populated, so every hit row was
+# painted into the third run tab and the panel under the keyword controls got
+# nothing but the summary line - which is the reported symptom, hits missing
+# while the trace showed. The trace had the mirror-image fault: it was drawn
+# unconditionally and only into `tab_trace`, so it could never be switched off
+# and never appeared under the controls. Both are drawn into EVERY surface now,
+# in this order per surface: summary, per-keyword table, every row, then the
+# trace - and the trace only while its own gate (bb_kw_trace_show) is on. The
+# trace is also an HTML block rather than st.code, so it no longer greys out
+# while the run works.
 _kw_panel = {"head": None, "hits": None, "trace": None}
 
 _KW_ROW_CAP = 0           # 0 = no cap; every row is drawn, the scroller holds them
-_KW_TRACE_CAP = 40        # trace lines drawn at once
+_KW_TRACE_CAP = 0         # 0 = no cap; every trace line is drawn, the scroller holds them
 _KW_SNIP = 170            # characters of body shown around a hit
 _KW_HEALED = {"stamp": ""}
 
@@ -21516,37 +21571,47 @@ def render_kw_panel():
     keyword actually produced, and what the last scan did. Both are read from
     session_state, so the panel survives a rerun and is right on the first paint.
 
-    v13.86 FIX KW-4: BOTH SURFACES. `heads` is the slot under the keyword
-    controls (always present) plus the tab header when the tabs exist. The
-    summary and the per-keyword table go to BOTH, so the slot above the controls
-    is never left saying "no scan yet" while hits are landing; the rows go to the
-    tab when there is one and to the slot when there is not.
+    v13.86 FIX KW-PANEL-5: EVERY SURFACE, EVERY TIME.
+    `_kw_live` is the slot under the keyword controls and it is ALWAYS present.
+    The three tab elements exist only while a run is on screen. The old code
+    picked ONE of the two per group, so during a run the rows went to the tab and
+    the panel under the controls got nothing but a summary - exactly "only the
+    trace is showing, no hits". The lists are built once and drawn into all of
+    them: rows into the live slot and the hits tab, the trace into the live slot
+    and the trace tab. Nothing is ever gated on the tab existing.
 
-    v13.86 FIX KW-PANEL-2: the gate wins, and there is no row cap. With the gate
-    off nothing is drawn at all; with it on, EVERY row is drawn inside the
+    v13.86 FIX KW-PANEL-2: the panel gate wins, and there is no row cap. With the
+    gate off nothing is drawn at all; with it on, EVERY row is drawn inside the
     scroller, so the panel can no longer look finished at sixty hits.
 
-    v13.86 FIX KW-PANEL-3: THREE STATES. This is the fix for "it only shows the
-    trace, and after a refresh it shows nothing".
+    v13.86 FIX KW-PANEL-3: THREE STATES, MUTUALLY EXCLUSIVE.
 
         counts or rows -> summary, per-keyword table, every row
         trace only     -> an explicit "Scanning" line, then the trace
         nothing at all -> the empty caption
 
-    The old single guard let a trace with no rows fall through to the trace and
-    draw nothing else, which is why the panel read as a log - and a reload, which
-    restores the bucket but not the counts, produced no state at all and drew a
-    blank panel with no count. The trace is now only ever the LAST thing, and
-    never the only thing.
+    The trace is now only ever the LAST thing and never the only thing.
+
+    v13.86 FIX KW-PANEL-4: THE TRACE HAS ITS OWN GATE. bb_kw_trace_show hides
+    only the log - the hits stay exactly where they are. It is drawn as an HTML
+    block with an explicit colour and full opacity instead of st.code, so it does
+    not read as a disabled grey box while a run is working.
     """
     if not str_lit.session_state.get("bb_kw_panel_show"):
         return
-    tab_head = _kw_panel.get("head")
-    tab_hits = _kw_panel.get("hits")
-    tab_trace = _kw_panel.get("trace")
     live = globals().get("_kw_live")
-    heads = [s for s in (live, tab_head) if s is not None]
-    if not heads:
+    # Every surface a group may be drawn into. Duplicates are removed by identity
+    # so the live slot can appear in both groups without being drawn twice.
+    row_surfaces, trace_surfaces = [], []
+    for _s in (live, _kw_panel.get("head"), _kw_panel.get("hits"),
+               _kw_panel.get("trace")):
+        if _s is None:
+            continue
+        if _s not in row_surfaces:
+            row_surfaces.append(_s)
+        if _s not in trace_surfaces:
+            trace_surfaces.append(_s)
+    if not row_surfaces:
         return
     try:
         counts = dict(str_lit.session_state.get("kw_counts") or {})
@@ -21566,7 +21631,7 @@ def render_kw_panel():
                 counts, trace, rows = {}, [], []
 
     if not counts and not rows and not trace:
-        for _s in heads:
+        for _s in row_surfaces:
             _s.caption("No keyword scan yet this run. Hits appear here as they "
                        "land, with the account, folder, date, count and headers.")
         return
@@ -21577,44 +21642,58 @@ def render_kw_panel():
         _kws = counts or {k: 1 for r in rows for k in (r.get("counts") or {})}
         _line = ("**%d** hit message(s) · **%d** occurrence(s) across **%d** "
                  "keyword(s)" % (len(rows), _occ, len(_kws)))
-        for _s in heads:
+        for _s in row_surfaces:
             _s.markdown(_line)
         if counts:
-            _top = sorted(counts.items(), key=lambda kv: -int(kv[1] or 0))[:12]
+            _top = sorted(counts.items(), key=lambda kv: -int(kv[1] or 0))
             _tbl = ("| Keyword | Mails hit |\n|---|---|\n"
                     + "\n".join("| `%s` | %d |" % (html.escape(str(k)), int(v or 0))
                                 for k, v in _top))
-            for _s in heads:
+            for _s in row_surfaces:
                 _s.markdown(_tbl)
 
-        draw_into = tab_hits if tab_hits is not None else live
-        if draw_into is not None:
-            if rows:
-                draw_into.markdown(
-                    "<div style='max-height:420px;overflow-y:auto;overflow-x:hidden;"
-                    "max-width:100%'>"
-                    + "".join(_kw_hit_html(r) for r in rows) + "</div>",
-                    unsafe_allow_html=True)
-                draw_into.caption("%d hit row(s) - all shown, nothing truncated. "
-                                  "The Keyword Hits bucket and the ZIP carry every "
-                                  "line." % len(rows))
-            else:
-                _n = len(str_lit.session_state.get("kw_hits_results") or [])
-                draw_into.caption(
+        if rows:
+            _drawn = rows if not _KW_ROW_CAP else rows[-_KW_ROW_CAP:]
+            _rows_html = ("<div style='max-height:520px;overflow-y:auto;"
+                          "overflow-x:hidden;max-width:100%'>"
+                          + "".join(_kw_hit_html(r) for r in _drawn) + "</div>")
+            for _s in row_surfaces:
+                _s.markdown(_rows_html, unsafe_allow_html=True)
+                _s.caption("%d hit row(s) - all shown, nothing truncated. "
+                           "The Keyword Hits bucket and the ZIP carry every line."
+                           % len(_drawn))
+        else:
+            _n = len(str_lit.session_state.get("kw_hits_results") or [])
+            for _s in row_surfaces:
+                _s.caption(
                     "%d hit line(s) are stored but none of them could be read as a "
                     "hit - the count table above is what the bucket does say. The "
                     "lines themselves are intact in the bucket and in the ZIP." % _n)
     else:
-        for _s in heads:
+        for _s in row_surfaces:
             _s.markdown("**Scanning** - no hit row yet. The trace below is the "
                         "scan's own log, not a hit list.")
 
-    trace_into = tab_trace if tab_trace is not None else live
-    if trace_into is not None:
-        if trace:
-            trace_into.code("\n".join(trace[-_KW_TRACE_CAP:]), language="text")
-        elif tab_trace is not None:
-            trace_into.caption("No scan trace yet.")
+    if not str_lit.session_state.get("bb_kw_trace_show", True):
+        return
+    if trace:
+        _tr = trace if not _KW_TRACE_CAP else trace[-_KW_TRACE_CAP:]
+        _trace_html = ("<div style='max-height:300px;overflow-y:auto;"
+                       "overflow-x:hidden;max-width:100%;"
+                       "font-family:ui-monospace,SFMono-Regular,Menlo,monospace;"
+                       "font-size:11.5px;line-height:1.5;opacity:1;"
+                       "white-space:pre-wrap;word-break:break-word;"
+                       "overflow-wrap:anywhere;border-left:3px solid #22d3ee;"
+                       "padding:6px 9px;border-radius:6px;"
+                       "background:rgba(34,211,238,.06)'>%s</div>"
+                       % html.escape("\n".join(_tr)))
+        for _s in trace_surfaces:
+            _s.markdown(_trace_html, unsafe_allow_html=True)
+        for _s in trace_surfaces:
+            _s.caption("scan trace · %d line(s) - all shown" % len(_tr))
+    else:
+        for _s in trace_surfaces:
+            _s.caption("No scan trace yet.")
 
 
 # The first paint. Block 087 could not make this call - the function did not
