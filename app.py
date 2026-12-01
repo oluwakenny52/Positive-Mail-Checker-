@@ -21396,6 +21396,14 @@ if _AI is not None:
 # builders are named functions so neither can regress into a formatted literal.
 # The per-surface caption that repeated three times is folded INTO the html, so
 # each surface paints exactly one block per group.
+#
+# v13.86 FIX KW-PANEL-7: THE HIT BUILDER STILL HAD THE BUG IN A SECOND FORM. Its
+# two style strings were built ONCE, above the generator, from `lbl` and `val` -
+# names that only exist INSIDE the generator - so the first hit raised
+#     NameError: name 'lbl' is not defined
+# and, because this function runs from a MODULE-level call, the whole page died
+# with it. They are built per pair by a local _cell() now, so the names are bound
+# where they are read and the two CSS strings are never reused across rows.
 _kw_panel = {"head": None, "hits": None, "trace": None}
 
 _KW_ROW_CAP = 0           # 0 = no cap; every row is drawn, the scroller holds them
@@ -21589,8 +21597,16 @@ def _kw_rows():
 def _kw_hit_html(row):
     """One hit -> a wrapping block. Every value escaped, nothing truncated away.
 
-    Built by CONCATENATION plus one % on the escaped text only, so no CSS
-    character can ever be read as a format spec.
+    Built by CONCATENATION only, so no CSS character can ever be read as a
+    format spec - the same rule _kw_hits_html and _kw_trace_html follow.
+
+    v13.86 FIX KW-PANEL-7: THE TWO STYLE STRINGS WERE BUILT ONCE, ABOVE THE
+    LOOP, FROM `lbl` AND `val` - WHICH DO NOT EXIST THERE. Both names are bound
+    by the generator expression, not by this function's scope, so the first hit
+    raised NameError: name 'lbl' is not defined and the whole page died with it:
+    render_kw_panel() is called at MODULE level (the first paint below, and
+    again from block 106 after every scan), so the error took the hero, the
+    sidebar and every result down. They are built per pair now, by _cell().
     """
     kw = ", ".join(("%s ×%d" % (k, v)) if v else str(k)
                    for k, v in (row.get("counts") or {}).items()) or "?"
@@ -21607,12 +21623,15 @@ def _kw_hit_html(row):
                                  if not row.get("full") else "")),
         ("Around the hit", row.get("snippet")),
     ]
-    _lbl_css = ("<div style='font-size:11px;opacity:.72'>"
-                + html.escape(lbl) + "</div>")
-    _val_css = ("<div style='font-size:12px;white-space:pre-wrap;"
+
+    def _cell(lbl, val):
+        return ("<div style='font-size:11px;opacity:.72'>"
+                + html.escape(str(lbl)) + "</div>"
+                "<div style='font-size:12px;white-space:pre-wrap;"
                 "word-break:break-word;overflow-wrap:anywhere;"
                 "margin-bottom:5px'>" + html.escape(str(val or "-")) + "</div>")
-    body = "".join(_lbl_css + _val_css for lbl, val in pairs if val)
+
+    body = "".join(_cell(lbl, val) for lbl, val in pairs if val)
     return ("<div style='border-left:3px solid #8b5cf6;padding:6px 9px;"
             "margin:0 0 8px 0;background:rgba(139,92,246,.07);"
             "border-radius:6px'>" + body + "</div>")
@@ -21664,17 +21683,27 @@ def _kw_hits_html(rows, counts):
 
 
 def _kw_trace_html(trace):
-    """The scan log as ONE html block, at full opacity, with its own scroller."""
+    """The scan log as ONE html block, at full opacity, with its own scroller.
+
+    Concatenation only - no % operator ever touches a CSS string here, and every
+    declaration keeps its own semicolon. That is what ends
+    "ValueError: unsupported format character ';' (0x3b)": the sheet carries
+    max-width:100%; and a % format on it reads the % as a spec and the ; as the
+    rejected character. It is also drawn as HTML rather than st.code, so it does
+    not read as a disabled grey box while a run is working.
+    """
     _tr = trace if not _KW_TRACE_CAP else trace[-_KW_TRACE_CAP:]
-    return ("<div style='max-height:300px;overflow-y:auto;overflow-x:hidden;"
-            "max-width:100%;font-family:ui-monospace,SFMono-Regular,Menlo,monospace;"
+    return ("<div style='max-height:300px;overflow-y:auto;"
+            "overflow-x:hidden;max-width:100%;"
+            "font-family:ui-monospace,SFMono-Regular,Menlo,monospace;"
             "font-size:11.5px;line-height:1.5;opacity:1;white-space:pre-wrap;"
             "word-break:break-word;overflow-wrap:anywhere;"
             "border-left:3px solid #22d3ee;padding:6px 9px;border-radius:6px;"
             "background:rgba(34,211,238,.06)'>"
-            + html.escape("\n".join(_tr)) + "</div>"
-            "<div style='font-size:11px;opacity:.72;margin-top:4px'>scan trace "
-            "&middot; " + str(len(_tr)) + " line(s) - all shown</div>")
+            + html.escape("\n".join(_tr))
+            + "</div>"
+            "<div style='font-size:11px;opacity:.72;margin-top:4px'>"
+            "scan trace &middot; " + str(len(_tr)) + " line(s) - all shown</div>")
 
 
 def render_kw_panel():
