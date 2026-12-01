@@ -15460,12 +15460,22 @@ def _on_kw_trace_clear():
     str_lit.session_state["_kw_flash"] = ("success", "Keyword scan trace cleared.")
 
 
+# v13.86 FIX KW-MEM-3: THE OWNER GATE USED TO THROW AWAY THIS USER'S OWN
+# SETTINGS. It popped all six bb_kw_run_* keys plus the panel gate on EVERY first
+# load of a session - and block 045 has ALREADY seeded those exact keys from this
+# user's settings.json by the time this block runs, so the seed was discarded and
+# the defaults below put the widgets straight back. That is why the checkbox and
+# its values never survived a refresh. All seven keys are ordinary
+# _SETTING_KINDS entries now, so block 045's OWN owner gate already drops the
+# previous user's copies and re-seeds the new user's from their own file - this
+# gate only has to clear the RUN-scoped leftovers (the trace, the counts, the
+# detail ring, the rehydrate stamp) and the trace gate, which block 045 does not
+# own. Nothing can leak across users: the settings come from each user's own
+# settings.json and the trace gate from each user's own kw_panel_state.json.
 _kw_run_owner = _cache_owner()
 if str_lit.session_state.get("_kw_run_owner") != _kw_run_owner:
-    for _k in ("bb_kw_run_on", "bb_kw_run_words", "bb_kw_run_folder",
-               "bb_kw_run_fields", "bb_kw_run_scope", "bb_kw_run_limit",
-               "bb_kw_panel_show", "bb_kw_trace_show", "_kw_rehydrated_stamp",
-               "_kw_flash", "kw_trace", "kw_counts", "kw_hits_detail"):
+    for _k in ("bb_kw_trace_show", "_kw_rehydrated_stamp", "_kw_flash",
+               "kw_trace", "kw_counts", "kw_hits_detail"):
         str_lit.session_state.pop(_k, None)
     str_lit.session_state["_kw_run_owner"] = _kw_run_owner
 
@@ -15481,10 +15491,24 @@ if str_lit.session_state.get("bb_kw_run_folder") not in KW_SCOPES:
     str_lit.session_state["bb_kw_run_folder"] = KW_SCOPE_INBOX
 if str_lit.session_state.get("bb_kw_run_scope") not in KW_DEPTHS:
     str_lit.session_state["bb_kw_run_scope"] = KW_DEPTH_NEWEST
-if not isinstance(str_lit.session_state.get("bb_kw_run_limit"), int):
-    str_lit.session_state["bb_kw_run_limit"] = 100
-_kw_fields_saved = [f for f in (str_lit.session_state.get("bb_kw_run_fields") or [])
-                    if f in KW_FIELD_LABELS]
+# FIX KW-MEM-4: the LIMIT is a number_input(1, 2000) while its persistence spec
+# is an int clamped to 0..5000, so a saved 0 or 5000 sits OUTSIDE the widget and
+# Streamlit refuses to draw a number_input whose session value is out of range.
+# Clamped to the widget's own bounds here, before the widget exists.
+try:
+    _kw_lim_now = int(str_lit.session_state.get("bb_kw_run_limit") or 100)
+except Exception:
+    _kw_lim_now = 100
+str_lit.session_state["bb_kw_run_limit"] = max(1, min(2000, _kw_lim_now))
+# FIX KW-MEM-5: bb_kw_run_fields is a MULTISELECT, but its persistence kind is
+# "text", so the saved copy comes back as a repr STRING ("['Subject', 'To']") and
+# a multiselect handed a string draws no selection at all - the field list
+# silently collapsed to all four on every load. The known labels are matched
+# inside the text and the key is always handed to the widget as a LIST.
+_kw_fields_now = str_lit.session_state.get("bb_kw_run_fields")
+if isinstance(_kw_fields_now, str):
+    _kw_fields_now = [f for f in KW_FIELD_LABELS if f in _kw_fields_now]
+_kw_fields_saved = [f for f in (_kw_fields_now or []) if f in KW_FIELD_LABELS]
 str_lit.session_state["bb_kw_run_fields"] = _kw_fields_saved or list(KW_FIELD_LABELS)
 
 _kw_run_on = str_lit.checkbox("Find keyword hits while the engine runs",
@@ -21358,10 +21382,24 @@ if _AI is not None:
 # trace - and the trace only while its own gate (bb_kw_trace_show) is on. The
 # trace is also an HTML block rather than st.code, so it no longer greys out
 # while the run works.
+#
+# v13.86 FIX KW-PANEL-6: THE PANEL CRASHED THE PAGE. The trace block was built by
+# concatenating ten literals and then applying ONE % operator to the result - and
+# the CSS inside it contains "max-width:100%;", so the % in "100%" started a
+# format spec and the very next character, ";", was rejected:
+#     ValueError: unsupported format character ';' (0x3b) at index 77
+# render_kw_panel() is called at MODULE level (the first paint just below, and
+# again after every scan from block 106), so that single line took the whole page
+# render down and the hits, the counts and the summary all vanished behind the red
+# box. The hit block had the same class of bug waiting for it. Both are built by
+# PLAIN CONCATENATION now - no % operator ever touches a CSS string - and the two
+# builders are named functions so neither can regress into a formatted literal.
+# The per-surface caption that repeated three times is folded INTO the html, so
+# each surface paints exactly one block per group.
 _kw_panel = {"head": None, "hits": None, "trace": None}
 
 _KW_ROW_CAP = 0           # 0 = no cap; every row is drawn, the scroller holds them
-_KW_TRACE_CAP = 0         # 0 = no cap; every trace line is drawn, the scroller holds them
+_KW_TRACE_CAP = 0         # 0 = no cap; every trace line is drawn, the scroller holds it
 _KW_SNIP = 170            # characters of body shown around a hit
 _KW_HEALED = {"stamp": ""}
 
@@ -21452,7 +21490,14 @@ def _kw_rehydrate_here():
     the detail ring are empty, it touches one directory, and it never repeats
     for the same file, so a rerun costs nothing. Everything goes through
     user_file(), so it can only ever read this user's own hits.
+
+    v13.86 FIX KW-CLEAR-1: IT NEVER CONSULTED THE CLEARED STAMP. The clear button
+    records the file it emptied, but this function refilled straight from that
+    same file on the next rerun - so a clear was undone within one paint. The
+    cleared file is skipped now, and only a newer one (a new scan) is loaded.
     """
+    if not str_lit.session_state.get("bb_kw_panel_show"):
+        return False
     try:
         _paths = sorted(glob.glob(os.path.join(user_file("mail_results"),
                                                "kw_hits_*.txt")), reverse=True)
@@ -21465,6 +21510,11 @@ def _kw_rehydrate_here():
     if _KW_HEALED.get("stamp") == _stamp:
         return False
     _KW_HEALED["stamp"] = _stamp
+    try:
+        if _kw_panel_state_load().get("cleared") == _stamp:
+            return False
+    except Exception:
+        pass
     try:
         if os.path.getsize(_newest) <= 0:
             return False
@@ -21537,7 +21587,11 @@ def _kw_rows():
 
 
 def _kw_hit_html(row):
-    """One hit -> a wrapping block. Every value escaped, nothing truncated away."""
+    """One hit -> a wrapping block. Every value escaped, nothing truncated away.
+
+    Built by CONCATENATION plus one % on the escaped text only, so no CSS
+    character can ever be read as a format spec.
+    """
     kw = ", ".join(("%s ×%d" % (k, v)) if v else str(k)
                    for k, v in (row.get("counts") or {}).items()) or "?"
     pairs = [
@@ -21553,23 +21607,78 @@ def _kw_hit_html(row):
                                  if not row.get("full") else "")),
         ("Around the hit", row.get("snippet")),
     ]
-    body = "".join(
-        "<div style='font-size:11px;opacity:.72'>%s</div>"
-        "<div style='font-size:12px;white-space:pre-wrap;word-break:break-word;"
-        "overflow-wrap:anywhere;margin-bottom:5px'>%s</div>"
-        % (html.escape(lbl), html.escape(str(val or "-")))
-        for lbl, val in pairs if val)
+    _lbl_css = ("<div style='font-size:11px;opacity:.72'>"
+                + html.escape(lbl) + "</div>")
+    _val_css = ("<div style='font-size:12px;white-space:pre-wrap;"
+                "word-break:break-word;overflow-wrap:anywhere;"
+                "margin-bottom:5px'>" + html.escape(str(val or "-")) + "</div>")
+    body = "".join(_lbl_css + _val_css for lbl, val in pairs if val)
     return ("<div style='border-left:3px solid #8b5cf6;padding:6px 9px;"
             "margin:0 0 8px 0;background:rgba(139,92,246,.07);"
-            "border-radius:6px'>%s</div>" % body)
+            "border-radius:6px'>" + body + "</div>")
+
+
+def _kw_hits_html(rows, counts):
+    """The whole hit panel as ONE html block: summary, table, every row.
+
+    No % operator anywhere in the CSS - the two places that do format use % only
+    on an escaped fragment that carries no CSS of its own.
+    """
+    _occ = (sum(int(v or 0) for v in counts.values())
+            or sum(int(r.get("total") or 0) for r in rows))
+    _kws = counts or {k: 1 for r in rows for k in (r.get("counts") or {})}
+    out = [
+        "<div style='font-size:13px;margin:0 0 6px 0;opacity:.95'><b>"
+        + str(len(rows)) + "</b> hit message(s) &middot; <b>" + str(_occ)
+        + "</b> occurrence(s) across <b>" + str(len(_kws)) + "</b> keyword(s)</div>"
+    ]
+    if counts:
+        _top = sorted(counts.items(), key=lambda kv: -int(kv[1] or 0))
+        _cells = "".join(
+            "<tr><td style='padding:1px 10px 1px 0'><code>"
+            + html.escape(str(k)) + "</code></td><td style='padding:1px 0'>"
+            + str(int(v or 0)) + "</td></tr>" for k, v in _top)
+        out.append(
+            "<table style='font-size:11.5px;border-collapse:collapse;"
+            "margin:0 0 8px 0'><tr><th align='left' "
+            "style='padding:2px 10px 2px 0;opacity:.72'>Keyword</th>"
+            "<th align='left' style='padding:2px 0;opacity:.72'>Mails hit</th>"
+            "</tr>" + _cells + "</table>")
+    if rows:
+        _drawn = rows if not _KW_ROW_CAP else rows[-_KW_ROW_CAP:]
+        out.append("<div style='max-height:520px;overflow-y:auto;"
+                   "overflow-x:hidden;max-width:100%'>"
+                   + "".join(_kw_hit_html(r) for r in _drawn) + "</div>")
+        out.append("<div style='font-size:11px;opacity:.72;margin-top:4px'>"
+                   + str(len(_drawn)) + " hit row(s) - all shown, nothing "
+                   "truncated. The Keyword Hits bucket and the ZIP carry every "
+                   "line.</div>")
+    else:
+        _n = len(str_lit.session_state.get("kw_hits_results") or [])
+        out.append("<div style='font-size:11.5px;opacity:.8'>" + str(_n)
+                   + " hit line(s) are stored but none of them could be read as a "
+                   "hit - the count table above is what the bucket does say. The "
+                   "lines themselves are intact in the bucket and in the ZIP."
+                   "</div>")
+    return "".join(out)
+
+
+def _kw_trace_html(trace):
+    """The scan log as ONE html block, at full opacity, with its own scroller."""
+    _tr = trace if not _KW_TRACE_CAP else trace[-_KW_TRACE_CAP:]
+    return ("<div style='max-height:300px;overflow-y:auto;overflow-x:hidden;"
+            "max-width:100%;font-family:ui-monospace,SFMono-Regular,Menlo,monospace;"
+            "font-size:11.5px;line-height:1.5;opacity:1;white-space:pre-wrap;"
+            "word-break:break-word;overflow-wrap:anywhere;"
+            "border-left:3px solid #22d3ee;padding:6px 9px;border-radius:6px;"
+            "background:rgba(34,211,238,.06)'>"
+            + html.escape("\n".join(_tr)) + "</div>"
+            "<div style='font-size:11px;opacity:.72;margin-top:4px'>scan trace "
+            "&middot; " + str(len(_tr)) + " line(s) - all shown</div>")
 
 
 def render_kw_panel():
     """The live hit panel. Cheap, module level, repainted by block 106.
-
-    Two numbers matter and neither was on the page before: how many mails each
-    keyword actually produced, and what the last scan did. Both are read from
-    session_state, so the panel survives a rerun and is right on the first paint.
 
     v13.86 FIX KW-PANEL-5: EVERY SURFACE, EVERY TIME.
     `_kw_live` is the slot under the keyword controls and it is ALWAYS present.
@@ -21596,20 +21705,23 @@ def render_kw_panel():
     only the log - the hits stay exactly where they are. It is drawn as an HTML
     block with an explicit colour and full opacity instead of st.code, so it does
     not read as a disabled grey box while a run is working.
+
+    v13.86 FIX KW-PANEL-6: one html block per surface per group, built by
+    concatenation. See the block comment above for the % / ";" crash this ends.
     """
     if not str_lit.session_state.get("bb_kw_panel_show"):
         return
     live = globals().get("_kw_live")
-    # Every surface a group may be drawn into. Duplicates are removed by identity
-    # so the live slot can appear in both groups without being drawn twice.
+    # Every surface a group may be drawn into. Identity, not equality, so two
+    # DeltaGenerators can never be collapsed into one.
     row_surfaces, trace_surfaces = [], []
     for _s in (live, _kw_panel.get("head"), _kw_panel.get("hits"),
                _kw_panel.get("trace")):
         if _s is None:
             continue
-        if _s not in row_surfaces:
+        if not any(_s is _x for _x in row_surfaces):
             row_surfaces.append(_s)
-        if _s not in trace_surfaces:
+        if not any(_s is _x for _x in trace_surfaces):
             trace_surfaces.append(_s)
     if not row_surfaces:
         return
@@ -21621,7 +21733,7 @@ def render_kw_panel():
         counts, trace, rows = {}, [], []
     if not counts and not rows:
         # Last resort before calling the panel empty: refill from this user's
-        # newest bucket file and read it again. Once per file.
+        # newest bucket file and read it again. Once per file, cleared-aware.
         if _kw_rehydrate_here():
             try:
                 counts = dict(str_lit.session_state.get("kw_counts") or {})
@@ -21637,38 +21749,9 @@ def render_kw_panel():
         return
 
     if counts or rows:
-        _occ = (sum(int(v or 0) for v in counts.values())
-                or sum(r["total"] for r in rows))
-        _kws = counts or {k: 1 for r in rows for k in (r.get("counts") or {})}
-        _line = ("**%d** hit message(s) · **%d** occurrence(s) across **%d** "
-                 "keyword(s)" % (len(rows), _occ, len(_kws)))
+        _hits_html = _kw_hits_html(rows, counts)
         for _s in row_surfaces:
-            _s.markdown(_line)
-        if counts:
-            _top = sorted(counts.items(), key=lambda kv: -int(kv[1] or 0))
-            _tbl = ("| Keyword | Mails hit |\n|---|---|\n"
-                    + "\n".join("| `%s` | %d |" % (html.escape(str(k)), int(v or 0))
-                                for k, v in _top))
-            for _s in row_surfaces:
-                _s.markdown(_tbl)
-
-        if rows:
-            _drawn = rows if not _KW_ROW_CAP else rows[-_KW_ROW_CAP:]
-            _rows_html = ("<div style='max-height:520px;overflow-y:auto;"
-                          "overflow-x:hidden;max-width:100%'>"
-                          + "".join(_kw_hit_html(r) for r in _drawn) + "</div>")
-            for _s in row_surfaces:
-                _s.markdown(_rows_html, unsafe_allow_html=True)
-                _s.caption("%d hit row(s) - all shown, nothing truncated. "
-                           "The Keyword Hits bucket and the ZIP carry every line."
-                           % len(_drawn))
-        else:
-            _n = len(str_lit.session_state.get("kw_hits_results") or [])
-            for _s in row_surfaces:
-                _s.caption(
-                    "%d hit line(s) are stored but none of them could be read as a "
-                    "hit - the count table above is what the bucket does say. The "
-                    "lines themselves are intact in the bucket and in the ZIP." % _n)
+            _s.markdown(_hits_html, unsafe_allow_html=True)
     else:
         for _s in row_surfaces:
             _s.markdown("**Scanning** - no hit row yet. The trace below is the "
@@ -21677,20 +21760,9 @@ def render_kw_panel():
     if not str_lit.session_state.get("bb_kw_trace_show", True):
         return
     if trace:
-        _tr = trace if not _KW_TRACE_CAP else trace[-_KW_TRACE_CAP:]
-        _trace_html = ("<div style='max-height:300px;overflow-y:auto;"
-                       "overflow-x:hidden;max-width:100%;"
-                       "font-family:ui-monospace,SFMono-Regular,Menlo,monospace;"
-                       "font-size:11.5px;line-height:1.5;opacity:1;"
-                       "white-space:pre-wrap;word-break:break-word;"
-                       "overflow-wrap:anywhere;border-left:3px solid #22d3ee;"
-                       "padding:6px 9px;border-radius:6px;"
-                       "background:rgba(34,211,238,.06)'>%s</div>"
-                       % html.escape("\n".join(_tr)))
+        _trace_html = _kw_trace_html(trace)
         for _s in trace_surfaces:
             _s.markdown(_trace_html, unsafe_allow_html=True)
-        for _s in trace_surfaces:
-            _s.caption("scan trace · %d line(s) - all shown" % len(_tr))
     else:
         for _s in trace_surfaces:
             _s.caption("No scan trace yet.")
