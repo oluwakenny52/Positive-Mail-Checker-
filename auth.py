@@ -567,10 +567,16 @@ def admin_panel(st):
 
 
 # @@BLOCK 003 FIT_CSS deps=002
-FIT_FONT_DEFAULT = 16
-FIT_SCALE_DEFAULT = 100
-FIT_FONT_MIN, FIT_FONT_MAX = 12, 22
-FIT_SCALE_MIN, FIT_SCALE_MAX = 80, 140
+FIT_FONT_DEFAULT = 12
+FIT_SCALE_DEFAULT = 80
+# v13.86 FIX FIT-LOCK: BOTH FLOORS SIT BELOW BOTH DEFAULTS. 12 px / 80 % is the
+# starting pair; 9 px / 70 % is as far down as the sliders go, so "the default"
+# is never also "the smallest thing allowed" and a user who wants smaller than
+# the pair the app starts on can still get there. A default sitting ON its own
+# floor is the bug this replaces: 12/80 were the minimums, so nothing could go
+# under them.
+FIT_FONT_MIN, FIT_FONT_MAX = 9, 22
+FIT_SCALE_MIN, FIT_SCALE_MAX = 70, 140
 FIT_SCALE_FACTOR_BELOW = 3
 FIT_FONT_PERCENT_ABOVE = 40
 # A value at or above this is a percent where pixels were expected. It is not
@@ -656,7 +662,11 @@ def fit_css(font=None, scale=None):
         f"  font-size: {f}px !important;\n"
         "}\n"
         '[data-testid="stMarkdownContainer"] [data-testid="stCaptionContainer"] p {\n'
-        f"  font-size: {max(11, f - 3)}px !important;\n"
+        # v13.86 FIX FIT-LOCK: the caption offset used to be a flat -3 with an
+        # 11 px floor, so at a 9-12 px body size the caption came out BIGGER than
+        # the text it captions. -2 with an 8 px floor keeps it smaller all the
+        # way down to the new floor.
+        f"  font-size: {max(8, f - 2)}px !important;\n"
         "}\n"
         "</style>\n"
     )
@@ -685,6 +695,26 @@ def fit_css(font=None, scale=None):
 # own per-user file, written the moment a value is normalised or moved, read
 # before the first paint, and cleared by the Reset button. settings.json no
 # longer carries these two keys, so there is one source of truth.
+
+# v13.86 FIX FIT-LOCK: ONE STORE, AND THE FILE ALWAYS WINS.
+# The pair is per-user display state, not a run setting, so nothing may reach
+# over a value the user set. Three things used to:
+#
+#   1. block 045's Reset Defaults raised `_fit_reset`, and fit() consumed it on
+#      the very next run and forced 16/100 back over the sliders. `_fit_reset`
+#      is now a SOFT reset: it only lands when this user has no fit.json yet.
+#      The panel's own button raises `_fit_reset_hard`, which always lands.
+#   2. fit() clamped the pair and then saved unconditionally, so a value the
+#      clamp had nudged overwrote the stored one even when the user never
+#      touched anything. The stored pair is re-asserted from the file on every
+#      run BEFORE the clamp, and _fit_save() skips a payload it already holds,
+#      so an untouched value is never rewritten.
+#   3. a foreign write to the session keys anywhere else in the page is undone
+#      in the same run by that re-assert, before a single pixel is painted.
+#
+# The only two things that move a locked pair are the sliders (their on_change
+# stores it) and Reset Display Fit. Persistence is per user_file(), i.e.
+# "<user_hash>_fit.json", so it survives a reload and never crosses users.
 FIT_STATE_NAME = "fit.json"
 
 
@@ -695,12 +725,14 @@ def _fit_path():
         return FIT_STATE_NAME
 
 
-def _fit_save(font=None, scale=None):
+def _fit_save(font=None, scale=None, locked=None):
     """Write this user's Display Fit pair. Never raises, never a bare write.
 
     Called from the sliders' on_change and from fit() when it has just
     normalised a value, so the file always holds the value that reached the CSS.
-    Written only when it actually differs, because fit() runs on every rerun.
+    Written only when it actually differs, because fit() runs on every rerun -
+    and that equality check is what stops an untouched pair being rewritten on
+    every single rerun.
     """
     import json
     import os
@@ -708,7 +740,13 @@ def _fit_save(font=None, scale=None):
         f, s, _z = _fit_values()
     else:
         f, s = font, scale
-    payload = {"font": int(f), "scale": int(s)}
+    if locked is None:
+        try:
+            import streamlit as st
+            locked = bool(st.session_state.get("_fit_locked"))
+        except Exception:
+            locked = True
+    payload = {"font": int(f), "scale": int(s), "locked": bool(locked)}
     path = _fit_path()
     if not path:
         return
@@ -729,22 +767,26 @@ def _fit_save(font=None, scale=None):
 
 
 def _fit_load():
-    """The stored pair as (font, scale), or (None, None). Never raises."""
+    """The stored pair as (font, scale, locked), or (None, None, None).
+
+    Never raises. A file that predates the lock has no "locked" key, which reads
+    as False - the pair is still adopted, it is just not yet marked as set.
+    """
     import json
     import os
     path = _fit_path()
     if not path:
-        return (None, None)
+        return (None, None, None)
     try:
         if not os.path.exists(path):
-            return (None, None)
+            return (None, None, None)
         with open(path, encoding="utf-8") as fh:
             data = json.load(fh)
         if not isinstance(data, dict):
-            return (None, None)
-        return (data.get("font"), data.get("scale"))
+            return (None, None, None)
+        return (data.get("font"), data.get("scale"), bool(data.get("locked")))
     except Exception:
-        return (None, None)
+        return (None, None, None)
 
 
 def _fit_seed():
@@ -780,9 +822,14 @@ def _on_reset_click():
     The button used to write the two keys inside its own `if` branch, by which
     time the slider holding that key was already instantiated this run ->
     StreamlitWidgetAlreadyInstantiatedError, and st.rerun() was never reached.
+
+    v13.86 FIX FIT-LOCK: this is the HARD reset. It raises `_fit_reset_hard`,
+    not the `_fit_reset` that block 045's global Reset Defaults raises, so
+    pressing this always returns the pair to 12 px / 80 % while pressing Reset
+    Defaults leaves whatever the user chose alone.
     """
     import streamlit as st
-    st.session_state["_fit_reset"] = True
+    st.session_state["_fit_reset_hard"] = True
 
 
 def _on_fit_change():
@@ -790,39 +837,65 @@ def _on_fit_change():
 
     Runs before the script body, so the file is already correct when fit()
     paints this run - which is what stops the scale snapping back mid-session.
+    `_fit_just` is the one-run exemption that stops fit()'s file re-assert from
+    undoing the very move that fired this handler.
     """
     import streamlit as st
     ss = st.session_state
+    ss["_fit_just"] = True
+    ss["_fit_locked"] = True
     _fit_save(_fit_read("ui_font_size", FIT_FONT_DEFAULT, FIT_FONT_MIN,
                         FIT_FONT_MAX, int, FIT_FONT_PERCENT_ABOVE),
               _fit_read("ui_content_scale", FIT_SCALE_DEFAULT, FIT_SCALE_MIN,
-                        FIT_SCALE_MAX, int, None, FIT_SCALE_FACTOR_BELOW))
+                        FIT_SCALE_MAX, int, None, FIT_SCALE_FACTOR_BELOW),
+              True)
 
 
 def fit(scope=None):
     """Inject the Display Fit CSS. Call EARLY - before the first widget."""
     import streamlit as st
     ss = st.session_state
-    if ss.pop("_fit_reset", False):
+    hard = bool(ss.pop("_fit_reset_hard", False))
+    soft = bool(ss.pop("_fit_reset", False))
+    just = bool(ss.pop("_fit_just", False))
+    _fit_seed()
+    if hard:
+        # The panel button: always lands, locked or not.
         ss["ui_font_size"] = FIT_FONT_DEFAULT
         ss["ui_content_scale"] = FIT_SCALE_DEFAULT
-        _fit_save(FIT_FONT_DEFAULT, FIT_SCALE_DEFAULT)
-    _fit_seed()
-    # v13.86 FIX FIT-MEM-1: A FRESH SESSION STARTS FROM THE STORED PAIR, BEFORE
-    # the first paint. _fit_seed() has just put the defaults on the keys (it only
-    # seeds when a key is absent, and on a fresh session both are), so the file
-    # has to be consulted here or the first paint is always the default size and
-    # the page visibly jumps when anything later re-fits.
-    if not ss.get("_fit_loaded"):
+        ss["_fit_locked"] = False
         ss["_fit_loaded"] = True
-        _sf, _ss = _fit_load()
-        if _sf is not None:
+        just = True
+        _fit_save(FIT_FONT_DEFAULT, FIT_SCALE_DEFAULT, False)
+    elif not ss.get("_fit_loaded"):
+        # v13.86 FIX FIT-MEM-1: a fresh session starts from the STORED pair,
+        # before the first paint - otherwise the first paint is always the
+        # default size and the page visibly jumps when anything later re-fits.
+        ss["_fit_loaded"] = True
+        _sf, _ss, _sl = _fit_load()
+        if _sf is not None and _ss is not None:
             ss["ui_font_size"] = _sf
-        if _ss is not None:
             ss["ui_content_scale"] = _ss
+            ss["_fit_locked"] = bool(_sl)
+            just = True
+        elif soft:
+            # Block 045's Reset Defaults, and this user has never set the pair.
+            ss["ui_font_size"] = FIT_FONT_DEFAULT
+            ss["ui_content_scale"] = FIT_SCALE_DEFAULT
+            just = True
+    elif not just:
+        # v13.86 FIX FIT-LOCK: every later run puts the FILE back on the keys
+        # before anything is drawn, so a write from anywhere else in the page is
+        # gone before it can paint. A slider move is the only exemption.
+        _sf, _ss, _sl = _fit_load()
+        if _sf is not None and _ss is not None:
+            ss["ui_font_size"] = _sf
+            ss["ui_content_scale"] = _ss
+            ss["_fit_locked"] = bool(_sl)
     # Normalise BEFORE the widgets exist this run. An old factor (1.00) or an
     # old percent font (100) would otherwise sit outside the slider's range and
-    # Streamlit would refuse to draw it.
+    # Streamlit would refuse to draw it. Only a genuinely out-of-range value is
+    # moved here, and it is saved below - that is a repair, not an override.
     ss["ui_font_size"] = _fit_read("ui_font_size", FIT_FONT_DEFAULT,
                                    FIT_FONT_MIN, FIT_FONT_MAX, int,
                                    FIT_FONT_PERCENT_ABOVE)
@@ -831,7 +904,7 @@ def fit(scope=None):
                                        None, FIT_SCALE_FACTOR_BELOW)
 
     font, scale, _zoom = _fit_values()
-    # The clamp may have moved the value; store what actually reached the CSS.
+    # _fit_save() is a no-op when the file already holds this exact pair.
     _fit_save(font, scale)
     ss["_fit_injected_via"] = _fit_apply(fit_css(font, scale))
 
@@ -850,7 +923,9 @@ def fit_panel(scope=None):
         st.caption(
             f"Live: font {ss.get('ui_font_size')}px, scale {ss.get('ui_content_scale')}%. "
             "Scale zooms the page content only, never the sidebar. Both are "
-            "remembered for this passkey."
+            "remembered for this passkey and restored on every reload; nothing "
+            "else on the page moves them. Default is 12 px / 80 %, and both "
+            "sliders still go below it."
         )
         st.button("Reset Display Fit", key="ui_fit_rst_btn", width="stretch",
                   on_click=_on_reset_click)
@@ -863,6 +938,9 @@ def fit_panel(scope=None):
                 "font": font,
                 "scale": scale,
                 "zoom": round(zoom, 4),
+                "locked": bool(ss.get("_fit_locked")),
+                "file": _fit_path(),
+                "stored": _fit_load(),
                 "injected_via": ss.get("_fit_injected_via", "unknown"),
                 "session_state": {
                     "ui_font_size": ss.get("ui_font_size"),
@@ -924,18 +1002,38 @@ def _selftest() -> None:
 
     # ---- Display Fit must work with no Streamlit and no script run ---------
     check("fit_css returns str", lambda: isinstance(fit_css(), str))
-    check("fit_css has font-size", lambda: "font-size: 16px" in fit_css())
-    check("fit_css has zoom", lambda: "zoom: 1.00" in fit_css())
+    check("fit_css has font-size",
+          lambda: f"font-size: {FIT_FONT_DEFAULT}px" in fit_css())
+    check("fit_css has zoom", lambda: "zoom: 0.80" in fit_css())
     check("fit_css honours font override", lambda: "font-size: 20px" in fit_css(20, 1.25))
     check("fit_css honours scale override", lambda: "zoom: 1.25" in fit_css(20, 1.25))
-    check("fit_css clamps high", lambda: "font-size: 22px" in fit_css(99, 9))
-    check("fit_css clamps low", lambda: "font-size: 12px" in fit_css(1, 0))
+    check("fit_css clamps high", lambda: f"font-size: {FIT_FONT_MAX}px" in fit_css(99, 9))
+    check("fit_css clamps low", lambda: f"font-size: {FIT_FONT_MIN}px" in fit_css(1, 0))
     check("fit_css accepts a percent directly", lambda: "zoom: 1.30" in fit_css(16, 130))
     check("fit_css not empty", lambda: len(fit_css()) > 40)
     check("fit_css closes style", lambda: fit_css().rstrip().endswith("</style>"))
     check("fit_css is important", lambda: fit_css().count("!important") >= 2)
+    # v13.86 FIX FIT-LOCK: the caption must stay SMALLER than the body all the
+    # way to the floor, or a 9 px page captions itself in a bigger font.
+    check("caption stays under the body size",
+          lambda: f"font-size: {FIT_FONT_MIN - 2}px" not in fit_css(FIT_FONT_MIN, 80))
+    check("caption has a floor of its own",
+          lambda: "font-size: 8px" in fit_css(FIT_FONT_MIN, 80))
     check("_fit_read defaults headless",
           lambda: _fit_read("no_such_key", 7, 0, 10, int) == 7)
+
+    # ---- the DEFAULT must sit above the FLOOR, or "lower" is unreachable --
+    check("font default is above the font floor", lambda: FIT_FONT_MIN < FIT_FONT_DEFAULT)
+    check("scale default is above the scale floor", lambda: FIT_SCALE_MIN < FIT_SCALE_DEFAULT)
+    check("font default is the screenshot pair", lambda: FIT_FONT_DEFAULT == 12)
+    check("scale default is the screenshot pair", lambda: FIT_SCALE_DEFAULT == 80)
+    check("font floor allows going lower", lambda: FIT_FONT_MIN <= 9)
+    check("scale floor allows going lower", lambda: FIT_SCALE_MIN <= 70)
+
+    # ---- the store ------------------------------------------------------
+    check("fit load is a triple", lambda: len(_fit_load()) == 3)
+    check("fit load is safe with no file",
+          lambda: _fit_load()[0] is None or isinstance(_fit_load()[0], (int, float)))
 
     # ---- a percent OR a factor must land in range, from either direction ----
     check("percent scale is untouched",
@@ -948,7 +1046,8 @@ def _selftest() -> None:
           lambda: _fit_from(1.0, FIT_SCALE_DEFAULT, FIT_SCALE_MIN, FIT_SCALE_MAX,
                             float, None, FIT_SCALE_FACTOR_BELOW) == 100)
     check("percent font converts",
-          lambda: _fit_from(100, FIT_FONT_DEFAULT, FIT_FONT_MIN, FIT_FONT_MAX, int, 40) == 16)
+          lambda: _fit_from(100, FIT_FONT_DEFAULT, FIT_FONT_MIN, FIT_FONT_MAX, int, 40)
+          == FIT_FONT_DEFAULT)
     check("px font is untouched",
           lambda: _fit_from(20, FIT_FONT_DEFAULT, FIT_FONT_MIN, FIT_FONT_MAX, int, 40) == 20)
     check("junk falls back",
