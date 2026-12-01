@@ -4574,12 +4574,15 @@ def instant_help(key_name, description_text, label_text, widget_type="label", **
 _SETTINGS_FILE_NAME = "settings.json"
 _SETTINGS_SCHEMA = 1
 
+# v13.86: ui_font_size / ui_content_scale are owned by fit.json now. They are
+# still in SETTING_DEFAULTS (Reset Defaults must reach them), but they are no
+# longer here - a second store that re-seeds the same pair is a fight, not a
+# memory. The Display Fit panel is the only writer.
+
 # key -> (kind, low, high, choices). A saved value is validated on the way IN, so a
 # value that no longer fits its widget (a narrowed slider, a renamed option) can
 # never raise on the way out.
 _SETTING_KINDS = {
-    "ui_font_size": ("int", 12, 22, None),
-    "ui_content_scale": ("int", 80, 140, None),
     "ui_mode": ("choice", 0, 0, ("Normal Mode", "Fast Mode", "Deep / Aggressive Mode")),
     "ui_protocols": ("subset", 0, 0, tuple(PROTOCOL_OPTIONS)),
     "ui_workers": ("int", 1, 100, None),
@@ -4641,6 +4644,32 @@ _SETTING_KINDS = {
     "bb_action_mode": ("text", 0, 0, None),
     "pool_mode": ("choice", 0, 0, ("all", "us_only", "country", "mix")),
 }
+# v13.86 FIX KW-MEM-2: THE SIX KEYWORD HIT CONTROLS HAD NO PERSISTENCE ENTRY.
+# Only the panel gate survived a reload, and only because it has its own file -
+# so keywords, folder scope, fields, depth and limit were re-seeded to their
+# defaults on every single load. They are ordinary settings: they belong here,
+# they are written by _kw_settings_save() below, and they are re-seeded from
+# disk by _seed_settings_from_disk() like every other key on the page.
+_SETTING_KINDS.update({
+    "bb_kw_run_on": ("bool", 0, 0, None),
+    "bb_kw_run_words": ("text", 0, 0, None),
+    "bb_kw_run_folder": ("text", 0, 0, None),
+    "bb_kw_run_fields": ("text", 0, 0, None),
+    "bb_kw_run_scope": ("text", 0, 0, None),
+    "bb_kw_run_limit": ("int", 0, 5000, None),
+    "bb_kw_panel_show": ("bool", 0, 0, None),
+})
+
+
+def _kw_settings_save():
+    """Persist the Keyword Hits controls the moment one of them moves.
+
+    Called from each widget's on_change, so no Apply Settings is needed and the
+    value is already on disk before the next paint. Scope is stored as text and
+    re-validated by block 087's own seed, so a renamed option can never make a
+    selectbox refuse to draw.
+    """
+    _save_settings_to_disk("keyword settings")
 
 _MISSING = object()
 
@@ -12751,6 +12780,10 @@ def process_accounts(text, previous_valid, progress=None):
 # @@END 086 PROCESS_ACCOUNTS
 
 # @@BLOCK 087 INPUT_UI deps=019,034,035,039,055,082,083,085,086
+# v13.95.7 KW-SETTINGS-1: every keyword control now saves itself. The six run
+# widgets carry on_change=_kw_settings_save, and the panel gate - which already
+# owned a callback - goes through _kw_gate_and_save so both files are written
+# from one on_change instead of one silently replacing the other.
 # v13.95.6 GLOBAL COUNTRY RESOLVER: company identity + related-domain discovery,
 # v13.95.6 FIX BRAVE-1: a Brave 402 is a billing state, not a broken key. The JSON
 # error body is now read so the trace names error.code (CREDIT_EXHAUSTED,
@@ -13565,7 +13598,7 @@ def _gr_collect_proxy_candidates(
 ) -> list:
     candidates = []
     seen = set()
-    target_n = _gr_int_setting(max_candidates or 200, 200, 1, 200)
+    target_n = _gr_int_setting(max_candidates or 200, 200, 1, 1000)
 
     # The pool does not change from request to request inside one batch, so a
     # short-lived cache stops sample_alive_proxy being walked hundreds of times.
@@ -15321,6 +15354,18 @@ def _on_kw_panel_gate():
         pass
 
 
+def _kw_gate_and_save():
+    """The gate keeps its own file AND the shared settings file."""
+    try:
+        _on_kw_panel_gate()
+    except Exception:
+        pass
+    try:
+        _kw_settings_save()
+    except Exception:
+        pass
+
+
 def _kw_rehydrate_hits():
     """Put this user's own newest kw_hits file back on the panel. Never twice.
 
@@ -15409,6 +15454,7 @@ str_lit.session_state["bb_kw_run_fields"] = _kw_fields_saved or list(KW_FIELD_LA
 
 _kw_run_on = str_lit.checkbox("Find keyword hits while the engine runs",
                               key="bb_kw_run_on",
+                              on_change=_kw_settings_save,
                               help="On: every account that comes back VALID gets one "
                                    "read-only pass looking for these words - IMAP, or "
                                    "POP3 when the account's IMAP is what is broken. "
@@ -15419,11 +15465,13 @@ if _kw_run_on:
     _kwr1, _kwr2 = str_lit.columns([0.58, 0.42])
     with _kwr1:
         str_lit.text_input("Keywords (commas separate them)", key="bb_kw_run_words",
+                           on_change=_kw_settings_save,
                            placeholder="invoice, receipt, statement",
                            help="Case-insensitive. A hit records how many times the "
                                 "word occurs in the message.")
     with _kwr2:
         str_lit.selectbox("Folder scope", list(KW_SCOPES), key="bb_kw_run_folder",
+                          on_change=_kw_settings_save,
                           help="Inbox scans INBOX only. All Folders lists every "
                                f"selectable folder on the account and scans each one "
                                f"read-only, up to {KW_FOLDER_CAP} folders - it is "
@@ -15433,15 +15481,18 @@ if _kw_run_on:
     with _kwr3:
         _kw_fields = str_lit.multiselect(
             "Search in", list(KW_FIELD_LABELS), key="bb_kw_run_fields",
+            on_change=_kw_settings_save,
             help="Which parts of a message count as a match. Dropping Body makes the "
                  "pass much cheaper - the body pass is the slow half and is capped at "
                  f"{KW_BODY_SCAN_CAP} messages whatever the window is.")
     with _kwr4:
         str_lit.selectbox("Depth", list(KW_DEPTHS), key="bb_kw_run_scope",
+                          on_change=_kw_settings_save,
                           help="Whole folder scans up to 2000 newest ids per folder; "
                                "Newest N scans only the N below.")
     with _kwr5:
         str_lit.number_input("Messages per folder", 1, 2000, key="bb_kw_run_limit",
+                             on_change=_kw_settings_save,
                              help="Newest N per folder, per account. 100 by default - "
                                   "20 was too shallow to reach ordinary receipts. Each "
                                   "hit's body is written to your own results directory.")
@@ -15465,7 +15516,7 @@ if "bb_kw_panel_show" not in str_lit.session_state:
     str_lit.session_state["bb_kw_panel_show"] = bool(_kw_panel_state_load().get("open"))
 
 str_lit.checkbox("👁 Show the Live Keywords Hit panel", key="bb_kw_panel_show",
-                 on_change=_on_kw_panel_gate,
+                 on_change=_kw_gate_and_save,
                  help="On: the hit panel stays under these controls, survives a "
                       "reload and is re-filled from your own newest kw_hits file. "
                       "Off: it is hidden, and nothing is lost - the Keyword Hits "
@@ -21242,11 +21293,22 @@ if _AI is not None:
 #     kept so the intent stays readable.
 #   * render_kw_panel() returns immediately while the gate in block 087 is off,
 #     so the panel is genuinely hidden instead of being painted off-screen.
+#
+# v13.86 FIX KW-PANEL-3: THE TRACE STOOD IN FOR THE PANEL, AND A RELOAD EMPTIED
+# IT. The function had exactly ONE guard - "no counts, no rows, no trace" - so
+# any state holding a trace and no rows fell straight through to the trace and
+# drew nothing else: the panel read as a log. After a reload it was worse, because
+# the rehydrate restores the BUCKET and not the count table, so counts and rows
+# were both empty and the panel drew NOTHING AT ALL - not even the hit count.
+# There are three states now, they are mutually exclusive, and the trace can no
+# longer stand in for hits. _kw_rehydrate_here() is the panel's own last resort
+# and refills both the bucket and the counts from the newest file.
 _kw_panel = {"head": None, "hits": None, "trace": None}
 
 _KW_ROW_CAP = 0           # 0 = no cap; every row is drawn, the scroller holds them
 _KW_TRACE_CAP = 40        # trace lines drawn at once
 _KW_SNIP = 170            # characters of body shown around a hit
+_KW_HEALED = {"stamp": ""}
 
 
 def _kw_snippet(body, keywords):
@@ -21320,6 +21382,58 @@ def _kw_parse_line(line):
     except Exception:
         pass
     return out
+
+
+def _kw_rehydrate_here():
+    """Refill the panel from this user's newest kw_hits_*.txt. Once per file.
+
+    Block 087 rehydrates at load, but it restores the BUCKET only - the count
+    table the summary is drawn from is not restored, and the cleared-stamp
+    compare can leave the bucket empty while kw_trace survives. The panel was
+    then in the one state nothing guarded: counts=0, rows=0, trace present,
+    which renders as a bare log with no count line above it.
+
+    This is the panel's own last resort. It runs only when both the bucket and
+    the detail ring are empty, it touches one directory, and it never repeats
+    for the same file, so a rerun costs nothing. Everything goes through
+    user_file(), so it can only ever read this user's own hits.
+    """
+    try:
+        _paths = sorted(glob.glob(os.path.join(user_file("mail_results"),
+                                               "kw_hits_*.txt")), reverse=True)
+    except Exception:
+        return False
+    if not _paths:
+        return False
+    _newest = _paths[0]
+    _stamp = os.path.basename(_newest)
+    if _KW_HEALED.get("stamp") == _stamp:
+        return False
+    _KW_HEALED["stamp"] = _stamp
+    try:
+        if os.path.getsize(_newest) <= 0:
+            return False
+    except Exception:
+        pass
+    try:
+        with open(_newest, encoding="utf-8", errors="ignore") as _fh:
+            _lines = [l.rstrip("\n") for l in _fh
+                      if l.strip() and not l.startswith("#")]
+    except Exception:
+        return False
+    if not _lines:
+        return False
+    _counts = {}
+    for _ln in _lines:
+        for _k, _v in (_kw_parse_line(_ln).get("counts") or {}).items():
+            _counts[_k] = int(_counts.get(_k, 0)) + int(_v or 0)
+    try:
+        str_lit.session_state["kw_hits_results"] = _lines[-KW_BUCKET_MAX:]
+        str_lit.session_state["kw_counts"] = _counts
+        str_lit.session_state["_kw_rehydrated_stamp"] = _stamp
+    except Exception:
+        return False
+    return True
 
 
 def _kw_rows():
@@ -21411,6 +21525,19 @@ def render_kw_panel():
     v13.86 FIX KW-PANEL-2: the gate wins, and there is no row cap. With the gate
     off nothing is drawn at all; with it on, EVERY row is drawn inside the
     scroller, so the panel can no longer look finished at sixty hits.
+
+    v13.86 FIX KW-PANEL-3: THREE STATES. This is the fix for "it only shows the
+    trace, and after a refresh it shows nothing".
+
+        counts or rows -> summary, per-keyword table, every row
+        trace only     -> an explicit "Scanning" line, then the trace
+        nothing at all -> the empty caption
+
+    The old single guard let a trace with no rows fall through to the trace and
+    draw nothing else, which is why the panel read as a log - and a reload, which
+    restores the bucket but not the counts, produced no state at all and drew a
+    blank panel with no count. The trace is now only ever the LAST thing, and
+    never the only thing.
     """
     if not str_lit.session_state.get("bb_kw_panel_show"):
         return
@@ -21427,36 +21554,60 @@ def render_kw_panel():
         rows = _kw_rows()
     except Exception:
         counts, trace, rows = {}, [], []
+    if not counts and not rows:
+        # Last resort before calling the panel empty: refill from this user's
+        # newest bucket file and read it again. Once per file.
+        if _kw_rehydrate_here():
+            try:
+                counts = dict(str_lit.session_state.get("kw_counts") or {})
+                trace = list(str_lit.session_state.get("kw_trace") or [])
+                rows = _kw_rows()
+            except Exception:
+                counts, trace, rows = {}, [], []
+
     if not counts and not rows and not trace:
         for _s in heads:
             _s.caption("No keyword scan yet this run. Hits appear here as they "
                        "land, with the account, folder, date, count and headers.")
         return
 
-    _occ = sum(int(v or 0) for v in counts.values()) or sum(r["total"] for r in rows)
-    _kws = counts or {k: 1 for r in rows for k in (r.get("counts") or {})}
-    _line = ("**%d** hit message(s) · **%d** occurrence(s) across **%d** keyword(s)"
-             % (len(rows), _occ, len(_kws)))
-    for _s in heads:
-        _s.markdown(_line)
-    if counts:
-        _top = sorted(counts.items(), key=lambda kv: -int(kv[1] or 0))[:12]
-        _tbl = ("| Keyword | Mails hit |\n|---|---|\n"
-                + "\n".join("| `%s` | %d |" % (html.escape(str(k)), int(v or 0))
-                            for k, v in _top))
+    if counts or rows:
+        _occ = (sum(int(v or 0) for v in counts.values())
+                or sum(r["total"] for r in rows))
+        _kws = counts or {k: 1 for r in rows for k in (r.get("counts") or {})}
+        _line = ("**%d** hit message(s) · **%d** occurrence(s) across **%d** "
+                 "keyword(s)" % (len(rows), _occ, len(_kws)))
         for _s in heads:
-            _s.markdown(_tbl)
+            _s.markdown(_line)
+        if counts:
+            _top = sorted(counts.items(), key=lambda kv: -int(kv[1] or 0))[:12]
+            _tbl = ("| Keyword | Mails hit |\n|---|---|\n"
+                    + "\n".join("| `%s` | %d |" % (html.escape(str(k)), int(v or 0))
+                                for k, v in _top))
+            for _s in heads:
+                _s.markdown(_tbl)
 
-    draw_into = tab_hits if tab_hits is not None else live
-    if draw_into is not None:
-        if rows:
-            draw_into.markdown(
-                "<div style='max-height:420px;overflow-y:auto;overflow-x:hidden;"
-                "max-width:100%'>"
-                + "".join(_kw_hit_html(r) for r in rows) + "</div>",
-                unsafe_allow_html=True)
-        else:
-            draw_into.caption("No hit rows to show.")
+        draw_into = tab_hits if tab_hits is not None else live
+        if draw_into is not None:
+            if rows:
+                draw_into.markdown(
+                    "<div style='max-height:420px;overflow-y:auto;overflow-x:hidden;"
+                    "max-width:100%'>"
+                    + "".join(_kw_hit_html(r) for r in rows) + "</div>",
+                    unsafe_allow_html=True)
+                draw_into.caption("%d hit row(s) - all shown, nothing truncated. "
+                                  "The Keyword Hits bucket and the ZIP carry every "
+                                  "line." % len(rows))
+            else:
+                _n = len(str_lit.session_state.get("kw_hits_results") or [])
+                draw_into.caption(
+                    "%d hit line(s) are stored but none of them could be read as a "
+                    "hit - the count table above is what the bucket does say. The "
+                    "lines themselves are intact in the bucket and in the ZIP." % _n)
+    else:
+        for _s in heads:
+            _s.markdown("**Scanning** - no hit row yet. The trace below is the "
+                        "scan's own log, not a hit list.")
 
     trace_into = tab_trace if tab_trace is not None else live
     if trace_into is not None:
