@@ -1233,8 +1233,12 @@ SETTING_DEFAULTS = {
     # v13.42: the Display Fit pair. Without these, ♻️ Reset Defaults left the
     # font size and content scale at whatever the user last dragged, and they
     # were the only sidebar widgets with no reset target.
-    "ui_font_size": 16,
-    "ui_content_scale": 100,
+    # v13.86 FIX FIT-LOCK: the pair now starts at 12 px / 80 %, which is the
+    # smallest readable pair, and both floors sit BELOW it (9 px / 70 %) so the
+    # user can still go lower. These numbers are only the reset target - the
+    # live value is owned by auth.py's fit.json and nothing here re-seeds it.
+    "ui_font_size": 12,
+    "ui_content_scale": 80,
     "ui_mode": "Normal Mode",
     "ui_protocols": list(PROTOCOL_SELECTION_DEFAULT),
     "ui_workers": WORKERS_NORMAL,
