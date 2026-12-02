@@ -12925,6 +12925,23 @@ def process_accounts(text, previous_valid, progress=None):
 # gate and the trace gate, and are re-seeded on the next load. They are popped in
 # the owner gate like every other keyword leftover, so one user never inherits
 # another's.
+#
+# v13.86 FIX KW-SKIP-PRESET-1: AND THE LIST HAS A SUGGESTED START. The box was
+# blank until the user typed, so the feature looked absent. "Suggested list" adds
+# the noise markers that make a keyword scan useful - bot, telegram, unsubscribe,
+# no-reply and the rest - without overwriting anything already there. It is a
+# starting point, not a policy: every word is editable and removable.
+#
+# v13.86 FIX KW-DIRECT-1: THE SCAN WAS PROXY-ONLY, AND THAT IS WHAT MADE THIRTY
+# ACCOUNTS UNSCANNED. _kw_scan_pure() sampled ONE proxy and then opened every IMAP
+# and POP rung through that one proxy and nothing else. When the sampled node was
+# dead on 993/143/995 - which is the normal state of a cheap rotating pool - the
+# account came back "unscanned" even though the verification for the very same
+# account had just succeeded on DIRECT, and the export says so on every one of
+# them. The proxy is a convenience in the scan, never a requirement: each host is
+# now tried on the proxy and then on DIRECT, and the pop/imap openers take the
+# transport list rather than a single proxy. A dead node costs one attempt, not
+# the account.
 try:
     import mailsearch
 except Exception:
@@ -15340,6 +15357,13 @@ KW_QUEUE_BODY = 4000
 KW_BUCKET_MAX = 5000
 KW_HIT_LIVE = 60
 
+# v13.86 FIX KW-SKIP-PRESET-1: a starting point for the skip list, not a policy.
+# These are the markers that make a keyword scan usable - the machine and
+# marketing mail that carries any word you search for without being a real hit.
+# Every one is editable and removable once it is in the box.
+KW_SKIP_PRESET = ("bot", "telegram", "unsubscribe", "no-reply", "noreply",
+                  "do not reply", "mailer-daemon", "notification", "newsletter")
+
 # v13.86 FIX KW-UNSCANNED-1: THE THREE OUTCOMES, AND THE LIST THAT HOLDS THE THIRD.
 # "unscanned" is a scan that never reached a mailbox; "empty" is a mailbox that
 # opened but held nothing to read. Neither is a verdict about the keywords, so
@@ -15484,6 +15508,22 @@ def _kw_skip_words():
         if len(out) >= KW_SKIP_MAX:
             break
     return out
+
+
+def _kw_skip_preset():
+    """Add the suggested noise markers without overwriting anything already there.
+
+    v13.86 FIX KW-SKIP-PRESET-1: appends only the words that are not already in
+    the box, so pressing it twice is harmless and a list the user has edited is
+    kept. It writes through the same saver as the field itself.
+    """
+    cur = str(str_lit.session_state.get("bb_kw_skip_words") or "").strip()
+    have = set(_kw_skip_words())
+    add = [w for w in KW_SKIP_PRESET if w not in have]
+    if add:
+        str_lit.session_state["bb_kw_skip_words"] = (
+            (cur + ", " if cur else "") + ", ".join(add))
+    _kw_scan_settings_save()
 
 
 def _kw_skip_hit(hit, words):
@@ -15751,6 +15791,11 @@ if _kw_run_on:
                  "is counted as skipped by the list, never as clean, and its body is "
                  f"not written to disk. Up to {KW_SKIP_MAX} words. Empty means "
                  f"nothing is skipped.")
+        str_lit.button("✨ Suggested list", key="bb_kw_skip_preset",
+                       on_click=_kw_skip_preset, width="stretch",
+                       help="Adds the usual noise markers - bot, telegram, "
+                            "unsubscribe, no-reply and the rest - without overwriting "
+                            "what is already in the box. Edit or remove any of them.")
     with _kws2:
         str_lit.selectbox(
             "Scan workers", list(KW_WORKER_MODES), key="bb_kw_worker_mode",
@@ -15815,6 +15860,10 @@ if str_lit.session_state.get("bb_kw_panel_show"):
                           "The setting survives a reload.")
 
 _kw_live = str_lit.empty()
+# v13.86 FIX KW-PANEL-10: the Re-scan button needs a slot of its OWN. Painting it
+# into _kw_live would replace whatever the panel had just drawn there, so it gets
+# a second module slot with the same fallback rule as the head and the trace.
+_kw_live_rescan = str_lit.empty()
 
 KW_TRACE_MAX = 400
 KW_COUNT_MAX = 60
@@ -15975,61 +16024,84 @@ def _kw_folders_for(mail, mode):
     return found, ""
 
 
-def _kw_imap_open(email, password, hosts, proxy, trace, ins):
+def _kw_imap_open(email, password, hosts, proxies, trace, ins):
+    """Open one IMAP session. Every host on every transport, DIRECT last.
+
+    v13.86 FIX KW-DIRECT-1: the scan used to be handed ONE proxy and nothing
+    else, so a single dead node turned every account it touched into "unscanned"
+    even though the verification for the same account had just succeeded DIRECT.
+    The proxy is a convenience here, never a requirement: each host is tried on
+    the proxy and then on DIRECT, and the deadline still stops the whole thing.
+    """
     deadline = time.time() + KW_OPEN_BUDGET
+    tries = []
     for host in [h for h in (hosts or []) if h][:3]:
-        for mode, port in (("ssl", 993), ("starttls", 143)):
-            if time.time() > deadline:
-                trace("WARN", "imap", "open budget spent - giving up on IMAP")
-                return None, "IMAP open budget spent"
-            mail = None
-            try:
-                if mode == "ssl":
-                    mail = ProxyIMAP4SSL(host, port, timeout=KW_CONNECT_TIMEOUT,
-                                         proxy_str=proxy, insecure=ins)
-                else:
-                    mail = ProxyIMAP4(host, port, timeout=KW_CONNECT_TIMEOUT,
-                                      proxy_str=proxy)
-                    mail.starttls(ssl_context=_tls_context(host, verify=not ins))
-                _imap_auth(mail, email, password)
-                trace("INFO", "imap", "logged in on %s:%d" % (host, port))
-                return mail, ""
-            except Exception as e:
-                trace("WARN", "imap", "%s:%d %s" % (host, port, type(e).__name__))
-                if mail is not None:
-                    try:
-                        mail.logout()
-                    except Exception:
-                        pass
+        for p in proxies:
+            tries.append((host, "ssl", 993, p))
+    for host in [h for h in (hosts or []) if h][:2]:
+        for p in proxies:
+            tries.append((host, "starttls", 143, p))
+    for host, mode, port, p in tries:
+        if time.time() > deadline:
+            trace("WARN", "imap", "open budget spent - giving up on IMAP")
+            return None, "IMAP open budget spent"
+        tag = "direct" if not p else "proxy"
+        mail = None
+        try:
+            if mode == "ssl":
+                mail = ProxyIMAP4SSL(host, port, timeout=KW_CONNECT_TIMEOUT,
+                                     proxy_str=p, insecure=ins)
+            else:
+                mail = ProxyIMAP4(host, port, timeout=KW_CONNECT_TIMEOUT,
+                                  proxy_str=p)
+                mail.starttls(ssl_context=_tls_context(host, verify=not ins))
+            _imap_auth(mail, email, password)
+            trace("INFO", "imap", "logged in on %s:%d (%s)" % (host, port, tag))
+            return mail, ""
+        except Exception as e:
+            trace("WARN", "imap", "%s:%d %s %s" % (host, port, tag,
+                                                   type(e).__name__))
+            if mail is not None:
+                try:
+                    mail.logout()
+                except Exception:
+                    pass
     return None, "no IMAP host accepted the login"
 
 
-def _kw_pop_open(email, password, hosts, proxy, trace, ins):
+def _kw_pop_open(email, password, hosts, proxies, trace, ins):
+    """Open one POP3 session. Same rule: the proxy first, then DIRECT.
+
+    v13.86 FIX KW-DIRECT-1: a proxy that cannot carry 995 used to end the scan.
+    Now the direct rung still gets its turn.
+    """
     deadline = time.time() + KW_POP_BUDGET
     for host in [h for h in (hosts or []) if h][:2]:
-        if time.time() > deadline:
-            trace("WARN", "pop", "open budget spent - giving up on POP3")
-            return None, "POP3 open budget spent"
-        mail = None
-        try:
-            mail = ProxyPOP3SSL(host, 995, timeout=KW_CONNECT_TIMEOUT,
-                                proxy_str=proxy, insecure=ins)
-            if not pop3_ok(mail.getwelcome()):
-                raise RuntimeError("POP3 invalid welcome banner")
-            if not pop3_ok(mail.user(email.strip())):
-                raise RuntimeError("POP3 user rejected")
-            if not pop3_ok(mail.pass_(password.strip())):
-                raise RuntimeError("POP3 password rejected")
-            trace("INFO", "pop", "logged in on %s:995" % host)
-            return mail, ""
-        except Exception as e:
-            trace("WARN", "pop", "%s:995 %s: %s"
-                  % (host, type(e).__name__, str(e)[:90]))
-            if mail is not None:
-                try:
-                    mail.quit()
-                except Exception:
-                    pass
+        for p in proxies:
+            if time.time() > deadline:
+                trace("WARN", "pop", "open budget spent - giving up on POP3")
+                return None, "POP3 open budget spent"
+            tag = "direct" if not p else "proxy"
+            mail = None
+            try:
+                mail = ProxyPOP3SSL(host, 995, timeout=KW_CONNECT_TIMEOUT,
+                                    proxy_str=p, insecure=ins)
+                if not pop3_ok(mail.getwelcome()):
+                    raise RuntimeError("POP3 invalid welcome banner")
+                if not pop3_ok(mail.user(email.strip())):
+                    raise RuntimeError("POP3 user rejected")
+                if not pop3_ok(mail.pass_(password.strip())):
+                    raise RuntimeError("POP3 password rejected")
+                trace("INFO", "pop", "logged in on %s:995 (%s)" % (host, tag))
+                return mail, ""
+            except Exception as e:
+                trace("WARN", "pop", "%s:995 %s %s: %s"
+                      % (host, tag, type(e).__name__, str(e)[:80]))
+                if mail is not None:
+                    try:
+                        mail.quit()
+                    except Exception:
+                        pass
     return None, "no POP3 host accepted the login"
 
 
@@ -16166,27 +16238,35 @@ def _kw_scan_pure(combo, cfg, out):
     trace("INFO", "hosts", "IMAP %s | POP3 %s"
           % (",".join(imap_hosts[:3]) or "-", ",".join(pop_hosts[:2]) or "-"))
 
-    px = None
+    # v13.86 FIX KW-DIRECT-1: the transport list, not a single proxy. The proxy
+    # is tried first and DIRECT is always appended, so a dead node costs one
+    # attempt instead of the account.
+    proxies = []
     if cfg.get("use_proxy"):
         try:
-            px = sample_alive_proxy(domain=email.split("@")[-1])
+            _px1 = sample_alive_proxy(domain=email.split("@")[-1])
         except Exception:
-            px = None
-    trace("INFO", "proxy", px_tag(px) if px else "direct")
+            _px1 = None
+        if _px1:
+            proxies.append(_px1)
+    proxies.append(None)
+    trace("INFO", "proxy", " -> ".join(px_tag(p) if p else "direct" for p in proxies))
 
     mail = None
     folders = [KW_FOLDER_INBOX]
     proto = "imap"
     try:
         if imap_hosts:
-            mail, note = _kw_imap_open(email, password, imap_hosts, px, trace, ins)
+            mail, note = _kw_imap_open(email, password, imap_hosts, proxies,
+                                       trace, ins)
         else:
             note = "no IMAP host discovered"
             trace("WARN", "imap", note)
         if mail is None:
             trace("INFO", "fallback", "IMAP unavailable (%s) -> trying POP3" % note)
             if pop_hosts:
-                mail, note = _kw_pop_open(email, password, pop_hosts, px, trace, ins)
+                mail, note = _kw_pop_open(email, password, pop_hosts, proxies,
+                                          trace, ins)
                 proto = "pop"
             else:
                 trace("WARN", "pop", "no POP3 host discovered either")
@@ -21888,15 +21968,15 @@ if _AI is not None:
 #     nothing doubles.
 #
 # v13.86 FIX KW-SCAN-TAIL-1: THE SCANS OUTLIVE THE RUN, AND NOTHING COLLECTED THEM.
-# kw_scan_submit() only refuses at KW_SCAN_QUEUE_MAX (300) in flight, so every
-# VALID account is accepted; but the pool is three workers and one scan takes
+# kw_scan_submit() only refuses at KW_SCAN_QUEUE_MAX in flight, so every VALID
+# account is accepted; but the pool is a handful of workers and one scan takes
 # 13-30s, so a two-minute run finishes with the queue still full. kw_drain() was
-# called on the run thread per account and once more in block 106's finally for
-# 25s - then never again. _kw_pool is a MODULE pool that is never shut down, so
-# the workers kept scanning, appended each finished result to _kw_done[scope],
-# and nothing ever called _kw_apply on them. A 131-account run scanned 15 and
-# discarded the rest of the work. This block now drains on EVERY load while no
-# run is active, which is the only cadence left after the loop is gone: a reload
+# called on the run thread per account and once more in block 106's finally -
+# then never again. _kw_pool is a MODULE pool that is never shut down, so the
+# workers kept scanning, appended each finished result to _kw_done[scope], and
+# nothing ever called _kw_apply on them. A run scanned 15 accounts and discarded
+# the rest of the work. This block now drains on EVERY load while no run is
+# active, which is the only cadence left after the loop is gone: a reload
 # collects everything that landed. The in-flight count is drawn in the summary so
 # the outstanding scans are visible while they run instead of silent.
 #
@@ -21905,6 +21985,15 @@ if _AI is not None:
 # with the run exactly like the other counters, and it is drawn in the summary so
 # the list's work is visible rather than invisible. A skipped mail is not a hit
 # and it is not clean - it is its own figure.
+#
+# v13.86 FIX KW-PANEL-10: THE RE-SCAN BUTTON IS PART OF THE PANEL NOW. It used to
+# be drawn in this block, which runs BEFORE the run loop - so at paint time
+# kw_unscanned_n was still 0, the button did not exist during the run, and it only
+# appeared on the next page load, which is why it showed up on a refresh and
+# nowhere else. It is painted by render_kw_panel() instead, which block 106 calls
+# after every drain, so it appears the moment the first account is unscanned and
+# disappears when the last one opens. It has its own slot (_kw_panel["rescan"],
+# falling back to _kw_live_rescan) so it can never overwrite the hits.
 #
 # v13.86 FIX KW-13: A RELOAD REBUILT NOTHING. A refresh never sets
 # start_engine_btn, and block 106 is the body of the try INSIDE the branch below,
@@ -21915,7 +22004,7 @@ if _AI is not None:
 # closes (it does not close until well past block 106). It rebuilds the two tabs
 # from what is already restored and starts nothing - no pool work, no executor,
 # no verdict.
-_kw_panel = {"head": None, "trace": None}
+_kw_panel = {"head": None, "trace": None, "rescan": None}
 
 _KW_ROW_CAP = 0           # 0 = no cap; every row is drawn, the scroller holds them
 _KW_TRACE_CAP = 0         # 0 = no cap; every trace line is drawn, the scroller holds it
@@ -22434,7 +22523,9 @@ def _kw_hits_html(rows, counts):
             "rgba(245,158,11,.09);padding:6px 9px;border-radius:6px;"
             "margin:0 0 8px 0;font-size:11.5px'>"
             "<b>Never opened - these are NOT zero hits.</b> The mailbox could not "
-            "be reached, so nothing was read for them.<div style="
+            "be reached, so nothing was read for them. Press <b>Re-scan</b> below to "
+            "queue exactly these again, or re-run those combos with Proxy Mode "
+            "Engine = off (DIRECT).<div style="
             "'font-family:ui-monospace,monospace;white-space:pre-wrap;"
             "word-break:break-word;overflow-wrap:anywhere;margin-top:4px'>"
             + html.escape("\n".join(_shown))
@@ -22511,6 +22602,10 @@ def _kw_rescan_unscanned():
     and does not clear the other queued results. The list is left alone - an
     account drops off when _kw_note_outcome() sees it finally open, so a retry
     that fails again simply stays on it.
+
+    v13.86 FIX KW-DIRECT-1: and a retry now has somewhere to go - the scan falls
+    back to DIRECT, so re-running these is not the same proxy wall again. The
+    message says so, and says the scans are running.
     """
     try:
         pending = list(str_lit.session_state.get("kw_unscanned") or [])
@@ -22531,7 +22626,9 @@ def _kw_rescan_unscanned():
     str_lit.session_state["_kw_rescan_flash"] = (
         "success" if sent else "warning",
         (f"Re-queued **{sent}** unscanned account(s) for the scan only - no "
-         f"re-check, no new verdict." if sent else
+         f"re-check, no new verdict. They are running now and each one tries the "
+         f"proxy and then DIRECT; the panel updates as they finish and an account "
+         f"drops off this list the moment it opens." if sent else
          "The scan queue is full - nothing re-queued. Try again in a moment."))
 
 def render_kw_panel():
@@ -22586,6 +22683,11 @@ def render_kw_panel():
 
     v13.86 FIX KW-SCAN-TAIL-1: a panel holding ONLY still-running scans now counts
     as content, so it is drawn rather than falling through to the empty caption.
+
+    v13.86 FIX KW-PANEL-10: THE RE-SCAN BUTTON IS PAINTED HERE, and only while
+    something is unscanned. This function is called by block 106 after every
+    drain, so the button exists during the run instead of appearing on the next
+    load. It paints into its own slot and never into the hits.
     """
     if not str_lit.session_state.get("bb_kw_panel_show"):
         return
@@ -22594,6 +22696,7 @@ def render_kw_panel():
     _tr_el = _kw_panel.get("trace")
     row_target = _head if _head is not None else live
     trace_target = _tr_el if _tr_el is not None else live
+    btn_target = _kw_panel.get("rescan") or globals().get("_kw_live_rescan")
     if row_target is None:
         return
     try:
@@ -22638,6 +22741,15 @@ def render_kw_panel():
         row_target.markdown("**Scanning** - no hit row yet. The trace below is the "
                             "scan's own log, not a hit list.")
 
+    if unsc_n and btn_target is not None:
+        btn_target.button(
+            f"↻ Re-scan {unsc_n} unscanned", width="stretch",
+            on_click=_kw_rescan_unscanned,
+            help="Re-queues exactly the accounts that could not be opened, for the "
+                 "scan only. No re-check and no new verdict - the account keeps the "
+                 "verdict it already has. Each retry tries the proxy and then DIRECT, "
+                 "and an account drops off the list the moment it finally opens.")
+
     if not str_lit.session_state.get("bb_kw_trace_show", True):
         return
     if trace:
@@ -22646,12 +22758,13 @@ def render_kw_panel():
         trace_target.caption("No scan trace yet.")
 
 # v13.86 FIX KW-SCAN-TAIL-1: COLLECT WHAT THE RUN COULD NOT WAIT FOR. The scan
-# pool is three workers against scans that take 13-30s, so a run of any size ends
-# with the queue still full; block 106 drains during the run and for a bounded
-# tail, and this is the only cadence left afterwards. kw_drain() applies every
-# finished result and repaints itself, so the explicit call below just paints the
-# (now current) state. Skipped while a run is live, where block 106 owns the
-# drain. Guarded, because a session that never scanned has nothing to drain.
+# pool is a handful of workers against scans that take 13-30s, so a run of any
+# size ends with the queue still full; block 106 drains during the run and for a
+# bounded tail, and this is the only cadence left afterwards. kw_drain() applies
+# every finished result and repaints itself, so the explicit call below just
+# paints the (now current) state. Skipped while a run is live, where block 106
+# owns the drain. Guarded, because a session that never scanned has nothing to
+# drain.
 if not STATE.get("run_active"):
     try:
         kw_drain()
@@ -22664,30 +22777,9 @@ if not STATE.get("run_active"):
 # exist yet either. Block 106 repaints as hits land.
 render_kw_panel()
 
-# v13.86 FIX KW-UNSCANNED-2: THE RE-SCAN BUTTON. It cannot live in the html block
-# (an html block raises no Streamlit event), so it sits directly under the panel,
-# beside the run controls, and only while something is actually unscanned. It
-# calls _kw_rescan_unscanned() above and reports through the same flash channel
-# the keyword controls already use.
 _kw_rescan_flash = str_lit.session_state.pop("_kw_rescan_flash", None)
 if _kw_rescan_flash:
     getattr(str_lit, _kw_rescan_flash[0], str_lit.info)(_kw_rescan_flash[1])
-if str_lit.session_state.get("bb_kw_panel_show") and int(
-        str_lit.session_state.get("kw_unscanned_n") or 0) > 0:
-    _kwu1, _kwu2 = str_lit.columns([0.42, 0.58])
-    with _kwu1:
-        str_lit.button(
-            f"↻ Re-scan {int(str_lit.session_state.get('kw_unscanned_n') or 0)} "
-            f"unscanned",
-            width="stretch", on_click=_kw_rescan_unscanned,
-            help="Re-queues exactly the accounts that could not be opened, for the "
-                 "scan only. No re-check and no new verdict - the account keeps the "
-                 "verdict it already has. An account drops off the list the moment "
-                 "it finally opens.")
-    with _kwu2:
-        str_lit.caption(
-            "Unscanned accounts are NOT zero hits. Re-scan them, or re-run those "
-            "combos in the engine with Proxy Mode Engine = off (DIRECT).")
 
 class _NullUI:
     def progress(self, *a, **k):
@@ -22736,7 +22828,7 @@ if stop_engine_btn and STATE.get("run_active"):
 # so on a reload neither the tabs nor their slots were ever created and the Live
 # Trace tab and the report tab simply vanished. This arm is `if not
 # start_engine_btn:` and it sits immediately BEFORE the branch, which makes it
-# mutually exclusive with a press without having to know where the branch closes
+# mutually exclusive with a press without needing to know where the branch closes
 # - and it does not close until well past block 106. It rebuilds the two missing
 # tabs from what the first paint already restored and starts nothing: no pool
 # work, no executor, no verdict.
@@ -22811,8 +22903,10 @@ if not start_engine_btn and (str_lit.session_state.get("kw_hits_results")
             "listed as UNSCANNED above the rows - they are not zero hits.")
         _kw_panel["head"] = str_lit.empty()
         _kw_panel["trace"] = str_lit.empty()
+        _kw_panel["rescan"] = str_lit.empty()
     try:
         _kw_live.empty()
+        _kw_live_rescan.empty()
     except Exception:
         pass
     render_kw_panel()
@@ -23088,6 +23182,9 @@ if start_engine_btn:
             # block into all three, so the summary line and every row appeared three
             # times down the tab. One head (the hits) and one trace is the whole set
             # now, and render_kw_panel() fills exactly one of them per group.
+            #
+            # v13.86 FIX KW-PANEL-10: and a third for the Re-scan button, which used
+            # to live in this block and therefore only appeared after a reload.
             str_lit.caption(
                 "Every keyword hit as it lands: the account, the folder, the email "
                 "date, how many times the keyword hit, the headers and a window of "
@@ -23097,11 +23194,13 @@ if start_engine_btn:
                 "listed as UNSCANNED above the rows - they are not zero hits.")
             _kw_panel["head"] = str_lit.empty()
             _kw_panel["trace"] = str_lit.empty()
+            _kw_panel["rescan"] = str_lit.empty()
         # v13.86 FIX KW-PANEL-9: the copy under the controls is blanked now the tab
         # exists - the module-level first paint already drew the whole panel there,
         # so without this the panel would sit on the page twice during a run.
         try:
             _kw_live.empty()
+            _kw_live_rescan.empty()
         except Exception:
             pass
         # First paint inside the tab, so it is populated before the first account
