@@ -22725,6 +22725,18 @@ if start_engine_btn:
 # @@END 105 RUN_TRIGGER_UI
 
 # @@BLOCK 106 RUN_LOOP deps=009,014,083,105
+        _kw_panel["trace"] = str_lit.empty()
+        # v13.86 FIX KW-PANEL-9: the copy under the controls is blanked now the tab
+        # exists - the module-level first paint already drew the whole panel there,
+        # so without this the panel would sit on the page twice during a run.
+        try:
+            _kw_live.empty()
+        except Exception:
+            pass
+        # First paint inside the tab, so it is populated before the first account
+        # is dispatched rather than after it.
+        render_kw_panel()
+
         detected_stop_reason = "Interrupted / Stopped before completion"
         run_interrupted = False
         _orig_deadline = CFG.get("ACCOUNT_DEADLINE")
