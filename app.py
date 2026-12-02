@@ -21863,6 +21863,56 @@ if _AI is not None:
 # drains, then sets kw_scan_settled and repaints; this block shows "still
 # scanning" only while the run is live and "queued" once it is settled, and the
 # footer note says which of the two it is.
+#
+# v13.86 FIX KW-PLAIN-1: THE SCAN LADDER HAD NO PLAINTEXT RUNG, AND THAT IS WHY
+# ACCOUNTS SAT UNSCANNED FOR EVER. Block 087's _kw_imap_open() builds exactly two
+# kinds of attempt - SSL on 993 and STARTTLS on 143 - and _kw_pop_open() only ever
+# tries SSL on 995. A cPanel/Plesk provider that answers "TLS not supported by
+# server" on 143 and refuses 993 outright is therefore UNREACHABLE by the scan,
+# even though the verifier opened the very same mailbox a moment earlier on 143
+# PLAIN and returned VALID. The CSV shows it: zi569148@jiujiuwy.com was verified
+# VALID on imap.jiujiuwy.com:143 PLAIN, and its scan then walked 993 direct, 993
+# proxy, 143 direct abort, 143 proxy abort, POP, and gave up with
+# "could not be opened over IMAP or POP3". Because the ladder is what failed, a
+# re-scan re-ran the same ladder and failed identically - which is the whole of
+# the "Re-scan does nothing" report. Two rungs are added here, IMAP PLAIN 143 and
+# POP3 STARTTLS/PLAIN 110, on their own small budget, and 087 is left untouched:
+# this block runs before any scan can be submitted, so the names it rebinds are
+# the ones _kw_scan_pure() will resolve.
+#
+# v13.86 FIX KW-PROVEN-1: AND THE SCAN USES THE ENDPOINT THE VERDICT PROVED. The
+# scan re-derived hosts from get_servers() and started at the top of the ladder
+# every time, so the winning host:port:transport the verification had just used
+# was thrown away and paid for again - up to 96s of dead timeouts per account
+# (KW_CONNECT_TIMEOUT 8 x 3 hosts x 2 modes x 2 transports) behind a three-worker
+# pool, which is the slowness. Block 106 records the winning endpoint from the
+# verdict detail into kw_proven; the opener tries exactly that, once, direct,
+# before anything else. KW_CONNECT_TIMEOUT drops to 6 because the rungs that are
+# left are the genuinely dead ones.
+#
+# v13.86 FIX KW-RESCAN-2: AND A RE-SCAN IS DRIVEN, NOT JUST QUEUED. The callback
+# only submitted and set a flash, then returned - and the page then sat still,
+# because after a run nothing reruns and nothing calls kw_drain(), so the finished
+# scans were never applied and never drawn. It now leaves a deadline in the
+# session and this block drains and repaints on a half-second cadence until the
+# queue empties or the deadline passes, which is the same mechanism the run loop
+# uses. The button is disabled and reads "Re-scanning N" while that is live, and
+# it is allowed to repaint through the KW-BTNKEY-1 guard (same slot, same fixed
+# key, so still one widget).
+#
+# v13.86 FIX KW-RESCAN-3: AND THE LIST SHRINKS AS THEY GO. kw_scan_resubmit() is
+# called first and the account is dropped from kw_unscanned only for the submits
+# that succeeded, so the strip visibly empties instead of sitting on the same
+# count; a retry that fails again is put straight back by _kw_note_outcome(), so
+# nothing is ever lost from the list. The flash reports the number actually
+# queued, not the number asked for.
+#
+# v13.86 FIX KW-START-1: THE RUN NO LONGER STALLS ON A COLD POOL. Start waited up
+# to 20s on a foreign probe and then ran a SYNCHRONOUS refresh_alive_pool() with a
+# 45s budget behind a spinner - up to 65s of dead time before the first account
+# was dispatched, which reads as "the check is slow" before it has begun. The
+# foreign-probe wait is 5s and the refresh budget 20s, and the run starts anyway
+# on whatever the pool holds (accounts fall through to DIRECT on their own).
 _kw_panel = {"head": None, "trace": None, "rescan": None}
 # KW-BTNKEY-1: which surfaces have already been given their Re-scan button this
 # run. Module level, so it resets with every script run - which is exactly the
@@ -21873,6 +21923,13 @@ _KW_ROW_CAP = 0           # 0 = no cap; every row is drawn, the scroller holds t
 _KW_TRACE_CAP = 0         # 0 = no cap; every trace line is drawn, the scroller holds it
 _KW_SNIP = 170            # characters of body shown around a hit
 _KW_HEALED = {"stamp": ""}
+# KW-PLAIN-1: 8 -> 6. Every rung that is left is a genuinely dead one, so a
+# shorter socket timeout costs nothing on a host that answers and saves two
+# seconds each time it does not. KW-PLAIN-1's rungs get their own budget below.
+KW_CONNECT_TIMEOUT = 6
+_KW_PLAIN_BUDGET = 12.0   # the plaintext rungs, bounded on their own
+_KW_PROVEN_MAX = 2000     # proven endpoints kept, oldest dropped
+_KW_RESCAN_MAX = 180.0    # how long a re-scan may drive the panel
 
 # ---- v13.86 FIX KW-LIVE-1: the panel's own live mirror, per user -------------
 KW_LIVE_STATE_NAME = "kw_live_state.json"
@@ -22401,8 +22458,9 @@ def _kw_hits_html(rows, counts):
             "margin:0 0 8px 0;font-size:11.5px'>"
             "<b>Never opened - these are NOT zero hits.</b> The mailbox could not "
             "be reached, so nothing was read for them. Press <b>Re-scan</b> below to "
-            "queue exactly these again - the scan tries DIRECT first and only falls "
-            "back to the proxy, so a retry is not the same wall again.<div style="
+            "queue exactly these again - the retry opens the endpoint that already "
+            "worked for the verdict, then 143/110 plaintext, so it is not the same "
+            "wall again.<div style="
             "'font-family:ui-monospace,monospace;white-space:pre-wrap;"
             "word-break:break-word;overflow-wrap:anywhere;margin-top:4px'>"
             + html.escape("\n".join(_shown))
@@ -22483,6 +22541,244 @@ def _kw_trace_html(trace):
             "<div style='font-size:11px;opacity:.72;margin-top:4px'>"
             "scan trace &middot; " + str(len(_tr)) + " line(s) - all shown</div>")
 
+# ---- v13.86 FIX KW-PLAIN-1 / KW-PROVEN-1: THE TRANSPORT LADDER ---------------
+# Block 087's openers are kept as the BASE and called by name, so nothing in 087
+# has to change and nothing here duplicates their body. The names are captured
+# first, because the wrapper is installed under the original name afterwards and
+# would otherwise resolve to itself.
+_kw_imap_open_base = _kw_imap_open
+_kw_pop_open_base = _kw_pop_open
+
+def _kw_proven_get(email):
+    """The endpoint this account's verdict was won on, or None.
+
+    v13.86 FIX KW-PROVEN-1: written by _kw_note_proven() from the verdict detail
+    in block 106. Read defensively - a session that never recorded one, or a
+    detail in a shape this cannot parse, simply yields None and the opener falls
+    back to the base ladder.
+    """
+    try:
+        _m = str_lit.session_state.get("kw_proven") or {}
+        _p = _m.get(str(email or "").strip().lower())
+        if isinstance(_p, dict) and _p.get("host"):
+            _port = int(_p.get("port") or 0)
+            if _port:
+                return {"host": str(_p["host"]), "port": _port,
+                        "proto": str(_p.get("proto") or "imap"),
+                        "mode": str(_p.get("mode") or "plain")}
+    except Exception:
+        pass
+    return None
+
+def _kw_note_proven(combo, detail):
+    """Record the host:port:transport a verdict was actually won on.
+
+    v13.86 FIX KW-PROVEN-1: THE SCAN USED TO THROW THIS AWAY. It re-derived the
+    hosts from get_servers() and started at the top of the ladder, so the winning
+    endpoint the verification had just used - often after eight dead rungs - was
+    paid for a second time by the scan. The detail string carries it as
+    "Host: <host> | Port: <port>" plus a STARTTLS marker when that was the rung.
+    The protocol and the mode are read from the PORT, which is the only part that
+    cannot be ambiguous, and an unparseable detail records nothing.
+
+    Keyed by the email, oldest dropped past _KW_PROVEN_MAX, reset with the run.
+    """
+    txt = str(detail or "")
+    if not txt:
+        return
+    try:
+        _h = re.search(r"Host:\s*([A-Za-z0-9._-]+)", txt)
+        _p = re.search(r"Port:\s*(\d{1,5})", txt)
+    except Exception:
+        return
+    if not _h or not _p:
+        return
+    try:
+        _port = int(_p.group(1))
+    except Exception:
+        return
+    if _port in (143, 993):
+        _proto = "imap"
+    elif _port in (110, 995):
+        _proto = "pop"
+    else:
+        return
+    if _port in (993, 995):
+        _mode = "ssl"
+    elif "starttls" in txt.lower():
+        _mode = "starttls"
+    else:
+        _mode = "plain"
+    _key = str(combo).split(":", 1)[0].strip().lower()
+    if not _key:
+        return
+    try:
+        _m = dict(str_lit.session_state.get("kw_proven") or {})
+    except Exception:
+        _m = {}
+    _m[_key] = {"host": _h.group(1), "port": _port, "proto": _proto,
+                "mode": _mode}
+    if len(_m) > _KW_PROVEN_MAX:
+        for _k in list(_m)[:len(_m) - _KW_PROVEN_MAX]:
+            _m.pop(_k, None)
+    try:
+        str_lit.session_state["kw_proven"] = _m
+    except Exception:
+        pass
+
+def _kw_imap_open_proven(email, password, hosts, proxies, trace, ins):
+    """The verdict's own endpoint, then the base ladder, then plaintext 143.
+
+    v13.86 FIX KW-PROVEN-1: the proven endpoint is tried FIRST and once, direct,
+    on the exact port and mode the verdict used. A host that just authenticated
+    this mailbox is the shortest path there is; paying the ladder again before it
+    was the whole of the slowness.
+
+    v13.86 FIX KW-PLAIN-1: and the base ladder is no longer the end of the road.
+    It only knows SSL 993 and STARTTLS 143, so a provider that answers "TLS not
+    supported by server" on 143 and refuses 993 is unreachable by it - and that
+    is exactly the provider shape in the report, where the verifier had already
+    logged in on 143 PLAIN. The plaintext rung runs after the base ladder, on its
+    own budget, so a host that genuinely wants TLS is still tried on TLS first
+    and only a host that has run out of TLS answers reaches it.
+
+    Same six-argument signature as the base, because block 087's _kw_scan_pure()
+    calls it that way and 087 is not being touched.
+    """
+    _prov = _kw_proven_get(email)
+    if _prov and _prov.get("proto") == "imap":
+        _host, _port = _prov["host"], int(_prov["port"])
+        _mail = None
+        try:
+            if _prov.get("mode") == "ssl":
+                _mail = ProxyIMAP4SSL(_host, _port, timeout=KW_CONNECT_TIMEOUT,
+                                      insecure=ins)
+            elif _prov.get("mode") == "starttls":
+                _mail = ProxyIMAP4(_host, _port, timeout=KW_CONNECT_TIMEOUT)
+                _mail.starttls(ssl_context=_tls_context(_host, verify=not ins))
+            else:
+                _mail = ProxyIMAP4(_host, _port, timeout=KW_CONNECT_TIMEOUT)
+            _imap_auth(_mail, email, password)
+            trace("INFO", "imap", "logged in on %s:%d (proven, direct)"
+                  % (_host, _port))
+            return _mail, ""
+        except Exception as e:
+            trace("WARN", "imap", "%s:%d proven %s"
+                  % (_host, _port, type(e).__name__))
+            if _mail is not None:
+                try:
+                    _mail.logout()
+                except Exception:
+                    pass
+
+    _mail, _note = _kw_imap_open_base(email, password, hosts, proxies, trace, ins)
+    if _mail is not None:
+        return _mail, _note
+
+    _deadline = time.time() + _KW_PLAIN_BUDGET
+    for _host in [h for h in (hosts or []) if h][:3]:
+        for _p in (proxies or [None]):
+            if time.time() > _deadline:
+                trace("WARN", "imap", "plaintext budget spent - giving up on IMAP")
+                return None, "no IMAP host accepted the login"
+            _tag = "direct" if not _p else "proxy"
+            _mail = None
+            try:
+                _mail = ProxyIMAP4(_host, 143, timeout=KW_CONNECT_TIMEOUT,
+                                   proxy_str=_p)
+                _imap_auth(_mail, email, password)
+                trace("INFO", "imap", "logged in on %s:143 plaintext (%s)"
+                      % (_host, _tag))
+                return _mail, ""
+            except Exception as e:
+                trace("WARN", "imap", "%s:143 plain %s %s"
+                      % (_host, _tag, type(e).__name__))
+                if _mail is not None:
+                    try:
+                        _mail.logout()
+                    except Exception:
+                        pass
+    return None, "no IMAP host accepted the login"
+
+def _kw_pop_open_proven(email, password, hosts, proxies, trace, ins):
+    """The verdict's own POP endpoint, then the base ladder, then 110.
+
+    v13.86 FIX KW-PROVEN-1: same rule as IMAP - the endpoint that just worked is
+    tried first and once.
+
+    v13.86 FIX KW-PLAIN-1: and 110 gets a turn at all. The base opener only ever
+    builds 995, so a POP3 service on the plain port could not be reached by the
+    scan even when the verifier had just used it.
+    """
+    _prov = _kw_proven_get(email)
+    if _prov and _prov.get("proto") == "pop":
+        _host, _port = _prov["host"], int(_prov["port"])
+        _mail = None
+        try:
+            if _prov.get("mode") == "starttls":
+                _mail = ProxyPOP3(_host, _port, timeout=KW_CONNECT_TIMEOUT)
+                _mail.stls(context=_tls_context(_host, verify=not ins))
+            else:
+                _mail = ProxyPOP3SSL(_host, _port, timeout=KW_CONNECT_TIMEOUT,
+                                     insecure=ins)
+            if not pop3_ok(_mail.getwelcome()):
+                raise RuntimeError("POP3 invalid welcome banner")
+            if not pop3_ok(_mail.user(email.strip())):
+                raise RuntimeError("POP3 user rejected")
+            if not pop3_ok(_mail.pass_(password.strip())):
+                raise RuntimeError("POP3 password rejected")
+            trace("INFO", "pop", "logged in on %s:%d (proven, direct)"
+                  % (_host, _port))
+            return _mail, ""
+        except Exception as e:
+            trace("WARN", "pop", "%s:%d proven %s"
+                  % (_host, _port, type(e).__name__))
+            if _mail is not None:
+                try:
+                    _mail.quit()
+                except Exception:
+                    pass
+
+    _mail, _note = _kw_pop_open_base(email, password, hosts, proxies, trace, ins)
+    if _mail is not None:
+        return _mail, _note
+
+    _deadline = time.time() + _KW_PLAIN_BUDGET
+    for _host in [h for h in (hosts or []) if h][:2]:
+        for _p in (proxies or [None]):
+            if time.time() > _deadline:
+                trace("WARN", "pop", "plaintext budget spent - giving up on POP3")
+                return None, "no POP3 host accepted the login"
+            _tag = "direct" if not _p else "proxy"
+            _mail = None
+            try:
+                _mail = ProxyPOP3(_host, 110, timeout=KW_CONNECT_TIMEOUT,
+                                  proxy_str=_p)
+                if not pop3_ok(_mail.getwelcome()):
+                    raise RuntimeError("POP3 invalid welcome banner")
+                if not pop3_ok(_mail.user(email.strip())):
+                    raise RuntimeError("POP3 user rejected")
+                if not pop3_ok(_mail.pass_(password.strip())):
+                    raise RuntimeError("POP3 password rejected")
+                trace("INFO", "pop", "logged in on %s:110 plaintext (%s)"
+                      % (_host, _tag))
+                return _mail, ""
+            except Exception as e:
+                trace("WARN", "pop", "%s:110 plain %s %s"
+                      % (_host, _tag, type(e).__name__))
+                if _mail is not None:
+                    try:
+                        _mail.quit()
+                    except Exception:
+                        pass
+    return None, "no POP3 host accepted the login"
+
+# The install. Block 087's _kw_scan_pure() looks these two names up as globals at
+# CALL time, and this block runs before any scan can be submitted, so the wrappers
+# are what every scan from here on resolves.
+_kw_imap_open = _kw_imap_open_proven
+_kw_pop_open = _kw_pop_open_proven
+
 def _kw_rescan_unscanned():
     """Re-queue every unscanned account for the SCAN only. Script thread.
 
@@ -22499,6 +22795,23 @@ def _kw_rescan_unscanned():
     v13.86 FIX KW-DIRECT-2: DIRECT is no longer the fallback, it is the first
     rung - _kw_scan_pure() puts it at index 0 and the sampled proxy behind it, so
     the retry opens direct before it costs a dead node's timeout.
+
+    v13.86 FIX KW-RESCAN-2: AND THE RETRY IS DRIVEN. This callback used to submit
+    and set a flash and then return - after a run nothing reruns and nothing calls
+    kw_drain(), so the finished scans were never applied and never drawn, and the
+    page sat on the flash message for ever. That is the whole of "it does
+    nothing". A deadline is left in the session now and block 105's poll loop
+    drains and repaints on a half-second cadence until the queue empties.
+
+    v13.86 FIX KW-RESCAN-3: AND THE LIST SHRINKS AS THEY GO. The account is dropped
+    from kw_unscanned for each submit that SUCCEEDED, so the strip visibly empties
+    instead of holding the same count; _kw_note_outcome() puts a combo straight
+    back if the retry fails again, so nothing is ever lost. The flash reports what
+    was queued, not what was asked for.
+
+    v13.86 FIX KW-PLAIN-1: and the retry is no longer the same wall - the opener
+    now tries the endpoint the verdict used and a plaintext rung, which is what
+    makes a second attempt able to produce a different answer at all.
     """
     try:
         pending = list(str_lit.session_state.get("kw_unscanned") or [])
@@ -22512,18 +22825,33 @@ def _kw_rescan_unscanned():
         str_lit.session_state["_kw_rescan_flash"] = (
             "warning", "Turn on the keyword scan and set keywords first.")
         return
-    sent = 0
+    sent, kept = 0, []
     for _combo in pending:
         if kw_scan_resubmit(_combo):
             sent += 1
-    str_lit.session_state["_kw_rescan_flash"] = (
-        "success" if sent else "warning",
-        (f"Re-queued **{sent}** unscanned account(s) for the scan only - no "
-         f"re-check, no new verdict. They are running now and each one opens "
-         f"DIRECT first, falling back to the proxy only if direct fails; the panel "
-         f"updates as they finish and an account drops off this list the moment it "
-         f"opens." if sent else
-         "The scan queue is full - nothing re-queued. Try again in a moment."))
+        else:
+            kept.append(_combo)
+    try:
+        str_lit.session_state["kw_unscanned"] = kept
+        str_lit.session_state["kw_unscanned_n"] = len(kept)
+    except Exception:
+        pass
+    if sent:
+        try:
+            str_lit.session_state["_kw_rescan_until"] = time.time() + _KW_RESCAN_MAX
+        except Exception:
+            pass
+        str_lit.session_state["_kw_rescan_flash"] = (
+            "success",
+            f"Re-queued **{sent}** of {len(pending)} unscanned account(s) for the "
+            f"scan only - no re-check, no new verdict. They open the endpoint the "
+            f"verdict already won on first and 143/110 plaintext after it, and the "
+            f"list below empties as each one is read. A retry that fails again comes "
+            f"straight back onto it.")
+    else:
+        str_lit.session_state["_kw_rescan_flash"] = (
+            "warning", "Nothing could be queued - the scan pool refused them. Try "
+                       "again in a moment.")
 
 def render_kw_panel():
     """The live hit panel. Cheap, module level, repainted by block 106.
@@ -22590,6 +22918,13 @@ def render_kw_panel():
     name is the dedupe token, the key is fixed per slot, and a slot is written
     once, so the container holds exactly one button however often the panel
     repaints.
+
+    v13.86 FIX KW-RESCAN-2: AND A LIVE RE-SCAN IS THE ONE EXCEPTION TO THAT GUARD.
+    While the poll loop below is running it repaints every half second, so the
+    button has to be rewritten to show the shrinking count - and it is safe to,
+    because it is the SAME slot under the SAME fixed key, which overwrites the
+    element instead of minting a second id. It is disabled while live so a second
+    press cannot stack a second batch on top of the first.
     """
     if not str_lit.session_state.get("bb_kw_panel_show"):
         return
@@ -22601,6 +22936,11 @@ def render_kw_panel():
     btn_target = _kw_panel.get("rescan") or globals().get("_kw_live_rescan")
     if row_target is None:
         return
+    try:
+        _rescan_live = float(str_lit.session_state.get("_kw_rescan_until")
+                             or 0.0) > time.time()
+    except Exception:
+        _rescan_live = False
     try:
         counts = dict(str_lit.session_state.get("kw_counts") or {})
         trace = list(str_lit.session_state.get("kw_trace") or [])
@@ -22644,20 +22984,24 @@ def render_kw_panel():
                             "scan's own log, not a hit list.")
 
     # KW-BTNKEY-1: one button per surface per run, fixed key per surface.
+    # KW-RESCAN-2: repainted while a re-scan is live, and disabled then.
     if unsc_n and btn_target is not None:
         _btn_slot = "rescan" if _kw_panel.get("rescan") is not None else "live"
-        if _btn_slot not in _KW_BTN_PAINTED:
+        if _btn_slot not in _KW_BTN_PAINTED or _rescan_live:
             _KW_BTN_PAINTED.add(_btn_slot)
             btn_target.button(
-                f"↻ Re-scan {unsc_n} unscanned", width="stretch",
+                (f"↻ Re-scanning {unsc_n}…" if _rescan_live
+                 else f"↻ Re-scan {unsc_n} unscanned"),
+                width="stretch",
                 key=("kw_btn_rescan" if _btn_slot == "rescan"
                      else "kw_btn_rescan_live"),
+                disabled=_rescan_live,
                 on_click=_kw_rescan_unscanned,
                 help="Re-queues exactly the accounts that could not be opened, for the "
                      "scan only. No re-check and no new verdict - the account keeps the "
-                     "verdict it already has. Each retry opens DIRECT first and only "
-                     "falls back to the proxy, and an account drops off the list the "
-                     "moment it finally opens.")
+                     "verdict it already has. Each retry opens the endpoint the verdict "
+                     "already won on, then 143/110 plaintext, and an account drops off "
+                     "the list the moment it finally opens.")
 
     if not str_lit.session_state.get("bb_kw_trace_show", True):
         return
@@ -22689,6 +23033,47 @@ render_kw_panel()
 _kw_rescan_flash = str_lit.session_state.pop("_kw_rescan_flash", None)
 if _kw_rescan_flash:
     getattr(str_lit, _kw_rescan_flash[0], str_lit.info)(_kw_rescan_flash[1])
+
+# v13.86 FIX KW-RESCAN-2: DRIVE THE RE-SCAN. The callback only queues; without a
+# cadence of its own the finished scans are applied by nobody and the page never
+# repaints, which is exactly "Re-queued 14 ... and nothing happens". This loop
+# drains and repaints on the script thread every half second - the same mechanism
+# block 106 uses during a run - until the queue empties or the deadline passes.
+# Never while a run is live: block 106 owns the drain then. Guarded throughout, so
+# a session that never pressed Re-scan skips it in one test.
+if not STATE.get("run_active"):
+    try:
+        _rescan_until = float(str_lit.session_state.get("_kw_rescan_until") or 0.0)
+    except Exception:
+        _rescan_until = 0.0
+    if _rescan_until:
+        while time.time() < _rescan_until:
+            try:
+                if not kw_pending():
+                    break
+            except Exception:
+                break
+            try:
+                kw_drain()
+            except Exception:
+                pass
+            try:
+                render_kw_panel()
+            except Exception:
+                pass
+            time.sleep(0.5)
+        try:
+            str_lit.session_state.pop("_kw_rescan_until", None)
+        except Exception:
+            pass
+        try:
+            kw_drain()
+        except Exception:
+            pass
+        try:
+            render_kw_panel()
+        except Exception:
+            pass
 
 class _NullUI:
     def progress(self, *a, **k):
@@ -22838,6 +23223,9 @@ if start_engine_btn:
     # reason - it belongs to one run.
     # v13.86 FIX KW-COUNT-1: and the settled marker clears with them, so the new
     # run shows "still scanning" again while its own queue is live.
+    # v13.86 FIX KW-PROVEN-1: and the proven endpoints go too - they describe THIS
+    # run's verdicts, and a stale host from the last run would be tried first on
+    # every account of this one.
     str_lit.session_state["kw_counts"] = {}
     str_lit.session_state["kw_trace"] = []
     str_lit.session_state["kw_hits_detail"] = []
@@ -22847,6 +23235,11 @@ if start_engine_btn:
     str_lit.session_state["kw_cleared_n"] = 0
     str_lit.session_state["kw_skipped_n"] = 0
     str_lit.session_state["kw_scan_settled"] = False
+    str_lit.session_state["kw_proven"] = {}
+    try:
+        str_lit.session_state.pop("_kw_rescan_until", None)
+    except Exception:
+        pass
     if _sentinel is not None:
         _sentinel.expect(
             "run", "The run finished without producing a single result",
@@ -22943,15 +23336,19 @@ if start_engine_btn:
         with alive_pool_lock:
             _pool_warm = bool(alive_pool)
 
+        # v13.86 FIX KW-START-1: 20s + a 45s synchronous probe was up to 65s of
+        # dead time before the first account was dispatched. 5s + 20s now, and the
+        # run starts on whatever the pool holds either way - an account that finds
+        # no node falls through to DIRECT on its own, which beats standing still.
         if not _pool_warm:
             with str_lit.spinner("Cold pool - brief wait for the probe, then starting..."):
                 _t0 = time.time()
-                while _PROBE_OWNER_LOCK.locked() and (time.time() - _t0) < 20.0:
+                while _PROBE_OWNER_LOCK.locked() and (time.time() - _t0) < 5.0:
                     time.sleep(0.2)
                 with alive_pool_lock:
                     _pool_warm = bool(alive_pool)
                 if not _pool_warm:
-                    refresh_alive_pool(force=True, budget=45.0)
+                    refresh_alive_pool(force=True, budget=20.0)
                     with alive_pool_lock:
                         _pool_warm = bool(alive_pool)
                 if not _pool_warm:
@@ -23453,8 +23850,17 @@ if start_engine_btn:
                             # still for the whole scan and every VALID account
                             # serialised the run. The pool does the work now and
                             # kw_drain() below moves the results in.
+                            #
+                            # v13.86 FIX KW-PROVEN-1: AND THE ENDPOINT THAT JUST WON
+                            # IS RECORDED FIRST. The scan used to re-derive the hosts
+                            # and start at the top of the ladder, paying for the whole
+                            # verification again - up to 96s of dead timeouts on the
+                            # providers that refuse 993. _kw_note_proven() stores
+                            # host:port:transport from the verdict detail (block 105)
+                            # and the opener tries exactly that, once, first.
                             if _kw_scan_line:
                                 try:
+                                    _kw_note_proven(_kw_scan_line, res.get("detail"))
                                     kw_scan_submit(_kw_scan_line, _kw_entry)
                                 except Exception as _kwe:
                                     _kw_trace("ERR", "submit", str(_kwe)[:200])
