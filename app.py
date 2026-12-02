@@ -21619,6 +21619,24 @@ if _AI is not None:
 #     the first paint, so the mirror is read once per fresh session and never on
 #     a rerun.
 #
+# v13.86 FIX KW-LIVE-4: THE MIRROR NOW CARRIES THE ROWS THEMSELVES, HEADERS
+# INCLUDED, AND THE COUNT STOPS EATING ONE. KW-LIVE-3 restored the counts and the
+# trace but not the rows, so the row list still came back from the bucket file -
+# and a bucket line is a hit_line() string, which never contained From or To. That
+# is why every restored row read "(not captured by the run path)" on a message
+# whose sender was on screen a moment earlier, and why the total fell 26/34 ->
+# 25/32: _kw_rows() keyed on account+folder+subject, so two hits sharing those
+# three collapsed into one. Two changes:
+#   * a SLIM copy of each detail row - account, folder, date, matched-in, subject,
+#     From, To, keyword counts and the already-computed snippet, NO bodies - goes
+#     into the mirror, and the restore puts it back into kw_hits_detail. The panel
+#     then renders real rows again, headers and all, and a restored snippet is not
+#     overwritten by the empty body a restored row carries.
+#   * the dedupe key is account+folder+DATE+subject[:90]. Date separates two mails
+#     that share a subject, and the 90 is the same cut hit_line() makes, so the
+#     detail row and its own bucket line still collide exactly as they should and
+#     nothing doubles.
+#
 # v13.86 FIX KW-13: A RELOAD REBUILT NOTHING. A refresh never sets
 # start_engine_btn, and block 106 is the body of the try INSIDE the branch below,
 # so on a reload neither the tabs nor their slots were ever created - the Live
@@ -21640,9 +21658,11 @@ KW_LIVE_STATE_NAME = "kw_live_state.json"
 _KW_LIVE_SAVE_MAX = 2000
 _KW_LIVE_SAVE_EVERY = 1.0
 _KW_LIVE_UNSC_MAX = 200
+# KW-LIVE-4: rows are carried too, so a reload shows real rows with their headers.
+# They are slim (no bodies) and the snippet is computed once, at save time.
+_KW_LIVE_SAVE_ROWS = 300
 # KW-LIVE-2: a process fallback only - the real gate is the per-session stamp.
 _KW_LIVE_LAST = {"ts": 0.0}
-
 
 def _kw_live_state_path():
     try:
@@ -21650,10 +21670,15 @@ def _kw_live_state_path():
     except Exception:
         return KW_LIVE_STATE_NAME
 
-
 def _kw_live_state_load():
-    """This user's mirrored panel state. Never raises, always a dict."""
-    out = {"lines": [], "counts": {}, "trace": [], "unscanned": [],
+    """This user's mirrored panel state. Never raises, always a dict.
+
+    v13.86 FIX KW-LIVE-4: `rows` is read as well - a slim dict per hit carrying
+    the headers and the snippet, no body. Anything that is not a dict is skipped
+    and every value is coerced, so a half-written or hand-edited file can only
+    cost rows, never raise.
+    """
+    out = {"lines": [], "rows": [], "counts": {}, "trace": [], "unscanned": [],
            "unscanned_n": 0, "cleared_n": 0, "scanned_n": 0, "saved_at": ""}
     path = _kw_live_state_path()
     try:
@@ -21668,6 +21693,24 @@ def _kw_live_state_load():
             _c = _data.get("counts")
             if isinstance(_c, dict):
                 out["counts"] = {str(_k): int(_v or 0) for _k, _v in _c.items()}
+            for _r in (_data.get("rows") or []):
+                if not isinstance(_r, dict):
+                    continue
+                _rc = _r.get("counts")
+                out["rows"].append({
+                    "email": str(_r.get("email") or ""),
+                    "folder": str(_r.get("folder") or ""),
+                    "date": str(_r.get("date") or ""),
+                    "where": str(_r.get("where") or ""),
+                    "subject": str(_r.get("subject") or ""),
+                    "from": str(_r.get("from") or ""),
+                    "to": str(_r.get("to") or ""),
+                    "snippet": str(_r.get("snippet") or ""),
+                    "keywords": [str(_x) for _x in (_r.get("keywords") or [])],
+                    "counts": ({str(_k): int(_v or 0) for _k, _v in _rc.items()}
+                               if isinstance(_rc, dict) else {}),
+                })
+            out["rows"] = out["rows"][-_KW_LIVE_SAVE_ROWS:]
             for _k in ("unscanned_n", "cleared_n", "scanned_n"):
                 try:
                     out[_k] = int(_data.get(_k) or 0)
@@ -21675,10 +21718,9 @@ def _kw_live_state_load():
                     out[_k] = 0
             out["saved_at"] = str(_data.get("saved_at") or "")
     except Exception:
-        return {"lines": [], "counts": {}, "trace": [], "unscanned": [],
+        return {"lines": [], "rows": [], "counts": {}, "trace": [], "unscanned": [],
                 "unscanned_n": 0, "cleared_n": 0, "scanned_n": 0, "saved_at": ""}
     return out
-
 
 def _kw_live_state_save(force=False):
     """Mirror the panel to this user's own file, atomically and throttled.
@@ -21694,6 +21736,12 @@ def _kw_live_state_save(force=False):
     v13.86 FIX KW-LIVE-3: the unscanned list and the three counters are carried
     too. Without them a reload showed hits with "0 scanned clean" and no amber
     strip at all.
+
+    v13.86 FIX KW-LIVE-4: the rows go in as well, slim - headers, subject, date,
+    matched-in, keyword counts and the snippet worked out HERE, once, so a restore
+    never has to re-read a body that no longer exists. `full` is not stored: a
+    restored row is a real hit row and renders every column it has. The force
+    condition counts rows too, so a panel holding only rows is still a panel.
     """
     now = time.time()
     try:
@@ -21704,9 +21752,29 @@ def _kw_live_state_save(force=False):
         _unsc_n = int(str_lit.session_state.get("kw_unscanned_n") or 0)
         _cleared_n = int(str_lit.session_state.get("kw_cleared_n") or 0)
         _scanned_n = int(str_lit.session_state.get("kw_scanned_n") or 0)
+        _detail = list(str_lit.session_state.get("kw_hits_detail") or [])
     except Exception:
         return
-    if not force and (_lines or _trace):
+    _rows = []
+    for _h in _detail[-_KW_LIVE_SAVE_ROWS:]:
+        try:
+            _rows.append({
+                "email": str(_h.get("email") or ""),
+                "folder": str(_h.get("folder") or ""),
+                "date": str(_h.get("date") or ""),
+                "where": str(_h.get("where") or ""),
+                "subject": str(_h.get("subject") or ""),
+                "from": str(_h.get("from") or ""),
+                "to": str(_h.get("to") or ""),
+                "snippet": (_kw_snippet(_h.get("body"), _h.get("keywords"))
+                            or str(_h.get("snippet") or "")),
+                "keywords": [str(_x) for _x in (_h.get("keywords") or [])],
+                "counts": {str(_k): int(_v or 0)
+                           for _k, _v in (_h.get("counts") or {}).items()},
+            })
+        except Exception:
+            continue
+    if not force and (_lines or _trace or _rows):
         try:
             _last = float(str_lit.session_state.get("_kw_live_saved_ts") or 0.0)
         except Exception:
@@ -21720,6 +21788,7 @@ def _kw_live_state_save(force=False):
     _KW_LIVE_LAST["ts"] = now
     payload = {"saved_at": datetime.now().strftime("%Y-%m-%d %H:%M:%S"),
                "lines": _lines[-_KW_LIVE_SAVE_MAX:],
+               "rows": _rows,
                "counts": _counts,
                "trace": _trace[-KW_TRACE_MAX:],
                "unscanned": _unsc[-_KW_LIVE_UNSC_MAX:],
@@ -21736,7 +21805,6 @@ def _kw_live_state_save(force=False):
     except Exception:
         pass
 
-
 def _kw_live_state_restore():
     """Put the mirrored panel back after a reload. Fresh session only.
 
@@ -21747,12 +21815,21 @@ def _kw_live_state_restore():
     field is filled on its own now, and the return value counts what was filled so
     the caller can tell "restored something" from "nothing to restore".
 
+    v13.86 FIX KW-LIVE-4: THE DETAIL ROWS COME BACK TOO, BEFORE ANYTHING ELSE. They
+    are what carries From, To and the snippet; the bucket lines restored below are
+    only a fallback and _kw_rows() dedupes them against these. A restored detail
+    row has no body, which is why the snippet is stored in the mirror instead.
+
     The caller decides WHEN (see _kw_painted): once per fresh session, never on a
     rerun, so live data is never overwritten and a clear is never undone.
     """
     _state = _kw_live_state_load()
     _got = 0
     try:
+        if not str_lit.session_state.get("kw_hits_detail") and _state.get("rows"):
+            str_lit.session_state["kw_hits_detail"] = \
+                [dict(_r) for _r in _state["rows"]]
+            _got += 1
         if not str_lit.session_state.get("kw_hits_results") and _state.get("lines"):
             str_lit.session_state["kw_hits_results"] = \
                 list(_state["lines"])[-KW_BUCKET_MAX:]
@@ -21779,13 +21856,13 @@ def _kw_live_state_restore():
     if _got:
         try:
             log_startup(f"Keyword panel restored from {KW_LIVE_STATE_NAME} "
-                        f"({len(_state.get('lines') or [])} hit line(s), "
+                        f"({len(_state.get('rows') or [])} hit row(s), "
+                        f"{len(_state.get('lines') or [])} hit line(s), "
                         f"{len(_state.get('trace') or [])} trace line(s), "
                         f"{int(_state.get('unscanned_n') or 0)} unscanned).")
         except Exception:
             pass
     return _got
-
 
 def _kw_snippet(body, keywords):
     """A short window of body text AROUND the first hit. Never raises.
@@ -21807,7 +21884,6 @@ def _kw_snippet(body, keywords):
     start = max(0, pos - (_KW_SNIP // 3))
     return (("…" if start else "") + txt[start:start + _KW_SNIP]
             + ("…" if start + _KW_SNIP < len(txt) else ""))
-
 
 def _kw_parse_line(line):
     """A bucket line from mailsearch.hit_line() -> the fields it can carry.
@@ -21858,7 +21934,6 @@ def _kw_parse_line(line):
     except Exception:
         pass
     return out
-
 
 def _kw_rehydrate_here():
     """Refill the panel from this user's newest kw_hits_*.txt. Once per file.
@@ -21923,7 +21998,6 @@ def _kw_rehydrate_here():
         return False
     return True
 
-
 def _kw_rows():
     """Newest rows, richest first, and no hit ever dropped.
 
@@ -21932,6 +22006,13 @@ def _kw_rows():
     hit_line() strings in kw_hits_results. A detail row renders every column; a
     bare line still renders with the columns it carries and says which ones the
     run path did not capture, so a hit can never be invisible.
+
+    v13.86 FIX KW-LIVE-4: A RESTORED DETAIL ROW IS A DETAIL ROW. It has no body -
+    the mirror carries a snippet instead - so the snippet falls back to the
+    stored one instead of being overwritten by the empty body. The dedupe key is
+    account+folder+DATE+subject[:90]: the date separates two mails that share a
+    subject, and the 90 is hit_line()'s own cut, so a detail row and its own
+    bucket line still collapse into one instead of both being drawn.
     """
     try:
         detail = list(str_lit.session_state.get("kw_hits_detail") or [])
@@ -21941,7 +22022,7 @@ def _kw_rows():
     rows, seen = [], set()
     for h in detail:
         key = (str(h.get("email") or ""), str(h.get("folder") or ""),
-               str(h.get("subject") or ""))
+               str(h.get("date") or ""), str(h.get("subject") or "")[:90])
         seen.add(key)
         counts = dict(h.get("counts") or {})
         rows.append({
@@ -21952,12 +22033,13 @@ def _kw_rows():
             "counts": counts,
             "total": (sum(int(v or 0) for v in counts.values())
                       or len(h.get("keywords") or [])),
-            "snippet": _kw_snippet(h.get("body"), h.get("keywords")),
+            "snippet": (_kw_snippet(h.get("body"), h.get("keywords"))
+                        or str(h.get("snippet") or "")),
             "full": True,
         })
     for ln in lines:
         p = _kw_parse_line(ln)
-        key = (p["email"], p["folder"], p["subject"])
+        key = (p["email"], p["folder"], p["date"], p["subject"][:90])
         if key in seen:
             continue
         seen.add(key)
@@ -21967,7 +22049,6 @@ def _kw_rows():
         p["full"] = False
         rows.append(p)
     return rows
-
 
 def _kw_hit_html(row):
     """One hit -> a wrapping block. Every value escaped, nothing truncated away.
@@ -22010,7 +22091,6 @@ def _kw_hit_html(row):
     return ("<div style='border-left:3px solid #8b5cf6;padding:6px 9px;"
             "margin:0 0 8px 0;background:rgba(139,92,246,.07);"
             "border-radius:6px'>" + body + "</div>")
-
 
 def _kw_hits_html(rows, counts):
     """The whole hit panel as ONE html block: counts, unscanned strip, rows.
@@ -22092,7 +22172,6 @@ def _kw_hits_html(rows, counts):
                    "</div>")
     return "".join(out)
 
-
 def _kw_trace_html(trace):
     """The scan log as ONE html block, at full opacity, with its own scroller.
 
@@ -22115,7 +22194,6 @@ def _kw_trace_html(trace):
             + "</div>"
             "<div style='font-size:11px;opacity:.72;margin-top:4px'>"
             "scan trace &middot; " + str(len(_tr)) + " line(s) - all shown</div>")
-
 
 def _kw_rescan_unscanned():
     """Re-queue every unscanned account for the SCAN only. Script thread.
@@ -22147,7 +22225,6 @@ def _kw_rescan_unscanned():
         (f"Re-queued **{sent}** unscanned account(s) for the scan only - no "
          f"re-check, no new verdict." if sent else
          "The scan queue is full - nothing re-queued. Try again in a moment."))
-
 
 def render_kw_panel():
     """The live hit panel. Cheap, module level, repainted by block 106.
@@ -22193,6 +22270,11 @@ def render_kw_panel():
     by `_kw_painted`. It is not gated on the panel being empty any more, because
     block 087's load-time rehydrate fills the rows first and used to hide the
     counts, the strip and the trace behind that gate.
+
+    v13.86 FIX KW-LIVE-4: the restore now also puts the detail rows back, so the
+    reloaded panel renders From, To and the snippet again instead of three
+    "(not captured by the run path)" cells. The save happens after the repaint,
+    so what is mirrored is always the rows that were just drawn.
     """
     if not str_lit.session_state.get("bb_kw_panel_show"):
         return
@@ -22248,7 +22330,6 @@ def render_kw_panel():
     else:
         trace_target.caption("No scan trace yet.")
 
-
 # The first paint. Block 087 could not make this call - the function did not
 # exist yet when it ran - so it is made here, immediately after the def, which is
 # the earliest legal point. It paints into _kw_live, because the tabs below do not
@@ -22280,7 +22361,6 @@ if str_lit.session_state.get("bb_kw_panel_show") and int(
             "Unscanned accounts are NOT zero hits. Re-scan them, or re-run those "
             "combos in the engine with Proxy Mode Engine = off (DIRECT).")
 
-
 class _NullUI:
     def progress(self, *a, **k):
         return self
@@ -22303,10 +22383,8 @@ class _NullUI:
     def metric(self, *a, **k):
         return self
 
-
 progress_bar = _NullUI()
 status_text = _NullUI()
-
 
 def _bucket_combo_html(line, col):
     """One bucket line -> the combo in bold, wrapping. Verdict tail dropped."""
@@ -22316,7 +22394,6 @@ def _bucket_combo_html(line, col):
             "font-weight:700;color:%s;white-space:pre-wrap;word-break:break-all;"
             "overflow-wrap:anywhere;max-width:100%%'>%s</div>"
             % (col, html.escape(combo)))
-
 
 _autostart = str_lit.session_state.pop("_batch_autostart", None)
 if _autostart:
@@ -22340,7 +22417,8 @@ if stop_engine_btn and STATE.get("run_active"):
 # nothing. The copy under the controls is blanked once the tab exists, because
 # the tab is the target from then on - one copy on the page, never two.
 if not start_engine_btn and (str_lit.session_state.get("kw_hits_results")
-                             or str_lit.session_state.get("kw_trace")):
+                             or str_lit.session_state.get("kw_trace")
+                             or str_lit.session_state.get("kw_hits_detail")):
     exec_tab1, exec_tab2, exec_tab3 = str_lit.tabs(
         ["⚡ Live Execution Stream", "📊 Live Report Log & Analytics",
          "🔎 Live Keywords Hit"])
@@ -22811,6 +22889,16 @@ if start_engine_btn:
         _last_bucket_ts = 0.0
         _last_heavy_ck_ts = 0.0
         _journal_scope = _gate_scope()
+        # v13.86 FIX KW-COVERAGE-1: HOW MANY ACCOUNTS THIS RUN MEANT TO SCAN. The
+        # submit below is fire-and-forget - kw_scan_submit() is called and its
+        # answer thrown away - so a refused submit left no trace anywhere: not in
+        # the hits, not in "scanned clean", not in the unscanned list, because
+        # _kw_note_outcome() only ever runs for a scan that STARTED. A run that
+        # finished 131 accounts in two minutes had 15 of them scanned and 116
+        # vanished. This counter is the denominator; the coverage line in the
+        # finally below is what makes the shortfall visible until the queue itself
+        # is fixed. It is a plain local and touches nothing.
+        _kw_queued_n = 0
         # FIX FUT-1: imported HERE, by name, rather than testing the builtin. On
         # 3.11+ concurrent.futures.TimeoutError IS TimeoutError, but on 3.10 and
         # below it is a separate class that the builtin test would miss - and the
@@ -22913,6 +23001,7 @@ if start_engine_btn:
                                         str_lit.session_state.run_valid_count += 1
                                         if keyword_hits_wanted():
                                             _kw_scan_line = res["line"]
+                                            _kw_queued_n += 1
                                     str_lit.session_state.clean_valid_count = \
                                         str_lit.session_state.run_valid_count
                                 elif st_val == WRONG:
@@ -23255,10 +23344,36 @@ if start_engine_btn:
             # v13.89: the tail of the scans. Bounded, so a hung host cannot hold
             # the export for ever, and drained BEFORE the journal closes so the
             # hits land in the same session the run wrote its results into.
+            # v13.86 FIX KW-COVERAGE-1: 25.0 -> 45.0. At the ~13 s a scan takes in
+            # practice that is one more account or two, and the wait is still
+            # bounded - but it is a dent, not the cure. The cure is a queue that
+            # accepts every VALID instead of refusing at a cap.
             try:
-                kw_drain(wait=25.0)
+                kw_drain(wait=45.0)
             except Exception:
                 pass
+            # v13.86 FIX KW-COVERAGE-1: THE SHORTFALL AS A NUMBER. Queued is what
+            # this run meant to scan, done is what the scan says it finished,
+            # unscanned is what it tried and could not open, and the remainder is
+            # the accounts that were never reached - the ones that used to leave
+            # no trace at all. Read defensively, so a session that has never run a
+            # scan cannot raise here.
+            _kw_done_n = 0
+            _kw_unsc_n = 0
+            _kw_clean_n = 0
+            try:
+                _kw_done_n = int(str_lit.session_state.get("kw_scanned_n") or 0)
+                _kw_unsc_n = int(str_lit.session_state.get("kw_unscanned_n") or 0)
+                _kw_clean_n = int(str_lit.session_state.get("kw_cleared_n") or 0)
+            except Exception:
+                pass
+            _kw_left_n = max(0, _kw_queued_n - _kw_done_n - _kw_unsc_n)
+            if _kw_queued_n:
+                log_startup(
+                    f"KEYWORD SCAN COVERAGE -> {_kw_queued_n} VALID account(s) queued, "
+                    f"{_kw_done_n} scan(s) finished ({_kw_clean_n} clean), "
+                    f"{_kw_unsc_n} unscanned, {_kw_left_n} NOT REACHED before the run "
+                    f"ended.")
             live_journal_close(_journal_scope)
             try:
                 import sentinel as _s8
