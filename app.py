@@ -12970,7 +12970,6 @@ from pathlib import Path
 from typing import Callable, Optional, Tuple
 from urllib.parse import parse_qs, unquote, urlparse
 
-
 # Resolver worker context: capture per-user paths and optional API keys on the
 # Streamlit thread, then let background workers use only those immutable values.
 _GR_WORKER_CONTEXT = threading.local()
@@ -13011,7 +13010,6 @@ def _gr_copy_worker_context(fn):
 
 def _gr_utc_iso():
     return datetime.now(timezone.utc).replace(microsecond=0).isoformat().replace("+00:00", "Z")
-
 
 try:
     from bs4 import BeautifulSoup as _BeautifulSoup
@@ -13151,13 +13149,11 @@ _GR_QUERY_TEMPLATES = (
     'site:{domain} contact OR about OR address',
 )
 
-
 def _gr_settings_path() -> Path:
     try:
         return Path(user_file(_GR_SETTINGS_FILE))
     except Exception:
         return Path(_GR_SETTINGS_FILE)
-
 
 def _gr_load_saved_settings() -> dict:
     p = _gr_settings_path()
@@ -13193,7 +13189,6 @@ def _gr_load_saved_settings() -> dict:
             pass
     return data
 
-
 def _gr_save_settings(cfg: dict) -> None:
     p = _gr_settings_path()
     try:
@@ -13203,7 +13198,6 @@ def _gr_save_settings(cfg: dict) -> None:
     except Exception:
         pass
 
-
 def _gr_int_setting(value, default: int, minimum: int, maximum: int) -> int:
     """Parse a persisted numeric setting without allowing bad JSON to crash a run."""
     try:
@@ -13211,7 +13205,6 @@ def _gr_int_setting(value, default: int, minimum: int, maximum: int) -> int:
     except (TypeError, ValueError, OverflowError):
         parsed = int(default)
     return max(minimum, min(maximum, parsed))
-
 
 def _gr_normalize_cfg(raw_cfg: Optional[dict]) -> dict:
     cfg = dict(_GR_DEFAULT_SETTINGS)
@@ -13254,7 +13247,6 @@ def _gr_normalize_cfg(raw_cfg: Optional[dict]) -> dict:
     cfg["global_search_batch"] = _gr_int_setting(cfg.get("global_search_batch", 120), 120, 1, 1000)
     return cfg
 
-
 def _gr_snapshot_settings() -> dict:
     """Captures current GR settings on the main script thread for worker threads."""
     global _GR_SNAPSHOT_SETTINGS
@@ -13271,7 +13263,6 @@ def _gr_snapshot_settings() -> dict:
     with _GR_PROXY_LOCK:
         _GR_SNAPSHOT_SETTINGS = dict(cfg)
     return dict(cfg)
-
 
 def _gr_get_settings() -> dict:
     if getattr(_GR_WORKER_CONTEXT, "active", False):
@@ -13293,12 +13284,10 @@ def _gr_get_settings() -> dict:
         pass
     return _gr_normalize_cfg(raw)
 
-
 def _gr_proxy_enabled(cfg: Optional[dict] = None) -> bool:
     """The resolver's own switch, not the sidebar global. Off unless asked."""
     active = cfg if isinstance(cfg, dict) else _gr_get_settings()
     return str(active.get("use_proxy") or "off").strip().lower() == "on"
-
 
 def _gr_attempt_budget(cfg: dict, is_site_probe: bool = False) -> int:
     """Proxy attempts for one request. 0 = every alive candidate."""
@@ -13306,7 +13295,6 @@ def _gr_attempt_budget(cfg: dict, is_site_probe: bool = False) -> int:
     if tries <= 0:
         return _GR_SITE_PROBE_ALL_CAP if is_site_probe else _GR_ALL_ALIVE_CAP
     return min(_GR_SITE_PROBE_CAP, tries) if is_site_probe else tries
-
 
 def _gr_reset_proxy_sessions() -> None:
     """Closes and clears all per-proxy curl_cffi sessions so IP state never leaks across runs."""
@@ -13319,11 +13307,9 @@ def _gr_reset_proxy_sessions() -> None:
         _GR_PROXY_SESSIONS.clear()
         _GR_WARMED_ENDPOINTS.clear()
 
-
 def _gr_clear_candidate_cache() -> None:
     with _GR_CAND_CACHE_LOCK:
         _GR_CAND_CACHE.clear()
-
 
 def _gr_drop_proxy_session(proxy_url: Optional[str]) -> None:
     key = str(proxy_url or "__direct__")
@@ -13336,7 +13322,6 @@ def _gr_drop_proxy_session(proxy_url: Optional[str]) -> None:
                 pass
         for ep in [k for k in _GR_WARMED_ENDPOINTS if k[0] == key]:
             _GR_WARMED_ENDPOINTS.discard(ep)
-
 
 def _gr_get_cffi_session(proxy_url: Optional[str]):
     """
@@ -13365,7 +13350,6 @@ def _gr_get_cffi_session(proxy_url: Optional[str]):
             sess.proxies = {"http": proxy_url, "https": proxy_url}
         _GR_PROXY_SESSIONS[key] = sess
         return sess
-
 
 def _gr_warmup_session_endpoint(sess, proxy_url: Optional[str], endpoint_tag: str, timeout: float = 7.0) -> None:
     """
@@ -13405,7 +13389,6 @@ def _gr_warmup_session_endpoint(sess, proxy_url: Optional[str], endpoint_tag: st
         with _GR_SESSION_LOCK:
             _GR_WARMED_ENDPOINTS.discard(key)
 
-
 def gr_begin_run(run_id: Optional[str] = None) -> dict:
     """Resets per-run proxy failure counts, skip list, and per-proxy sessions at the start of a Global search batch."""
     global _GR_IP_FAIL_COUNTS, _GR_SKIPPED_IPS, _GR_STICKY_PROXY, _GR_ACTIVE_RUN_ID, _GR_BRAVE_HALT_UNTIL
@@ -13422,13 +13405,11 @@ def gr_begin_run(run_id: Optional[str] = None) -> dict:
         _GR_BRAVE_HALT_UNTIL = 0.0
     return snap
 
-
 def _gr_cache_path() -> Path:
     try:
         return Path(user_file("global_country_cache.json"))
     except Exception:
         return Path("data/global_country_cache.json")
-
 
 def _gr_load_cache() -> dict:
     p = _gr_cache_path()
@@ -13441,7 +13422,6 @@ def _gr_load_cache() -> dict:
             pass
     return {}
 
-
 def _gr_save_cache(cache: dict) -> None:
     p = _gr_cache_path()
     try:
@@ -13450,7 +13430,6 @@ def _gr_save_cache(cache: dict) -> None:
             _atomic_write_text(str(p), json.dumps(cache or {}, indent=2, sort_keys=True))
     except Exception:
         pass
-
 
 def _gr_normalize_domain_input(value: str) -> str:
     """Accept an email, URL, hostname or bare domain and return a safe hostname."""
@@ -13490,7 +13469,6 @@ def _gr_normalize_domain_input(value: str) -> str:
         return ""
     return host
 
-
 def _gr_sync_cache_entry(domain: str, country: Optional[str]) -> None:
     clean_dom = str(domain or "").strip().lower().lstrip("@")
     if clean_dom.startswith("www."):
@@ -13505,7 +13483,6 @@ def _gr_sync_cache_entry(domain: str, country: Optional[str]) -> None:
     elif clean_dom in cache:
         cache.pop(clean_dom, None)
         _gr_save_cache(cache)
-
 
 def _gr_extract_country_from_text(text: str) -> Optional[str]:
     """Extract country signals from text; never infer a country from .com/.net."""
@@ -13538,7 +13515,6 @@ def _gr_extract_country_from_text(text: str) -> Optional[str]:
         return "United Kingdom"
     return None
 
-
 def _gr_country_from_code_or_name(raw_val: Optional[str]) -> Optional[str]:
     val = str(raw_val or "").strip()
     if not val:
@@ -13554,7 +13530,6 @@ def _gr_country_from_code_or_name(raw_val: Optional[str]) -> Optional[str]:
         if name.lower() == val.lower():
             return name
     return None
-
 
 def _gr_extract_country_from_vcard(vcard_node) -> Optional[str]:
     if not isinstance(vcard_node, list) or len(vcard_node) < 2:
@@ -13587,13 +13562,11 @@ def _gr_extract_country_from_vcard(vcard_node) -> Optional[str]:
                 return hit
     return None
 
-
 def _gr_infer_scheme(raw: str, default_scheme: str = "http") -> str:
     low = str(raw or "").strip().lower()
     if low.startswith("https://"):
         return "https"
     return "http"
-
 
 def _gr_normalize_proxy_url(raw_url: Optional[str], default_scheme: str = "http") -> Optional[str]:
     u = str(raw_url or "").strip()
@@ -13605,13 +13578,11 @@ def _gr_normalize_proxy_url(raw_url: Optional[str], default_scheme: str = "http"
         return None
     return f"{scheme}://{body}"
 
-
 def _gr_mask_proxy_url(proxy_url: Optional[str]) -> str:
     u = str(proxy_url or "").strip()
     if not u:
         return ""
     return re.sub(r"^([a-zA-Z0-9+.-]+://)?[^/@]+@", r"\1***@", u)
-
 
 def _gr_ip_port_sort_key(proxy_url: str):
     """Sort numerically by IPv4/IPv6 integer value, then by integer port."""
@@ -13635,12 +13606,10 @@ def _gr_ip_port_sort_key(proxy_url: str):
     except ValueError:
         return (1, 0, 0, port, host, raw)
 
-
 def _gr_sort_proxies_silently(proxies: list) -> list:
     """Silently deduplicates and sorts proxy URLs numerically by IP and port."""
     deduped = list(dict.fromkeys(p for p in (proxies or []) if p))
     return sorted(deduped, key=_gr_ip_port_sort_key)
-
 
 def _gr_matches_proxy_source(raw_entry: str, source_filter: str) -> bool:
     src = (source_filter or "all").strip().lower()
@@ -13664,7 +13633,6 @@ def _gr_matches_proxy_source(raw_entry: str, source_filter: str) -> bool:
     if src == "oxylabs + custom":
         return is_oxy or is_custom
     return True
-
 
 def _gr_collect_proxy_candidates(
     domain: str = "",
@@ -13747,7 +13715,6 @@ def _gr_collect_proxy_candidates(
         _GR_CAND_CACHE[_cache_key] = (time.monotonic(), list(_sorted))
     return _sorted
 
-
 def _gr_pick_proxy_for_attempt(
     domain: str,
     tried: set,
@@ -13819,7 +13786,6 @@ def _gr_pick_proxy_for_attempt(
 
         return None, False, f"all {len(candidates)} candidate(s) skipped"
 
-
 def _gr_record_proxy_outcome(proxy_url: Optional[str], succeeded: bool, cfg: dict) -> str:
     global _GR_STICKY_PROXY
     if not proxy_url:
@@ -13846,7 +13812,6 @@ def _gr_record_proxy_outcome(proxy_url: Optional[str], succeeded: bool, cfg: dic
             )
             return f"skip({fails}/{max_fails}, {reuse_note})"
         return f"fail({fails}/{max_fails})"
-
 
 def _gr_single_http_call(
     method: str,
@@ -13912,7 +13877,6 @@ def _gr_single_http_call(
         )
         return opener.open(req, timeout=timeout)
     return urllib.request.urlopen(req, timeout=timeout)
-
 
 def _gr_http_request(
     method: str,
@@ -14002,7 +13966,6 @@ def _gr_http_request(
         is_search_engine=is_search_engine,
     )
 
-
 def _gr_http_get(
     url: str,
     params: dict = None,
@@ -14025,7 +13988,6 @@ def _gr_http_get(
         is_search_engine=is_search_engine,
     )
 
-
 def _gr_extract_resp_code_and_body(resp, max_bytes: int = 262144) -> Tuple[int, str]:
     code = getattr(resp, "status_code", None)
     if code is None:
@@ -14041,7 +14003,6 @@ def _gr_extract_resp_code_and_body(resp, max_bytes: int = 262144) -> Tuple[int, 
     else:
         body = resp.read(max_bytes).decode("utf-8", errors="ignore")
     return status_code, body
-
 
 def _gr_http_error_code(exc) -> Optional[int]:
     """Recover an HTTP status from HTTPError or proxy-wrapped RuntimeError messages."""
@@ -14062,7 +14023,6 @@ def _gr_http_error_code(exc) -> Optional[int]:
             pass
     return None
 
-
 def _gr_record_ddg_status(status_code: int) -> Optional[str]:
     global _GR_LAST_DDG_CALL, _GR_DDG_202_STREAK, _GR_DDG_COOLDOWN_UNTIL
     with _GR_DDG_LOCK:
@@ -14075,7 +14035,6 @@ def _gr_record_ddg_status(status_code: int) -> Optional[str]:
             return f"HTTP {status_code} (streak {_GR_DDG_202_STREAK}/3)"
         _GR_DDG_202_STREAK = 0
     return None
-
 
 def _gr_ddg_cooling() -> str:
     """v13.95.6 DDG-1: read the cooldown before the first endpoint, not after.
@@ -14090,7 +14049,6 @@ def _gr_ddg_cooling() -> str:
         return f"cooldown({int(round(remaining))}s left after 202 streak)"
     return ""
 
-
 def _gr_extract_text_from_html(html_txt: str, cap: int = 5000) -> str:
     if _HAS_BS4 and _BeautifulSoup is not None:
         soup = _BeautifulSoup(html_txt, "html.parser")
@@ -14101,7 +14059,6 @@ def _gr_extract_text_from_html(html_txt: str, cap: int = 5000) -> str:
             + soup.get_text(" ", strip=True)[:cap]
         )
     return re.sub(r"<[^>]+>", " ", html_txt)[:cap]
-
 
 def _gr_get_brave_api_key() -> str:
     """Read an optional Brave key; workers use the main-thread snapshot."""
@@ -14115,7 +14072,6 @@ def _gr_get_brave_api_key() -> str:
     except Exception:
         key = ""
     return key
-
 
 # ---------------------------------------------------------------------------
 # v13.93 VERIFIED GLOBAL COUNTRY INTELLIGENCE (replacement resolver layer)
@@ -14136,13 +14092,11 @@ def _gr_get_microsoft_web_iq_key() -> str:
         key = ""
     return key
 
-
 def _gr_details_path() -> Path:
     try:
         return Path(user_file("global_country_details_v2.json"))
     except Exception:
         return Path("global_country_details_v2.json")
-
 
 def _gr_load_details_cache() -> dict:
     try:
@@ -14152,7 +14106,6 @@ def _gr_load_details_cache() -> dict:
     except Exception:
         return {}
 
-
 def _gr_save_details_cache(data: dict) -> None:
     try:
         p = _gr_details_path()
@@ -14161,7 +14114,6 @@ def _gr_save_details_cache(data: dict) -> None:
             _atomic_write_text(str(p), json.dumps(data or {}, indent=2, sort_keys=True))
     except Exception:
         pass
-
 
 def _gr_review_path() -> Path:
     try:
@@ -14243,7 +14195,6 @@ def _gr_intel_reasoning(details: dict) -> dict:
                             "Hosting/IP country is not company headquarters",
                             "TLD namespace is not proof of company location"]}
 
-
 def _gr_domain_brand(domain: str) -> str:
     """Return the registrable brand label, respecting multi-label ccTLD suffixes."""
     clean = str(domain or "").lower().strip().strip(".")
@@ -14258,7 +14209,6 @@ def _gr_domain_brand(domain: str) -> str:
         labels = clean.split(".")
         brand = labels[-2] if len(labels) >= 2 else (labels[0] if labels else "")
     return re.sub(r"[^a-z0-9]", "", brand)
-
 
 def _gr_result_country(item: dict, domain: str, provider: str):
     """Extract country evidence while distinguishing exact sites from related brands."""
@@ -14344,7 +14294,6 @@ def _gr_result_country(item: dict, domain: str, provider: str):
         "excerpt": content[:1200], "title": title[:250],
     }
 
-
 def _gr_brave_body_code(exc) -> str:
     """v13.95.6 BRAVE-1: read Brave's JSON error body and return error.code.
 
@@ -14367,17 +14316,14 @@ def _gr_brave_body_code(exc) -> str:
         return str(err.get("code") or "").strip().upper()
     return ""
 
-
 def _gr_brave_halted() -> bool:
     with _GR_BRAVE_LOCK:
         return time.monotonic() < _GR_BRAVE_HALT_UNTIL
-
 
 def _gr_brave_halt() -> None:
     global _GR_BRAVE_HALT_UNTIL
     with _GR_BRAVE_LOCK:
         _GR_BRAVE_HALT_UNTIL = time.monotonic() + _GR_BRAVE_HALT_SECS
-
 
 def _gr_brave_api_evidence(query: str, domain: str = "", country: str = "US"):
     key = _gr_get_brave_api_key()
@@ -14410,8 +14356,6 @@ def _gr_brave_api_evidence(query: str, domain: str = "", country: str = "US"):
         return [], f"BRAVE_API:HTTP {status}{(' ' + body_code) if body_code else ''}"
     except Exception as exc:
         return [], f"BRAVE_API:ERR {type(exc).__name__}"
-
-
 
 def _gr_ddg_html_evidence(query: str, domain: str = ""):
     """Best-effort DuckDuckGo HTML search evidence, with Lite fallback."""
@@ -14564,7 +14508,6 @@ def _gr_microsoft_web_iq_evidence(query: str, domain: str = ""):
     except Exception as exc:
         return [], f"MICROSOFT_WEB_IQ:ERR {type(exc).__name__}"
 
-
 def _gr_unwrap_bing_url(url: str) -> str:
     """v13.95.6 BING-1: decode a bing.com/ck/a redirect wrapper to the real URL.
 
@@ -14586,7 +14529,6 @@ def _gr_unwrap_bing_url(url: str) -> str:
     except Exception:
         return raw
     return decoded if decoded.startswith("http") else raw
-
 
 def _gr_bing_html_evidence(query: str, domain: str = ""):
     """Best-effort public Bing SERP fallback; no Microsoft API key required.
@@ -14650,7 +14592,6 @@ def _gr_bing_html_evidence(query: str, domain: str = ""):
         code = _gr_http_error_code(exc)
         return [], f"BING_HTML:{'HTTP '+str(code) if code else 'ERR '+type(exc).__name__}"
 
-
 def _gr_lookup_hosting_country(domain: str):
     """IP geolocation is reported only as hosting/network location, never HQ."""
     try:
@@ -14679,14 +14620,12 @@ def _gr_lookup_hosting_country(domain: str):
     except Exception as exc:
         return None, f"HOSTING:ERR {type(exc).__name__}"
 
-
 def _gr_lookup_tld_namespace_country(domain: str):
     for suffix, country in sorted(_GR_CCTLD_TO_COUNTRY.items(), key=lambda item: -len(item[0])):
         if domain.endswith(suffix):
             return country
     label = domain.rsplit(".", 1)[-1].upper()
     return _CS_BY_CODE.get(label)
-
 
 def _gr_lookup_rdap_registrant(domain: str, timeout: float = 7.0):
     """Return only the RDAP entity explicitly tagged registrant; do not confuse registrar/admin with owner."""
@@ -14717,8 +14656,6 @@ def _gr_lookup_rdap_registrant(domain: str, timeout: float = 7.0):
     except Exception as exc:
         code = _gr_http_error_code(exc)
         return None, f"RDAP_REGISTRANT:{'HTTP '+str(code) if code else 'ERR '+type(exc).__name__}"
-
-
 
 def _gr_details_settings_fingerprint(cfg: dict) -> str:
     """Fingerprint every switch/provider that can change a domain investigation."""
@@ -15011,7 +14948,6 @@ def resolve_global_domain_details(domain: str, force_refresh: bool = False) -> d
         _gr_sync_cache_entry(clean, details["company_country"])
     return details
 
-
 def resolve_global_domain(domain: str, rdap_country: Optional[str] = None,
                           force_refresh: bool = False) -> Tuple[str, str]:
     """Compatibility wrapper: returns verified company country, never TLD or host country."""
@@ -15029,7 +14965,6 @@ def resolve_global_domain(domain: str, rdap_country: Optional[str] = None,
     if company in _CS_BY_NAME:
         return company, f"HIT  {clean:<28} -> {company} [CONFIDENCE:{details.get('confidence','unknown')} | {' | '.join(trace)}]"
     return _CS_GLOBAL, f"MISS {clean:<28} -> Global [company country unverified | {' | '.join(trace)}]"
-
 
 # === END: GLOBAL_RESOLVER ===
 # v13.95.1: per-domain persistence, evidence trace visibility, reasoning score and human review queue.
@@ -15071,13 +15006,11 @@ _INPUT_OWNER_KEY = "_input_owner"
 _PASTE_LIMIT_NOTES = {}
 _PASTE_LIMIT_LOCK = threading.Lock()
 
-
 def _paste_file():
     try:
         return user_file("paste_accounts.txt")
     except Exception:
         return "paste_accounts.txt"
-
 
 def _inspect_file():
     try:
@@ -15085,14 +15018,12 @@ def _inspect_file():
     except Exception:
         return "inspect_cat.txt"
 
-
 _PASTE_FILE = _paste_file()
 _INSPECT_FILE = _inspect_file()
 
 _BULLET_RE = re.compile(r"^[\s\u2022\u00b7\u25cf\u2043\-\*>]+")
 _NUM_RE = re.compile(r"^\d{1,4}[.)]\s+")
 _MAILTO_RE = re.compile(r"^mailto:\s*", re.IGNORECASE)
-
 
 def _normalise_combo_line(line):
     """One pasted line -> `email:password`. Never raises, never adds anything."""
@@ -15105,13 +15036,11 @@ def _normalise_combo_line(line):
         s = s.split("|", 1)[0].strip()
     return s.rstrip(",;").strip()
 
-
 def _normalise_paste(text):
     """Whole paste -> the same lines, normalised. Blank lines are preserved."""
     if not text:
         return ""
     return "\n".join(_normalise_combo_line(_l) for _l in str(text).splitlines())
-
 
 def _read_text_file(path, cap=4096):
     try:
@@ -15121,7 +15050,6 @@ def _read_text_file(path, cap=4096):
     except Exception as e:
         warnings.warn(f"could not read {path}: {e}")
     return ""
-
 
 def _write_text_file(path, text):
     tmp = path + ".tmp"
@@ -15133,7 +15061,6 @@ def _write_text_file(path, text):
     except Exception as e:
         warnings.warn(f"could not write {path}: {e}")
 
-
 def _set_paste_note(owner, note):
     with _PASTE_LIMIT_LOCK:
         if note:
@@ -15141,11 +15068,9 @@ def _set_paste_note(owner, note):
         else:
             _PASTE_LIMIT_NOTES.pop(str(owner or "anon"), None)
 
-
 def _get_paste_note(owner):
     with _PASTE_LIMIT_LOCK:
         return _PASTE_LIMIT_NOTES.get(str(owner or "anon"), "")
-
 
 def _read_paste(owner=None):
     _own = str(owner if owner is not None else _cache_owner())
@@ -15164,7 +15089,6 @@ def _read_paste(owner=None):
         pass
     return _read_text_file(_pfile, _PASTE_MAX)
 
-
 def _on_paste_change():
     _txt = str_lit.session_state.get("bb_raw_text", "")
     _sig = (len(_txt), hash(_txt))
@@ -15173,12 +15097,10 @@ def _on_paste_change():
     str_lit.session_state["_paste_saved_sig"] = _sig
     _write_text_file(_paste_file(), _txt)
 
-
 def _on_paste_clear():
     str_lit.session_state["bb_raw_text"] = ""
     str_lit.session_state["_paste_saved_sig"] = (0, hash(""))
     _write_text_file(_paste_file(), "")
-
 
 def _on_inspect_change():
     _val = str(str_lit.session_state.get("bb_inspect_cat") or "").strip()
@@ -15187,11 +15109,9 @@ def _on_inspect_change():
         return
     _write_text_file(_ifile, _val)
 
-
 def _insp_safe(label):
     """Widget-key fragment for a category label."""
     return re.sub(r"[^a-z0-9]+", "_", str(label).lower()).strip("_") or "items"
-
 
 _input_owner = _cache_owner()
 if str_lit.session_state.get(_INPUT_OWNER_KEY) != _input_owner:
@@ -15408,13 +15328,11 @@ section_title("🔎", "Keyword Hits",
 # ---------------------------------------------------------------------------
 KW_PANEL_STATE_NAME = "kw_panel_state.json"
 
-
 def _kw_panel_state_path():
     try:
         return user_file(KW_PANEL_STATE_NAME)
     except Exception:
         return KW_PANEL_STATE_NAME
-
 
 def _kw_panel_state_load():
     """This user's panel gate. Never raises, always a dict."""
@@ -15442,7 +15360,6 @@ def _kw_panel_state_load():
         return {"open": False, "cleared": "", "trace": True,
                 "skip": "", "wmode": "auto", "wn": KW_SCAN_WORKERS}
     return out
-
 
 def _kw_panel_state_save(open_=None, cleared=None, trace=None,
                          skip=None, wmode=None, wn=None):
@@ -15474,7 +15391,6 @@ def _kw_panel_state_save(open_=None, cleared=None, trace=None,
         warnings.warn(f"could not save {KW_PANEL_STATE_NAME}: {e}")
     return cur
 
-
 def _kw_scan_settings_save():
     """The skip list and the worker controls moved: remember all three, this user only."""
     try:
@@ -15484,7 +15400,6 @@ def _kw_scan_settings_save():
             wn=str_lit.session_state.get("bb_kw_worker_n") or KW_SCAN_WORKERS)
     except Exception:
         pass
-
 
 def _kw_skip_words():
     """The skip list as a short, de-duplicated, lower-case list. Never raises.
@@ -15509,7 +15424,6 @@ def _kw_skip_words():
             break
     return out
 
-
 def _kw_skip_preset():
     """Add the suggested noise markers without overwriting anything already there.
 
@@ -15524,7 +15438,6 @@ def _kw_skip_preset():
         str_lit.session_state["bb_kw_skip_words"] = (
             (cur + ", " if cur else "") + ", ".join(add))
     _kw_scan_settings_save()
-
 
 def _kw_skip_hit(hit, words):
     """True when the message carries any skip word. Case-insensitive substring.
@@ -15541,7 +15454,6 @@ def _kw_skip_hit(hit, words):
         str(hit.get("to") or ""), str(hit.get("body") or ""))).lower()
     return any(w in blob for w in words)
 
-
 def _on_kw_panel_gate():
     """The gate moved: remember it on disk, for this user only."""
     try:
@@ -15550,7 +15462,6 @@ def _on_kw_panel_gate():
     except Exception:
         pass
 
-
 def _on_kw_trace_gate():
     """The TRACE gate moved: remember it, independently of the panel gate."""
     try:
@@ -15558,7 +15469,6 @@ def _on_kw_trace_gate():
             trace=bool(str_lit.session_state.get("bb_kw_trace_show")))
     except Exception:
         pass
-
 
 def _kw_gate_and_save():
     """The gate keeps its own file AND the shared settings file."""
@@ -15570,7 +15480,6 @@ def _kw_gate_and_save():
         _kw_settings_save()
     except Exception:
         pass
-
 
 def _kw_rehydrate_hits():
     """Put this user's own newest kw_hits file back on the panel. Never twice.
@@ -15611,7 +15520,6 @@ def _kw_rehydrate_hits():
     log_startup(f"Keyword hits restored from {stamp} ({len(loaded)} line(s)).")
     return len(loaded)
 
-
 def _on_kw_clear():
     """Empty the panel AND record the newest file as cleared, so it stays empty."""
     for _k, _v in (("kw_hits_results", []), ("kw_hits_detail", []),
@@ -15633,7 +15541,6 @@ def _on_kw_clear():
     _kw_panel_state_save(cleared=stamp)
     str_lit.session_state["_kw_flash"] = ("success", "Keyword hits cleared.")
 
-
 def _on_kw_trace_clear():
     """Empty ONLY the scan log. Hits, counts and the files on disk are untouched."""
     try:
@@ -15641,7 +15548,6 @@ def _on_kw_trace_clear():
     except Exception:
         pass
     str_lit.session_state["_kw_flash"] = ("success", "Keyword scan trace cleared.")
-
 
 # v13.86 FIX KW-MEM-3: THE OWNER GATE USED TO THROW AWAY THIS USER'S OWN
 # SETTINGS. It popped all six bb_kw_run_* keys plus the panel gate on EVERY first
@@ -15876,13 +15782,11 @@ _kw_done = {}
 _KW_ST = {}
 _KW_SCOPE_MAX = 32
 
-
 def _kw_fmt(level, step, detail=""):
     """The ONE trace line format. Pure - touches no state, safe on a worker."""
     return "%s %-5s %-9s %s" % (datetime.now().strftime("%H:%M:%S"),
                                 str(level or "INFO").upper()[:5],
                                 str(step or "")[:9], str(detail or "")[:300])
-
 
 def _kw_trace(level, step, detail=""):
     """One keyword-scan trace line into the panel. Script thread. Never raises."""
@@ -15895,14 +15799,12 @@ def _kw_trace(level, step, detail=""):
         pass
     return line
 
-
 def _kw_scope() -> str:
     """The calling thread's scope. Pinned on a worker, live on the script thread."""
     try:
         return str(_gate_scope()) or "anon"
     except Exception:
         return "anon"
-
 
 def _kw_dq(scope):
     d = _kw_done.get(scope)
@@ -15916,7 +15818,6 @@ def _kw_dq(scope):
                 _KW_ST.pop(_k, None)
     return d
 
-
 def _kw_st(scope):
     s = _KW_ST.get(scope)
     if s is None:
@@ -15924,13 +15825,11 @@ def _kw_st(scope):
         _KW_ST[scope] = s
     return s
 
-
 def keyword_hits_wanted() -> bool:
     try:
         return bool(str_lit.session_state.get("bb_kw_run_on")) and mailsearch is not None
     except Exception:
         return False
-
 
 def _kw_worker_target(pending=0) -> int:
     """How many scan workers this submit should have. Script thread only.
@@ -15957,7 +15856,6 @@ def _kw_worker_target(pending=0) -> int:
         pend = 0
     return max(KW_SCAN_WORKERS,
                min(KW_SCAN_WORKERS_MAX, KW_SCAN_WORKERS + pend // 8))
-
 
 def _kw_pool_get(pending=0):
     """The scan pool, rebuilt when the target size changes.
@@ -15991,11 +15889,9 @@ def _kw_pool_get(pending=0):
             pass
     return pool
 
-
 def kw_pending(scope=None) -> int:
     with _kw_lock:
         return int((_KW_ST.get(scope or _kw_scope()) or {}).get("inflight", 0))
-
 
 def _kw_scan_window() -> int:
     try:
@@ -16007,7 +15903,6 @@ def _kw_scan_window() -> int:
     if str_lit.session_state.get("bb_kw_run_folder") == KW_SCOPE_ALL:
         limit = min(limit, KW_WINDOW_ALL)
     return max(1, limit)
-
 
 def _kw_folders_for(mail, mode):
     if mode != KW_SCOPE_ALL:
@@ -16023,15 +15918,18 @@ def _kw_folders_for(mail, mode):
         return found[:KW_FOLDER_CAP], f"capped at {KW_FOLDER_CAP} of {len(found)} folder(s)"
     return found, ""
 
-
 def _kw_imap_open(email, password, hosts, proxies, trace, ins):
-    """Open one IMAP session. Every host on every transport, DIRECT last.
+    """Open one IMAP session. Every host on every transport, DIRECT first.
 
     v13.86 FIX KW-DIRECT-1: the scan used to be handed ONE proxy and nothing
     else, so a single dead node turned every account it touched into "unscanned"
     even though the verification for the same account had just succeeded DIRECT.
-    The proxy is a convenience here, never a requirement: each host is tried on
-    the proxy and then on DIRECT, and the deadline still stops the whole thing.
+    The proxy is a convenience here, never a requirement: the opener walks the
+    transport list per host, and the deadline still stops the whole thing.
+
+    v13.86 FIX KW-DIRECT-2: the order is the list's, and the list is direct
+    first - so every host is tried on DIRECT before the proxy. See
+    _kw_scan_pure(), which builds that list.
     """
     deadline = time.time() + KW_OPEN_BUDGET
     tries = []
@@ -16068,12 +15966,14 @@ def _kw_imap_open(email, password, hosts, proxies, trace, ins):
                     pass
     return None, "no IMAP host accepted the login"
 
-
 def _kw_pop_open(email, password, hosts, proxies, trace, ins):
-    """Open one POP3 session. Same rule: the proxy first, then DIRECT.
+    """Open one POP3 session. Same rule: DIRECT first, then the proxy.
 
     v13.86 FIX KW-DIRECT-1: a proxy that cannot carry 995 used to end the scan.
     Now the direct rung still gets its turn.
+
+    v13.86 FIX KW-DIRECT-2: and it gets it FIRST, because the transport list is
+    direct first - the proxy is the fallback, not the opening move.
     """
     deadline = time.time() + KW_POP_BUDGET
     for host in [h for h in (hosts or []) if h][:2]:
@@ -16103,7 +16003,6 @@ def _kw_pop_open(email, password, hosts, proxies, trace, ins):
                     except Exception:
                         pass
     return None, "no POP3 host accepted the login"
-
 
 def _kw_pop_scan(mail, words, limit, fields, trace):
     """POP3 body of the scan. Returns (hits, note, state).
@@ -16180,7 +16079,6 @@ def _kw_pop_scan(mail, words, limit, fields, trace):
         return hits, "no keyword matched in the scanned window", KW_STATE_CLEAR
     return hits, "", KW_STATE_HIT
 
-
 def _kw_scan_pure(combo, cfg, out):
     """One keyword scan. Writes out["state"] on EVERY path.
 
@@ -16238,10 +16136,17 @@ def _kw_scan_pure(combo, cfg, out):
     trace("INFO", "hosts", "IMAP %s | POP3 %s"
           % (",".join(imap_hosts[:3]) or "-", ",".join(pop_hosts[:2]) or "-"))
 
-    # v13.86 FIX KW-DIRECT-1: the transport list, not a single proxy. The proxy
-    # is tried first and DIRECT is always appended, so a dead node costs one
-    # attempt instead of the account.
-    proxies = []
+    # v13.86 FIX KW-DIRECT-1: the transport list, not a single proxy. A dead node
+    # costs one attempt instead of the account.
+    #
+    # v13.86 FIX KW-DIRECT-2: AND DIRECT GOES FIRST. KW-DIRECT-1 still appended
+    # the proxy and then DIRECT, so every account paid a dead node's timeout
+    # before its own working transport was even reached - the same thirty
+    # unscanned accounts, only slower. DIRECT is index 0 now and the sampled
+    # proxy is the fallback behind it: the verification for these accounts had
+    # already succeeded direct, so the scan opens direct too. With proxies off or
+    # an empty pool the list is exactly [None], which is plain direct.
+    proxies = [None]
     if cfg.get("use_proxy"):
         try:
             _px1 = sample_alive_proxy(domain=email.split("@")[-1])
@@ -16249,7 +16154,6 @@ def _kw_scan_pure(combo, cfg, out):
             _px1 = None
         if _px1:
             proxies.append(_px1)
-    proxies.append(None)
     trace("INFO", "proxy", " -> ".join(px_tag(p) if p else "direct" for p in proxies))
 
     mail = None
@@ -16351,7 +16255,6 @@ def _kw_scan_pure(combo, cfg, out):
     except Exception:
         pass
 
-
 def _kw_scan_worker(combo, cfg, entry, scope, task_cfg):
     res = {"email": "", "hits": [], "trace": [], "entry": entry, "scope": scope,
            "state": KW_STATE_CLEAR, "skipped_n": 0, "combo": str(combo)}
@@ -16369,7 +16272,6 @@ def _kw_scan_worker(combo, cfg, entry, scope, task_cfg):
             _kw_dq(scope).append(res)
             _st = _kw_st(scope)
             _st["inflight"] = max(0, int(_st.get("inflight", 0)) - 1)
-
 
 def kw_scan_submit(combo, entry=None):
     if not keyword_hits_wanted():
@@ -16417,7 +16319,6 @@ def kw_scan_submit(combo, entry=None):
         return False
     return True
 
-
 def kw_scan_resubmit(combo, entry=None):
     """Re-queue ONE account for the scan only - no re-check, no new verdict.
 
@@ -16461,7 +16362,6 @@ def kw_scan_resubmit(combo, entry=None):
         _kw_trace("ERR", "resubmit", "%s: %s" % (type(e).__name__, e))
         return False
     return True
-
 
 def _kw_note_outcome(item):
     """Count one finished scan by its state, and keep the unscanned queue.
@@ -16508,7 +16408,6 @@ def _kw_note_outcome(item):
             str_lit.session_state["kw_unscanned_n"] = len(_lst)
     except Exception:
         pass
-
 
 def _kw_apply(item):
     hits = item.get("hits") or []
@@ -16576,7 +16475,6 @@ def _kw_apply(item):
     except Exception:
         pass
 
-
 def kw_drain(wait=0.0):
     scope = _kw_scope()
     deadline = time.time() + float(wait or 0)
@@ -16598,7 +16496,6 @@ def kw_drain(wait=0.0):
         except Exception:
             pass
     return moved
-
 
 # ==========================================================================
 # v13.86 - THE CREDENTIALS SORTER
@@ -16867,13 +16764,11 @@ _CS_PRE_MAP = {
     "SMTP Failed": lambda: smtp_skipped,
 }
 
-
 def _cs_get_global_workers() -> int:
     try:
         return max(1, min(16, int(_gr_get_settings().get("global_search_workers") or _CS_LOOKUP_WORKERS)))
     except Exception:
         return _CS_LOOKUP_WORKERS
-
 
 def _cs_lookup_batch() -> int:
     """How many unresolved domains one Search Global press may take."""
@@ -16883,7 +16778,6 @@ def _cs_lookup_batch() -> int:
     except Exception:
         return _CS_LOOKUP_CAP
 
-
 def _cs_flag(country):
     if country == _CS_PROVIDERS_GROUP:
         return _CS_PROVIDERS_FLAG
@@ -16892,13 +16786,11 @@ def _cs_flag(country):
         return _CS_GLOBAL_FLAG
     return "".join(chr(0x1F1E6 + ord(_ch) - 65) for _ch in _row[0])
 
-
 def _cs_code(country):
     if country == _CS_PROVIDERS_GROUP:
         return _CS_PROVIDERS_CODE
     _row = _CS_BY_NAME.get(country)
     return _row[0] if _row else "GL"
-
 
 def _cs_region(country):
     if country == _CS_PROVIDERS_GROUP:
@@ -16906,11 +16798,9 @@ def _cs_region(country):
     _row = _CS_BY_NAME.get(country)
     return _row[2] if _row else _CS_GLOBAL
 
-
 def _cs_point(country):
     _row = _CS_BY_NAME.get(country)
     return (_row[3], _row[4]) if _row else None
-
 
 def _cs_group_rank(key):
     if key == _CS_GLOBAL:
@@ -16919,13 +16809,11 @@ def _cs_group_rank(key):
         return 1
     return 0
 
-
 def _cs_path():
     try:
         return user_file(_CS_FILE_NAME)
     except Exception:
         return _CS_FILE_NAME
-
 
 def _cs_sel_path():
     try:
@@ -16933,13 +16821,11 @@ def _cs_sel_path():
     except Exception:
         return _CS_SEL_NAME
 
-
 def _cs_checked_path():
     try:
         return user_file(_CS_CHECKED_NAME)
     except Exception:
         return _CS_CHECKED_NAME
-
 
 def _cs_load_map():
     _p = _cs_path()
@@ -16961,7 +16847,6 @@ def _cs_load_map():
             _out[_k] = _v
     return _out
 
-
 def _cs_save_map(mapping):
     try:
         with file_write_lock:
@@ -16969,7 +16854,6 @@ def _cs_save_map(mapping):
                                                       sort_keys=True))
     except Exception as _e:
         warnings.warn(f"could not save {_CS_FILE_NAME}: {_e}")
-
 
 def _cs_save_sel():
     try:
@@ -16983,7 +16867,6 @@ def _cs_save_sel():
             _atomic_write_text(_cs_sel_path(), json.dumps(_payload, indent=1))
     except Exception as _e:
         warnings.warn(f"could not save {_CS_SEL_NAME}: {_e}")
-
 
 def _cs_load_checked():
     """Domains already searched and still unresolved, per user."""
@@ -17005,7 +16888,6 @@ def _cs_load_checked():
     except Exception:
         return {}
 
-
 def _cs_save_checked(mapping):
     try:
         with file_write_lock:
@@ -17015,7 +16897,6 @@ def _cs_save_checked(mapping):
     except Exception as _e:
         warnings.warn(f"could not save {_CS_CHECKED_NAME}: {_e}")
         return False
-
 
 def _cs_mark_checked(domains):
     """Move searched-but-unresolved domains out of the unresolved list."""
@@ -17040,7 +16921,6 @@ def _cs_mark_checked(domains):
                 str_lit.session_state.get("cs_checked_ver"), 0, 0, 1_000_000_000) + 1
     return _added
 
-
 def _cs_uncheck(domains):
     """Put checked domains back into the unresolved Global list."""
     if isinstance(domains, str):
@@ -17058,7 +16938,6 @@ def _cs_uncheck(domains):
             str_lit.session_state.get("cs_checked_ver"), 0, 0, 1_000_000_000) + 1
     return _removed
 
-
 def _cs_provider_root(domain):
     _labels = [p for p in str(domain or "").lower().strip().strip(".").split(".") if p]
     if len(_labels) < 2:
@@ -17066,7 +16945,6 @@ def _cs_provider_root(domain):
     if len(_labels) >= 3 and ".".join(_labels[-2:]) in _CS_MULTI_SUFFIX:
         return ".".join(_labels[-3:])
     return ".".join(_labels[-2:])
-
 
 def _cs_tld_country(domain):
     """Country implied by the domain's country-code TLD, or None.
@@ -17088,7 +16966,6 @@ def _cs_tld_country(domain):
         return _hit
     return None
 
-
 def _cs_well_known_country(domain):
     """Country from the curated preset table, exact domain first then the root."""
     _d = str(domain or "").lower().strip().strip(".")
@@ -17104,7 +16981,6 @@ def _cs_well_known_country(domain):
             return _hit
     return None
 
-
 def _cs_discover_country(domain, force_refresh=False):
     _ts = datetime.now().strftime("%H:%M:%S")
     _details = resolve_global_domain_details(domain, force_refresh=force_refresh)
@@ -17113,7 +16989,6 @@ def _cs_discover_country(domain, force_refresh=False):
     if _ctry in _CS_BY_NAME:
         return _ctry, f"{_ts} MATCH {domain:<28} -> {_ctry} [CONFIDENCE:{_details.get('confidence','unknown')} | {_clean_trace}]", _details
     return "", f"{_ts} MISS  {domain:<28} -> Global [company country unverified | {_clean_trace}]", _details
-
 
 def _cs_discover_batch(domains, progress_cb=None, workers=None, force_refresh=False):
     # Capture per-user storage, settings and secrets on the Streamlit thread.
@@ -17206,14 +17081,11 @@ def _cs_discover_batch(domains, progress_cb=None, workers=None, force_refresh=Fa
         pass
     return _results, _found, _traces
 
-
-
 def _cs_manual_path():
     try:
         return user_file("domain_country_manual_overrides.json")
     except Exception:
         return "domain_country_manual_overrides.json"
-
 
 def _cs_load_manual_overrides():
     try:
@@ -17241,7 +17113,6 @@ def _cs_load_manual_overrides():
     except Exception:
         return {}
 
-
 def _cs_save_manual_overrides(mapping):
     try:
         with file_write_lock:
@@ -17250,7 +17121,6 @@ def _cs_save_manual_overrides(mapping):
     except Exception as exc:
         warnings.warn(f"could not save manual domain overrides: {exc}")
         return False
-
 
 def _cs_source_lines(source):
     _fn = _CS_PRE_MAP.get(source)
@@ -17267,7 +17137,6 @@ def _cs_source_lines(source):
             return []
     return []
 
-
 def _cs_source_count(source):
     _fn = _CS_PRE_MAP.get(source)
     if _fn is not None:
@@ -17282,7 +17151,6 @@ def _cs_source_count(source):
         except Exception:
             return 0
     return 0
-
 
 def _cs_rows(source, mapping, ver):
     _lines = _cs_source_lines(source)
@@ -17306,14 +17174,12 @@ def _cs_rows(source, mapping, ver):
     str_lit.session_state["_cs_rows_cache"] = {"key": _key, "rows": _out}
     return list(_out)
 
-
 def _cs_groups(rows, mode):
     _g = {}
     for _line, _dom, _ctry, _reg in rows:
         _k = _dom if mode == "Domain" else (_ctry if mode == "Country" else _reg)
         _g.setdefault(_k, []).append(_line)
     return _g
-
 
 def _cs_key_label(key, mode):
     _k = str(key or "")
@@ -17325,7 +17191,6 @@ def _cs_key_label(key, mode):
         return (_CS_GLOBAL_FLAG + " Global") if _k == _CS_GLOBAL else _k
     return _k
 
-
 def _cs_build_label(keys, mode):
     _parts = [_cs_key_label(_k, mode) for _k in keys if _k]
     if not _parts:
@@ -17333,7 +17198,6 @@ def _cs_build_label(keys, mode):
     if len(_parts) == 1:
         return _CS_MARK + " " + _parts[0]
     return _CS_MARK + " " + ", ".join(_parts[:-1]) + " and " + _parts[-1]
-
 
 def _cs_label():
     try:
@@ -17346,7 +17210,6 @@ def _cs_label():
     if _mode not in _CS_MODES or not _keys:
         return ""
     return _cs_build_label(_keys, _mode)
-
 
 def _cs_selection_lines():
     _lbl = _cs_label()
@@ -17366,10 +17229,8 @@ def _cs_selection_lines():
         _out.extend(_groups[_k])
     return _out
 
-
 def _cs_selection_combos():
     return [_combo_only(_l) for _l in _cs_selection_lines() if ":" in _l]
-
 
 def _cs_on_clear_click():
     str_lit.session_state["cs_keys"] = []
@@ -17377,17 +17238,13 @@ def _cs_on_clear_click():
     _cs_save_sel()
     str_lit.session_state["_cs_flash"] = ("success", "Selection cleared.")
 
-
 def _cs_on_mode_change():
     str_lit.session_state["cs_keys"] = []
     str_lit.session_state["cs_sent"] = False
     _cs_save_sel()
 
-
 def _cs_on_pick_change():
     str_lit.session_state["cs_sent"] = False
-
-
 
 # v13.95.5 AUDIT PATCH — top-down initialization, worker attribution, and decision consistency.
 # Fixes: multilingual official address extraction, provider challenge semantics,
@@ -17398,7 +17255,6 @@ def _cs_on_pick_change():
 _GR_RESOLVER_SCHEMA_VERSION = 5
 _GR_REVIEW_SCHEMA_VERSION = 2
 _GR_REVIEW_LOCK = threading.RLock()
-
 
 def _gr_extract_org_country_from_text(text: str) -> Optional[str]:
     """Extract company HQ only from explicit HQ wording or a real address context.
@@ -17490,7 +17346,6 @@ def _gr_extract_org_country_from_text(text: str) -> Optional[str]:
             return name
     return None
 
-
 def _gr_extract_structured_country_from_html(html_txt: str) -> Optional[str]:
     """Read country only from Organization/LocalBusiness address structures."""
     if not html_txt:
@@ -17562,7 +17417,6 @@ def _gr_extract_structured_country_from_html(html_txt: str) -> Optional[str]:
             continue
     return None
 
-
 def _gr_extract_structured_org_address_from_html(html_txt: str) -> Optional[str]:
     """Extract PostalAddress only when attached to a schema.org organization."""
     if not html_txt:
@@ -17616,7 +17470,6 @@ def _gr_extract_structured_org_address_from_html(html_txt: str) -> Optional[str]
         except Exception:
             continue
     return None
-
 
 def _gr_company_site_evidence(domain: str):
     """Fetch likely official pages and parse JSON-LD, address tags and visible text.
@@ -17716,12 +17569,9 @@ def _gr_company_site_evidence(domain: str):
         state = "unreachable_or_error"
     return None, "OFFICIAL_SITE:" + state + "(" + ",".join(notes[:10]) + ")", "unknown", None, None
 
-
-
 # Keep a stable alias to the v13.94 resolver. Its provider adapters and UI contracts
 # remain intact; this wrapper upgrades persistence and per-domain trace semantics.
 _gr_v1394_resolve_global_domain_details = resolve_global_domain_details
-
 
 def _gr_review_upsert(domain: str, details: dict) -> None:
     """Persist a per-domain pending review item in the UI's canonical flat schema."""
@@ -17761,7 +17611,6 @@ def _gr_review_upsert(domain: str, details: dict) -> None:
             _gr_save_review_queue(queue)
     except Exception:
         pass
-
 
 def resolve_global_domain_details(domain: str, force_refresh: bool = False) -> dict:
     clean = _gr_normalize_domain_input(domain)
@@ -17844,7 +17693,6 @@ def resolve_global_domain_details(domain: str, force_refresh: bool = False) -> d
         pass
     return details
 
-
 def _cs_country_of(domain, mapping):
     """Canonical sorter lookup, one definition only.
 
@@ -17905,7 +17753,6 @@ def _cs_country_of(domain, mapping):
     if tld_country:
         return tld_country
     return _CS_GLOBAL
-
 
 def _cs_set_manual_override(domain, country):
     """Save a country assignment, or reset Global back to unresolved."""
@@ -17999,7 +17846,6 @@ def _cs_set_manual_override(domain, country):
         return d not in _cs_load_manual_overrides()
     return _cs_load_manual_overrides().get(d) == country
 
-
 def _cs_remove_manual_override(domain):
     d = _gr_normalize_domain_input(domain)
     overrides = _cs_load_manual_overrides()
@@ -18049,7 +17895,6 @@ def _cs_remove_manual_override(domain):
         pass
     return d not in _cs_load_manual_overrides()
 
-
 def _gr_review_decide(domain: str, action: str, country: Optional[str] = None, note: str = "") -> bool:
     """Public callback for review UI: accept, edit-and-accept, or decline."""
     d = _gr_normalize_domain_input(domain)
@@ -18092,13 +17937,11 @@ def _gr_review_decide(domain: str, action: str, country: Optional[str] = None, n
                 "reviewed_at": now}
     return _gr_save_review_queue(queue)
 
-
 def _cs_trace_path():
     try:
         return Path(user_file("global_search_trace_log.json"))
     except Exception:
         return Path("global_search_trace_log.json")
-
 
 def _cs_load_trace_log():
     try:
@@ -18110,7 +17953,6 @@ def _cs_load_trace_log():
     except Exception:
         return []
 
-
 def _cs_save_trace_log(traces):
     try:
         _payload = [str(x) for x in (traces or []) if str(x).strip()][-250:]
@@ -18121,7 +17963,6 @@ def _cs_save_trace_log(traces):
         return True
     except Exception:
         return False
-
 
 _cs_owner = _cache_owner()
 if str_lit.session_state.get(_CS_OWNER_KEY) != _cs_owner:
@@ -22004,7 +21845,29 @@ if _AI is not None:
 # closes (it does not close until well past block 106). It rebuilds the two tabs
 # from what is already restored and starts nothing - no pool work, no executor,
 # no verdict.
+#
+# v13.86 FIX KW-BTNKEY-1: THE RE-SCAN BUTTON HAD NO KEY, AND KEYING IT ALONE WOULD
+# NOT HAVE BEEN ENOUGH. render_kw_panel() is called at MODULE level and again from
+# block 106 after EVERY drain, so the button was constructed many times inside one
+# script run and every construction minted another auto-id - the fatal
+# StreamlitDuplicateElementId at the button line, which took the whole page down
+# the moment anything was unscanned. The button carries a fixed key per surface
+# now (kw_btn_rescan in the tab slot, kw_btn_rescan_live under the controls), and
+# _KW_BTN_PAINTED makes it paint ONCE per surface per run, so the container holds
+# one button however often the panel repaints.
+#
+# v13.86 FIX KW-COUNT-1: AND "STILL SCANNING" STOPS OUTLIVING THE RUN. The cyan
+# in-flight figure was drawn whenever kw_pending() was non-zero, so the moment
+# block 106's finally printed "Check Complete" the line above it still read
+# "3 still scanning" - the drain had not been allowed to settle first. Block 106
+# drains, then sets kw_scan_settled and repaints; this block shows "still
+# scanning" only while the run is live and "queued" once it is settled, and the
+# footer note says which of the two it is.
 _kw_panel = {"head": None, "trace": None, "rescan": None}
+# KW-BTNKEY-1: which surfaces have already been given their Re-scan button this
+# run. Module level, so it resets with every script run - which is exactly the
+# lifetime a duplicate widget id has.
+_KW_BTN_PAINTED = set()
 
 _KW_ROW_CAP = 0           # 0 = no cap; every row is drawn, the scroller holds them
 _KW_TRACE_CAP = 0         # 0 = no cap; every trace line is drawn, the scroller holds it
@@ -22478,6 +22341,15 @@ def _kw_hits_html(rows, counts):
 
     v13.86 FIX KW-SKIP-1: AND A FIFTH - SKIPPED BY LIST. A mail the skip list
     removed is neither a hit nor clean, so it is its own figure beside the rest.
+
+    v13.86 FIX KW-COUNT-1: AND THE FOURTH FIGURE NOW KNOWS WHEN THE RUN IS OVER.
+    kw_pending() is non-zero for as long as any scan is queued, which outlasts the
+    run - so at the instant block 106 printed "Check Complete" the line above it
+    still said "3 still scanning", because the drain had not been given the chance
+    to settle. kw_scan_settled is set by block 106's finally AFTER kw_drain(45s)
+    returns; while it is unset the figure reads "still scanning", once it is set
+    it reads "queued" and the footer note says the run is finished and the rest
+    lands on the next load.
     """
     _occ = (sum(int(v or 0) for v in counts.values())
             or sum(int(r.get("total") or 0) for r in rows))
@@ -22498,6 +22370,10 @@ def _kw_hits_html(rows, counts):
         _pend_n = int(kw_pending() or 0)
     except Exception:
         _pend_n = 0
+    try:
+        _settled = bool(str_lit.session_state.get("kw_scan_settled"))
+    except Exception:
+        _settled = False
     out = [
         "<div style='font-size:13px;margin:0 0 6px 0;opacity:.95'><b>"
         + str(len(rows)) + "</b> hit message(s) &middot; <b>" + str(_occ)
@@ -22508,7 +22384,8 @@ def _kw_hits_html(rows, counts):
         + ((" &middot; <b style='color:#f59e0b'>" + str(_unsc_n)
             + "</b> unscanned") if _unsc_n else "")
         + ((" &middot; <b style='color:#22d3ee'>" + str(_pend_n)
-            + "</b> still scanning") if _pend_n else "")
+            + "</b> " + ("queued" if _settled else "still scanning"))
+           if _pend_n else "")
         + "</div>"
     ]
     if _unsc_n:
@@ -22524,8 +22401,8 @@ def _kw_hits_html(rows, counts):
             "margin:0 0 8px 0;font-size:11.5px'>"
             "<b>Never opened - these are NOT zero hits.</b> The mailbox could not "
             "be reached, so nothing was read for them. Press <b>Re-scan</b> below to "
-            "queue exactly these again, or re-run those combos with Proxy Mode "
-            "Engine = off (DIRECT).<div style="
+            "queue exactly these again - the scan tries DIRECT first and only falls "
+            "back to the proxy, so a retry is not the same wall again.<div style="
             "'font-family:ui-monospace,monospace;white-space:pre-wrap;"
             "word-break:break-word;overflow-wrap:anywhere;margin-top:4px'>"
             + html.escape("\n".join(_shown))
@@ -22560,15 +22437,27 @@ def _kw_hits_html(rows, counts):
                    "lines themselves are intact in the bucket and in the ZIP."
                    "</div>")
     if _pend_n:
-        out.append(
-            "<div style='font-size:11.5px;opacity:.85;margin-top:4px;"
-            "border-left:3px solid #22d3ee;padding:5px 9px;border-radius:6px;"
-            "background:rgba(34,211,238,.07)'>"
-            + str(_pend_n) + " scan(s) are still running for this run - the figures "
-            "above are what has already landed, not the total. They are not zero "
-            "hits and they are not unscanned: they are queued. Their hits land here "
-            "as they finish, and every page load keeps draining them."
-            "</div>")
+        if _settled:
+            out.append(
+                "<div style='font-size:11.5px;opacity:.85;margin-top:4px;"
+                "border-left:3px solid #22d3ee;padding:5px 9px;border-radius:6px;"
+                "background:rgba(34,211,238,.07)'>"
+                "The run is finished. " + str(_pend_n) + " scan(s) were still "
+                "queued when it ended, so the figures above are what had landed by "
+                "then - not a verdict on those accounts. They are not zero hits and "
+                "they are not unscanned: they are still being read. Their hits land "
+                "here on the next page load, which drains them."
+                "</div>")
+        else:
+            out.append(
+                "<div style='font-size:11.5px;opacity:.85;margin-top:4px;"
+                "border-left:3px solid #22d3ee;padding:5px 9px;border-radius:6px;"
+                "background:rgba(34,211,238,.07)'>"
+                + str(_pend_n) + " scan(s) are still running for this run - the figures "
+                "above are what has already landed, not the total. They are not zero "
+                "hits and they are not unscanned: they are queued. Their hits land here "
+                "as they finish, and every page load keeps draining them."
+                "</div>")
     return "".join(out)
 
 def _kw_trace_html(trace):
@@ -22606,6 +22495,10 @@ def _kw_rescan_unscanned():
     v13.86 FIX KW-DIRECT-1: and a retry now has somewhere to go - the scan falls
     back to DIRECT, so re-running these is not the same proxy wall again. The
     message says so, and says the scans are running.
+
+    v13.86 FIX KW-DIRECT-2: DIRECT is no longer the fallback, it is the first
+    rung - _kw_scan_pure() puts it at index 0 and the sampled proxy behind it, so
+    the retry opens direct before it costs a dead node's timeout.
     """
     try:
         pending = list(str_lit.session_state.get("kw_unscanned") or [])
@@ -22626,9 +22519,10 @@ def _kw_rescan_unscanned():
     str_lit.session_state["_kw_rescan_flash"] = (
         "success" if sent else "warning",
         (f"Re-queued **{sent}** unscanned account(s) for the scan only - no "
-         f"re-check, no new verdict. They are running now and each one tries the "
-         f"proxy and then DIRECT; the panel updates as they finish and an account "
-         f"drops off this list the moment it opens." if sent else
+         f"re-check, no new verdict. They are running now and each one opens "
+         f"DIRECT first, falling back to the proxy only if direct fails; the panel "
+         f"updates as they finish and an account drops off this list the moment it "
+         f"opens." if sent else
          "The scan queue is full - nothing re-queued. Try again in a moment."))
 
 def render_kw_panel():
@@ -22688,6 +22582,14 @@ def render_kw_panel():
     something is unscanned. This function is called by block 106 after every
     drain, so the button exists during the run instead of appearing on the next
     load. It paints into its own slot and never into the hits.
+
+    v13.86 FIX KW-BTNKEY-1: AND IT IS PAINTED ONCE PER SURFACE PER RUN, WITH A
+    FIXED KEY. Called at module level and again after every drain, this function
+    used to build the button on every call and every build minted a new auto-id -
+    which is the fatal StreamlitDuplicateElementId at the button line. The slot
+    name is the dedupe token, the key is fixed per slot, and a slot is written
+    once, so the container holds exactly one button however often the panel
+    repaints.
     """
     if not str_lit.session_state.get("bb_kw_panel_show"):
         return
@@ -22741,14 +22643,21 @@ def render_kw_panel():
         row_target.markdown("**Scanning** - no hit row yet. The trace below is the "
                             "scan's own log, not a hit list.")
 
+    # KW-BTNKEY-1: one button per surface per run, fixed key per surface.
     if unsc_n and btn_target is not None:
-        btn_target.button(
-            f"↻ Re-scan {unsc_n} unscanned", width="stretch",
-            on_click=_kw_rescan_unscanned,
-            help="Re-queues exactly the accounts that could not be opened, for the "
-                 "scan only. No re-check and no new verdict - the account keeps the "
-                 "verdict it already has. Each retry tries the proxy and then DIRECT, "
-                 "and an account drops off the list the moment it finally opens.")
+        _btn_slot = "rescan" if _kw_panel.get("rescan") is not None else "live"
+        if _btn_slot not in _KW_BTN_PAINTED:
+            _KW_BTN_PAINTED.add(_btn_slot)
+            btn_target.button(
+                f"↻ Re-scan {unsc_n} unscanned", width="stretch",
+                key=("kw_btn_rescan" if _btn_slot == "rescan"
+                     else "kw_btn_rescan_live"),
+                on_click=_kw_rescan_unscanned,
+                help="Re-queues exactly the accounts that could not be opened, for the "
+                     "scan only. No re-check and no new verdict - the account keeps the "
+                     "verdict it already has. Each retry opens DIRECT first and only "
+                     "falls back to the proxy, and an account drops off the list the "
+                     "moment it finally opens.")
 
     if not str_lit.session_state.get("bb_kw_trace_show", True):
         return
@@ -22927,6 +22836,8 @@ if start_engine_btn:
     # with them, so a new run never opens onto the last run's unscanned accounts.
     # v13.86 FIX KW-SKIP-1: the skipped figure resets with them, for the same
     # reason - it belongs to one run.
+    # v13.86 FIX KW-COUNT-1: and the settled marker clears with them, so the new
+    # run shows "still scanning" again while its own queue is live.
     str_lit.session_state["kw_counts"] = {}
     str_lit.session_state["kw_trace"] = []
     str_lit.session_state["kw_hits_detail"] = []
@@ -22935,6 +22846,7 @@ if start_engine_btn:
     str_lit.session_state["kw_scanned_n"] = 0
     str_lit.session_state["kw_cleared_n"] = 0
     str_lit.session_state["kw_skipped_n"] = 0
+    str_lit.session_state["kw_scan_settled"] = False
     if _sentinel is not None:
         _sentinel.expect(
             "run", "The run finished without producing a single result",
@@ -23777,8 +23689,25 @@ if start_engine_btn:
             # it is still a dent: the queue is three workers against 13-30s scans
             # and a run ends with it full. Block 105 drains on every later load,
             # which is what finishes the rest.
+            #
+            # v13.86 FIX KW-COUNT-1: AND THE COUNT IS ALLOWED TO SETTLE BEFORE
+            # ANYTHING REPORTS ON IT. The drain above returns the moment the queue
+            # empties or the 45s are gone; only then is kw_scan_settled raised and
+            # the panel repainted, so the "still scanning" figure is read against
+            # the state the drain actually left instead of the one it found. The
+            # panel then says "queued" for whatever outlived the run, and the
+            # completion line below is written after that repaint - which is what
+            # stops "3 still scanning" and "Check Complete" appearing together.
             try:
                 kw_drain(wait=45.0)
+            except Exception:
+                pass
+            try:
+                str_lit.session_state["kw_scan_settled"] = True
+            except Exception:
+                pass
+            try:
+                render_kw_panel()
             except Exception:
                 pass
             # v13.86 FIX KW-COVERAGE-1: THE SHORTFALL AS A NUMBER. Queued is what
