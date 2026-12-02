@@ -21604,6 +21604,21 @@ if _AI is not None:
 # used to give up when the hit list was empty, which threw away a trace that had
 # been written before the first hit landed - it restores either list now.
 #
+# v13.86 FIX KW-LIVE-3: THE RELOAD BROUGHT THE ROWS BACK AND NOTHING ELSE. Block
+# 087's _kw_rehydrate_hits() runs at load and refills the ROW LIST before the
+# first paint ever happens, so the "nothing here" guard was already false and the
+# mirror was never read: the counts table, the scanned-clean figure, the unscanned
+# strip and the whole trace stayed gone, and the summary fell back to summing the
+# rows it had (26 hits/34 occurrences read back as 25/32). Three changes end it:
+#   * the four counters and the unscanned list go INTO the mirror;
+#   * the restore fills each field only where the session is missing it, instead
+#     of giving up when any one list is present;
+#   * the restore runs on a FRESH SESSION only. A rerun keeps session_state, so a
+#     rerun must not restore over live data - and must not resurrect a panel the
+#     user just cleared. `_kw_painted` is that marker: absent on a reload, set by
+#     the first paint, so the mirror is read once per fresh session and never on
+#     a rerun.
+#
 # v13.86 FIX KW-13: A RELOAD REBUILT NOTHING. A refresh never sets
 # start_engine_btn, and block 106 is the body of the try INSIDE the branch below,
 # so on a reload neither the tabs nor their slots were ever created - the Live
@@ -21624,6 +21639,7 @@ _KW_HEALED = {"stamp": ""}
 KW_LIVE_STATE_NAME = "kw_live_state.json"
 _KW_LIVE_SAVE_MAX = 2000
 _KW_LIVE_SAVE_EVERY = 1.0
+_KW_LIVE_UNSC_MAX = 200
 # KW-LIVE-2: a process fallback only - the real gate is the per-session stamp.
 _KW_LIVE_LAST = {"ts": 0.0}
 
@@ -21637,7 +21653,8 @@ def _kw_live_state_path():
 
 def _kw_live_state_load():
     """This user's mirrored panel state. Never raises, always a dict."""
-    out = {"lines": [], "counts": {}, "trace": [], "saved_at": ""}
+    out = {"lines": [], "counts": {}, "trace": [], "unscanned": [],
+           "unscanned_n": 0, "cleared_n": 0, "scanned_n": 0, "saved_at": ""}
     path = _kw_live_state_path()
     try:
         if not os.path.exists(path):
@@ -21647,12 +21664,19 @@ def _kw_live_state_load():
         if isinstance(_data, dict):
             out["lines"] = [str(_x) for _x in (_data.get("lines") or [])][-_KW_LIVE_SAVE_MAX:]
             out["trace"] = [str(_x) for _x in (_data.get("trace") or [])][-KW_TRACE_MAX:]
+            out["unscanned"] = [str(_x) for _x in (_data.get("unscanned") or [])][-_KW_LIVE_UNSC_MAX:]
             _c = _data.get("counts")
             if isinstance(_c, dict):
                 out["counts"] = {str(_k): int(_v or 0) for _k, _v in _c.items()}
+            for _k in ("unscanned_n", "cleared_n", "scanned_n"):
+                try:
+                    out[_k] = int(_data.get(_k) or 0)
+                except Exception:
+                    out[_k] = 0
             out["saved_at"] = str(_data.get("saved_at") or "")
     except Exception:
-        return {"lines": [], "counts": {}, "trace": [], "saved_at": ""}
+        return {"lines": [], "counts": {}, "trace": [], "unscanned": [],
+                "unscanned_n": 0, "cleared_n": 0, "scanned_n": 0, "saved_at": ""}
     return out
 
 
@@ -21666,12 +21690,20 @@ def _kw_live_state_save(force=False):
     v13.86 FIX KW-LIVE-2: the stamp is per session now. Held in a module dict it
     was rebuilt at 0.0 on every script run, so the gate never held and every
     paint rewrote the whole mirror under the write lock.
+
+    v13.86 FIX KW-LIVE-3: the unscanned list and the three counters are carried
+    too. Without them a reload showed hits with "0 scanned clean" and no amber
+    strip at all.
     """
     now = time.time()
     try:
         _lines = list(str_lit.session_state.get("kw_hits_results") or [])
         _trace = list(str_lit.session_state.get("kw_trace") or [])
         _counts = dict(str_lit.session_state.get("kw_counts") or {})
+        _unsc = list(str_lit.session_state.get("kw_unscanned") or [])
+        _unsc_n = int(str_lit.session_state.get("kw_unscanned_n") or 0)
+        _cleared_n = int(str_lit.session_state.get("kw_cleared_n") or 0)
+        _scanned_n = int(str_lit.session_state.get("kw_scanned_n") or 0)
     except Exception:
         return
     if not force and (_lines or _trace):
@@ -21689,7 +21721,11 @@ def _kw_live_state_save(force=False):
     payload = {"saved_at": datetime.now().strftime("%Y-%m-%d %H:%M:%S"),
                "lines": _lines[-_KW_LIVE_SAVE_MAX:],
                "counts": _counts,
-               "trace": _trace[-KW_TRACE_MAX:]}
+               "trace": _trace[-KW_TRACE_MAX:],
+               "unscanned": _unsc[-_KW_LIVE_UNSC_MAX:],
+               "unscanned_n": _unsc_n,
+               "cleared_n": _cleared_n,
+               "scanned_n": _scanned_n}
     path = _kw_live_state_path()
     tmp = path + ".tmp"
     try:
@@ -21702,40 +21738,53 @@ def _kw_live_state_save(force=False):
 
 
 def _kw_live_state_restore():
-    """Put the mirrored panel back after a reload. Only when BOTH lists are empty.
+    """Put the mirrored panel back after a reload. Fresh session only.
 
-    A rerun keeps session_state, so a rerun never restores over live data - only a
-    reload, where both lists are genuinely gone, reaches the file.
+    v13.86 FIX KW-LIVE-3: FIELD BY FIELD, AND ONLY WHERE THE SESSION IS MISSING IT.
+    The old shape bailed out entirely as soon as either list was populated, and
+    block 087's load-time rehydrate populates the row list before the first paint
+    - so the counts, the unscanned strip and the trace were never restored. Each
+    field is filled on its own now, and the return value counts what was filled so
+    the caller can tell "restored something" from "nothing to restore".
 
-    v13.86 FIX KW-LIVE-2: either list is enough. The old guard demanded hit lines
-    and threw away a trace written before the first hit landed, which is exactly
-    the mid-run reload the mirror exists for.
+    The caller decides WHEN (see _kw_painted): once per fresh session, never on a
+    rerun, so live data is never overwritten and a clear is never undone.
     """
-    try:
-        if str_lit.session_state.get("kw_hits_results"):
-            return 0
-        if str_lit.session_state.get("kw_trace"):
-            return 0
-    except Exception:
-        return 0
     _state = _kw_live_state_load()
-    _lines = _state.get("lines") or []
-    _trace = _state.get("trace") or []
-    if not _lines and not _trace:
-        return 0
+    _got = 0
     try:
-        str_lit.session_state["kw_hits_results"] = _lines[-KW_BUCKET_MAX:]
-        str_lit.session_state["kw_counts"] = dict(_state.get("counts") or {})
-        if _trace:
-            str_lit.session_state["kw_trace"] = list(_trace)[-KW_TRACE_MAX:]
+        if not str_lit.session_state.get("kw_hits_results") and _state.get("lines"):
+            str_lit.session_state["kw_hits_results"] = \
+                list(_state["lines"])[-KW_BUCKET_MAX:]
+            _got += 1
+        if not str_lit.session_state.get("kw_counts") and _state.get("counts"):
+            str_lit.session_state["kw_counts"] = dict(_state["counts"])
+            _got += 1
+        if not str_lit.session_state.get("kw_trace") and _state.get("trace"):
+            str_lit.session_state["kw_trace"] = \
+                list(_state["trace"])[-KW_TRACE_MAX:]
+            _got += 1
+        if not str_lit.session_state.get("kw_unscanned") and _state.get("unscanned"):
+            str_lit.session_state["kw_unscanned"] = \
+                list(_state["unscanned"])[-_KW_LIVE_UNSC_MAX:]
+            _got += 1
+        for _k in ("kw_unscanned_n", "kw_cleared_n", "kw_scanned_n"):
+            if not int(str_lit.session_state.get(_k) or 0):
+                _v = int(_state.get(_k[3:]) or 0)
+                if _v:
+                    str_lit.session_state[_k] = _v
+                    _got += 1
     except Exception:
-        return 0
-    try:
-        log_startup(f"Keyword panel restored from {KW_LIVE_STATE_NAME} "
-                    f"({len(_lines)} hit line(s), {len(_trace)} trace line(s)).")
-    except Exception:
-        pass
-    return (len(_lines) or len(_trace))
+        return _got
+    if _got:
+        try:
+            log_startup(f"Keyword panel restored from {KW_LIVE_STATE_NAME} "
+                        f"({len(_state.get('lines') or [])} hit line(s), "
+                        f"{len(_state.get('trace') or [])} trace line(s), "
+                        f"{int(_state.get('unscanned_n') or 0)} unscanned).")
+        except Exception:
+            pass
+    return _got
 
 
 def _kw_snippet(body, keywords):
@@ -22139,6 +22188,11 @@ def render_kw_panel():
     v13.86 FIX KW-LIVE-1: the panel restores itself after a reload and mirrors
     itself to disk. Restore runs first, save runs last, so an empty session can
     never overwrite a good mirror before it has been read.
+
+    v13.86 FIX KW-LIVE-3: the restore is attempted ONCE per fresh session, marked
+    by `_kw_painted`. It is not gated on the panel being empty any more, because
+    block 087's load-time rehydrate fills the rows first and used to hide the
+    counts, the strip and the trace behind that gate.
     """
     if not str_lit.session_state.get("bb_kw_panel_show"):
         return
@@ -22156,9 +22210,10 @@ def render_kw_panel():
         unsc_n = int(str_lit.session_state.get("kw_unscanned_n") or 0)
     except Exception:
         counts, trace, rows, unsc_n = {}, [], [], 0
-    if not counts and not rows and not unsc_n:
-        # Last resort before calling the panel empty: the reload mirror first, then
-        # this user's newest bucket file. Both are once-per-file and cleared-aware.
+    if not str_lit.session_state.get("_kw_painted"):
+        # Fresh session: the mirror first, field by field, then this user's newest
+        # bucket file. Both are once-per-session and cleared-aware. The marker is
+        # set either way, so a rerun never reads them again.
         if _kw_live_state_restore() or _kw_rehydrate_here():
             try:
                 counts = dict(str_lit.session_state.get("kw_counts") or {})
@@ -22167,6 +22222,10 @@ def render_kw_panel():
                 unsc_n = int(str_lit.session_state.get("kw_unscanned_n") or 0)
             except Exception:
                 counts, trace, rows, unsc_n = {}, [], [], 0
+        try:
+            str_lit.session_state["_kw_painted"] = True
+        except Exception:
+            pass
     _kw_live_state_save()
 
     if not counts and not rows and not unsc_n and not trace:
@@ -22629,6 +22688,13 @@ if start_engine_btn:
                 "listed as UNSCANNED above the rows - they are not zero hits.")
             _kw_panel["head"] = str_lit.empty()
             _kw_panel["trace"] = str_lit.empty()
+        # v13.86 FIX KW-PANEL-9: the copy under the controls is blanked now the tab
+        # exists - the module-level first paint already drew the whole panel there,
+        # so without this the panel would sit on the page twice during a run.
+        try:
+            _kw_live.empty()
+        except Exception:
+            pass
         # First paint inside the tab, so it is populated before the first account
         # is dispatched rather than after it.
         render_kw_panel()
