@@ -21594,6 +21594,25 @@ if _AI is not None:
 # counts and trace) is mirrored into this user's own kw_live_state.json on every
 # paint, throttled, and read back when the session is empty. Everything goes
 # through user_file(), so one user can never restore another's hits.
+#
+# v13.86 FIX KW-LIVE-2: THE THROTTLE WAS DEFEATED AND THE TRACE COULD NOT COME
+# BACK ALONE. The one-second gate read a MODULE dict, which is rebuilt at 0.0 on
+# every script run - so `now - 0.0` cleared it every time and every paint
+# rewrote the whole mirror, up to 2000 lines plus the trace, under the write
+# lock. The stamp is per session now, so the gate actually holds; the module
+# dict is only a fallback for a session that refuses the write. The restore also
+# used to give up when the hit list was empty, which threw away a trace that had
+# been written before the first hit landed - it restores either list now.
+#
+# v13.86 FIX KW-13: A RELOAD REBUILT NOTHING. A refresh never sets
+# start_engine_btn, and block 106 is the body of the try INSIDE the branch below,
+# so on a reload neither the tabs nor their slots were ever created - the Live
+# Trace tab and the report tab simply vanished. The arm is `if not
+# start_engine_btn:` and it sits immediately BEFORE the branch, which makes it
+# mutually exclusive with a press without needing to know where the branch
+# closes (it does not close until well past block 106). It rebuilds the two tabs
+# from what is already restored and starts nothing - no pool work, no executor,
+# no verdict.
 _kw_panel = {"head": None, "trace": None}
 
 _KW_ROW_CAP = 0           # 0 = no cap; every row is drawn, the scroller holds them
@@ -21605,6 +21624,7 @@ _KW_HEALED = {"stamp": ""}
 KW_LIVE_STATE_NAME = "kw_live_state.json"
 _KW_LIVE_SAVE_MAX = 2000
 _KW_LIVE_SAVE_EVERY = 1.0
+# KW-LIVE-2: a process fallback only - the real gate is the per-session stamp.
 _KW_LIVE_LAST = {"ts": 0.0}
 
 
@@ -21640,8 +21660,12 @@ def _kw_live_state_save(force=False):
     """Mirror the panel to this user's own file, atomically and throttled.
 
     Throttled to one write a second so a fast scan cannot turn the mirror into a
-    disk storm, and forced whenever one of the two lists is EMPTY - which is what
-    makes a clear stick instead of being overwritten by the next paint.
+    disk storm, and forced whenever BOTH lists are empty - which is what makes a
+    clear stick instead of being overwritten by the next paint.
+
+    v13.86 FIX KW-LIVE-2: the stamp is per session now. Held in a module dict it
+    was rebuilt at 0.0 on every script run, so the gate never held and every
+    paint rewrote the whole mirror under the write lock.
     """
     now = time.time()
     try:
@@ -21650,9 +21674,17 @@ def _kw_live_state_save(force=False):
         _counts = dict(str_lit.session_state.get("kw_counts") or {})
     except Exception:
         return
-    if not force and _lines and _trace:
-        if (now - float(_KW_LIVE_LAST.get("ts") or 0.0)) < _KW_LIVE_SAVE_EVERY:
+    if not force and (_lines or _trace):
+        try:
+            _last = float(str_lit.session_state.get("_kw_live_saved_ts") or 0.0)
+        except Exception:
+            _last = float(_KW_LIVE_LAST.get("ts") or 0.0)
+        if (now - _last) < _KW_LIVE_SAVE_EVERY:
             return
+    try:
+        str_lit.session_state["_kw_live_saved_ts"] = now
+    except Exception:
+        pass
     _KW_LIVE_LAST["ts"] = now
     payload = {"saved_at": datetime.now().strftime("%Y-%m-%d %H:%M:%S"),
                "lines": _lines[-_KW_LIVE_SAVE_MAX:],
@@ -21674,6 +21706,10 @@ def _kw_live_state_restore():
 
     A rerun keeps session_state, so a rerun never restores over live data - only a
     reload, where both lists are genuinely gone, reaches the file.
+
+    v13.86 FIX KW-LIVE-2: either list is enough. The old guard demanded hit lines
+    and threw away a trace written before the first hit landed, which is exactly
+    the mid-run reload the mirror exists for.
     """
     try:
         if str_lit.session_state.get("kw_hits_results"):
@@ -21684,21 +21720,22 @@ def _kw_live_state_restore():
         return 0
     _state = _kw_live_state_load()
     _lines = _state.get("lines") or []
-    if not _lines:
+    _trace = _state.get("trace") or []
+    if not _lines and not _trace:
         return 0
     try:
         str_lit.session_state["kw_hits_results"] = _lines[-KW_BUCKET_MAX:]
         str_lit.session_state["kw_counts"] = dict(_state.get("counts") or {})
-        if _state.get("trace"):
-            str_lit.session_state["kw_trace"] = list(_state["trace"])[-KW_TRACE_MAX:]
+        if _trace:
+            str_lit.session_state["kw_trace"] = list(_trace)[-KW_TRACE_MAX:]
     except Exception:
         return 0
     try:
         log_startup(f"Keyword panel restored from {KW_LIVE_STATE_NAME} "
-                    f"({len(_lines)} hit line(s)).")
+                    f"({len(_lines)} hit line(s), {len(_trace)} trace line(s)).")
     except Exception:
         pass
-    return len(_lines)
+    return (len(_lines) or len(_trace))
 
 
 def _kw_snippet(body, keywords):
@@ -22229,6 +22266,91 @@ if _autostart:
 if stop_engine_btn and STATE.get("run_active"):
     runstate.note("Stopped by user (Stop button)")
     str_lit.rerun()
+
+# v13.86 FIX KW-13: A RELOAD REBUILDS THE TABS. A refresh never sets
+# start_engine_btn, and block 106 is the body of the try INSIDE the branch below,
+# so on a reload neither the tabs nor their slots were ever created and the Live
+# Trace tab and the report tab simply vanished. This arm is `if not
+# start_engine_btn:` and it sits immediately BEFORE the branch, which makes it
+# mutually exclusive with a press without having to know where the branch closes
+# - and it does not close until well past block 106. It rebuilds the two missing
+# tabs from what the first paint already restored and starts nothing: no pool
+# work, no executor, no verdict.
+#
+# The guard is the restored panel itself, so a genuinely empty session still gets
+# nothing. The copy under the controls is blanked once the tab exists, because
+# the tab is the target from then on - one copy on the page, never two.
+if not start_engine_btn and (str_lit.session_state.get("kw_hits_results")
+                             or str_lit.session_state.get("kw_trace")):
+    exec_tab1, exec_tab2, exec_tab3 = str_lit.tabs(
+        ["⚡ Live Execution Stream", "📊 Live Report Log & Analytics",
+         "🔎 Live Keywords Hit"])
+    with exec_tab1:
+        log_container = str_lit.empty()
+        _tail = list(str_lit.session_state.get("log_lines") or [])[-150:]
+        if _tail:
+            try:
+                if str_lit.session_state.get("colorize_logs", True):
+                    log_container.markdown(colorize_logs(_tail), unsafe_allow_html=True)
+                else:
+                    log_container.code("\n".join(_tail), language="text")
+            except Exception:
+                pass
+        else:
+            log_container.caption(
+                "The live log is not kept across a reload. The queue is intact - "
+                "press Start to continue, or pick Resume Unfinished above.")
+    with exec_tab2:
+        report_metrics_placeholder = str_lit.empty()
+        report_metrics_placeholder.caption(
+            "Metrics are live-only. The counters rebuild as accounts finish once "
+            "the run is restarted; what is already checked is listed below.")
+        bucket_placeholders = {}
+        BUCKET_SPEC = [
+            ("valid_results", "✅ Valid Accounts Found"),
+            ("wrong_results", "❌ Wrong Password Found"),
+            ("login_drop_results", "🚪 Login Dropped (* BYE)"),
+            ("conn_results", "🔌 Connection Failed Found"),
+            ("proxy_results", "🩹 Proxy Unhealthy Found"),
+            ("need_app_results", "🔐 App Password / 2FA Found"),
+            ("retry_results", "🕓 RETRY_LATER Found"),
+            ("rbl_results", "🚫 RBL Blocked Found"),
+            ("smtp_results", "📮 SMTP Failed (pre-check)"),
+            ("dns_results", "🛰 DNS Failed (pre-check)"),
+            ("skip_results", "⏭ Skipped / Filtered"),
+            ("unknown_results", "❓ Unclassified"),
+            ("kw_hits_results", "🔎 Keyword Hits"),
+        ]
+        for _key, _title in BUCKET_SPEC:
+            with str_lit.expander(f"{_title}", expanded=False):
+                _bph = str_lit.empty()
+                bucket_placeholders[_key] = _bph
+                _items = list(str_lit.session_state.get(_key) or [])[-BUCKET_LIVE_TAIL:]
+                if _items:
+                    _bcol = TAG_COLORS.get(BUCKET_TAGS.get(_key, ""), "#cbd5e1")
+                    try:
+                        _bph.markdown(
+                            "<div style='max-width:100%;overflow-x:hidden'>"
+                            + "".join(_bucket_combo_html(_ln, _bcol) for _ln in _items)
+                            + "</div>", unsafe_allow_html=True)
+                    except Exception:
+                        pass
+        report_log_container = str_lit.empty()
+    with exec_tab3:
+        str_lit.caption(
+            "Every keyword hit as it lands: the account, the folder, the email "
+            "date, how many times the keyword hit, the headers and a window of "
+            "the body around it. Nothing is capped - the box scrolls. The Keyword "
+            "Hits bucket and the ZIP carry the full set, and the bodies are on "
+            "disk under mail_results/kw_hits_*. Accounts that never opened are "
+            "listed as UNSCANNED above the rows - they are not zero hits.")
+        _kw_panel["head"] = str_lit.empty()
+        _kw_panel["trace"] = str_lit.empty()
+    try:
+        _kw_live.empty()
+    except Exception:
+        pass
+    render_kw_panel()
 
 if start_engine_btn:
     if _AI is not None:
