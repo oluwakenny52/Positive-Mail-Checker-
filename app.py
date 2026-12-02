@@ -12894,6 +12894,37 @@ def process_accounts(text, previous_valid, progress=None):
 # v13.86 FIX KW-RESCAN-1: kw_scan_resubmit() re-queues one account for the
 # scan only - no re-check, no new verdict - and returns False when the queue is
 # full so the caller can say so instead of dropping it silently.
+#
+# v13.86 FIX KW-NOCAP-1: THE QUEUE CAP WAS A CEILING NOBODY REACHED, AND A REFUSAL
+# NOBODY SAW. KW_SCAN_QUEUE_MAX was 300 and both submitters returned False past
+# it, which block 106 discards. It is 0 now - no limit - and both submitters skip
+# the test when it is 0, so an account is only ever refused if the pool itself
+# throws. The pool is a handful of workers against scans that take 13-30s, so a
+# queue of hundreds is normal and a ceiling only ever lost accounts.
+#
+# v13.86 FIX KW-WORKERS-1: THE WORKER COUNT IS A SETTING, AND IT CAN SCALE ITSELF.
+# Fixed workers cannot drain a long run; the run ends long before the queue does.
+# bb_kw_worker_mode is "auto" or "fixed": auto grows the pool from KW_SCAN_WORKERS
+# toward KW_SCAN_WORKERS_MAX as the backlog deepens and falls back as it clears;
+# fixed pins your own 1..16 and never moves. The pool is rebuilt when the target
+# changes and the old one is shut down with wait=False, which still runs
+# everything already queued in it - the workers write to module state, not to the
+# pool, so a swap can never lose a result.
+#
+# v13.86 FIX KW-SKIP-1: A HIT CAN BE NOISE. A keyword that fires on a bot
+# notification or a Telegram digest is a hit nobody wants, and the only way to
+# lose it was to drop the keyword. bb_kw_skip_words is an optional list matched
+# case-insensitively against subject, sender, recipient and body - the same
+# surfaces a keyword is matched against, so a skip word cannot hide in a field
+# the scan reads. A mail carrying any skip word is not a hit at all: it is
+# counted as skipped by the list, never as clean, and it is filtered BEFORE the
+# bodies are written so nothing lands on disk for it.
+#
+# v13.86 FIX KW-LAST-1: AND ALL THREE REMEMBER. The skip list, the worker mode and
+# the fixed count persist in this user's own kw_panel_state.json beside the panel
+# gate and the trace gate, and are re-seeded on the next load. They are popped in
+# the owner gate like every other keyword leftover, so one user never inherits
+# another's.
 try:
     import mailsearch
 except Exception:
@@ -15299,8 +15330,11 @@ KW_WINDOW_ALL = 200
 KW_CONNECT_TIMEOUT = 8
 KW_OPEN_BUDGET = 25.0
 KW_POP_BUDGET = 18.0
-KW_SCAN_WORKERS = 3
-KW_SCAN_QUEUE_MAX = 300
+KW_SCAN_WORKERS = 3            # floor, and the fixed default
+KW_SCAN_WORKERS_MAX = 12       # auto ceiling
+KW_SCAN_QUEUE_MAX = 0          # 0 = no cap; a submit is never refused
+KW_SKIP_MAX = 40               # skip words kept
+KW_WORKER_MODES = ("auto", "fixed")
 KW_BODY_SCAN_CAP = 40
 KW_QUEUE_BODY = 4000
 KW_BUCKET_MAX = 5000
@@ -15342,6 +15376,11 @@ section_title("🔎", "Keyword Hits",
 # hits too. It has its own checkbox (bb_kw_trace_show), its own clear button
 # (_on_kw_trace_clear, which empties kw_trace and nothing else) and its own
 # persisted value, so the two surfaces are independent in every direction.
+#
+# v13.86 FIX KW-LAST-1: "skip", "wmode" and "wn" are the FOURTH, FIFTH and SIXTH
+# fields - the skip list, the worker mode and the fixed worker count. Same file,
+# same per-user prefix, same re-seed on load. They are popped in the owner gate
+# below like every other keyword leftover.
 # ---------------------------------------------------------------------------
 KW_PANEL_STATE_NAME = "kw_panel_state.json"
 
@@ -15355,7 +15394,8 @@ def _kw_panel_state_path():
 
 def _kw_panel_state_load():
     """This user's panel gate. Never raises, always a dict."""
-    out = {"open": False, "cleared": "", "trace": True}
+    out = {"open": False, "cleared": "", "trace": True,
+           "skip": "", "wmode": "auto", "wn": KW_SCAN_WORKERS}
     path = _kw_panel_state_path()
     try:
         if not os.path.exists(path):
@@ -15366,12 +15406,22 @@ def _kw_panel_state_load():
             out["open"] = bool(data.get("open"))
             out["cleared"] = str(data.get("cleared") or "")
             out["trace"] = bool(data.get("trace", True))
+            out["skip"] = str(data.get("skip") or "")
+            out["wmode"] = ("fixed"
+                            if str(data.get("wmode") or "auto").strip().lower() == "fixed"
+                            else "auto")
+            try:
+                out["wn"] = max(1, min(16, int(data.get("wn") or KW_SCAN_WORKERS)))
+            except Exception:
+                out["wn"] = KW_SCAN_WORKERS
     except Exception:
-        return {"open": False, "cleared": "", "trace": True}
+        return {"open": False, "cleared": "", "trace": True,
+                "skip": "", "wmode": "auto", "wn": KW_SCAN_WORKERS}
     return out
 
 
-def _kw_panel_state_save(open_=None, cleared=None, trace=None):
+def _kw_panel_state_save(open_=None, cleared=None, trace=None,
+                         skip=None, wmode=None, wn=None):
     """Merge one field into this user's gate file and write it atomically."""
     cur = _kw_panel_state_load()
     if open_ is not None:
@@ -15380,6 +15430,15 @@ def _kw_panel_state_save(open_=None, cleared=None, trace=None):
         cur["cleared"] = str(cleared or "")
     if trace is not None:
         cur["trace"] = bool(trace)
+    if skip is not None:
+        cur["skip"] = str(skip or "")
+    if wmode is not None:
+        cur["wmode"] = ("fixed" if str(wmode).strip().lower() == "fixed" else "auto")
+    if wn is not None:
+        try:
+            cur["wn"] = max(1, min(16, int(wn)))
+        except Exception:
+            cur["wn"] = KW_SCAN_WORKERS
     path = _kw_panel_state_path()
     tmp = path + ".tmp"
     try:
@@ -15390,6 +15449,57 @@ def _kw_panel_state_save(open_=None, cleared=None, trace=None):
     except Exception as e:
         warnings.warn(f"could not save {KW_PANEL_STATE_NAME}: {e}")
     return cur
+
+
+def _kw_scan_settings_save():
+    """The skip list and the worker controls moved: remember all three, this user only."""
+    try:
+        _kw_panel_state_save(
+            skip=str(str_lit.session_state.get("bb_kw_skip_words") or ""),
+            wmode=str(str_lit.session_state.get("bb_kw_worker_mode") or "auto"),
+            wn=str_lit.session_state.get("bb_kw_worker_n") or KW_SCAN_WORKERS)
+    except Exception:
+        pass
+
+
+def _kw_skip_words():
+    """The skip list as a short, de-duplicated, lower-case list. Never raises.
+
+    v13.86 FIX KW-SKIP-1: commas, semicolons and newlines split it; one-character
+    entries are dropped because they match everything; the list is capped at
+    KW_SKIP_MAX and lower-cased once here, so the match below is a plain
+    substring test with no per-hit case folding.
+    """
+    try:
+        raw = str(str_lit.session_state.get("bb_kw_skip_words") or "")
+    except Exception:
+        return []
+    out, seen = [], set()
+    for w in re.split(r"[,\n;]+", raw):
+        w = w.strip().strip('"').strip("'").strip().lower()
+        if len(w) < 2 or w in seen:
+            continue
+        seen.add(w)
+        out.append(w)
+        if len(out) >= KW_SKIP_MAX:
+            break
+    return out
+
+
+def _kw_skip_hit(hit, words):
+    """True when the message carries any skip word. Case-insensitive substring.
+
+    v13.86 FIX KW-SKIP-1: matched against subject, sender, recipient and body -
+    the same surfaces a keyword is matched against - so a skip word cannot hide
+    in a field the scan reads. The hit is dropped whole and counted as skipped,
+    never as clean.
+    """
+    if not words:
+        return False
+    blob = " ".join((
+        str(hit.get("subject") or ""), str(hit.get("from") or ""),
+        str(hit.get("to") or ""), str(hit.get("body") or ""))).lower()
+    return any(w in blob for w in words)
 
 
 def _on_kw_panel_gate():
@@ -15467,7 +15577,8 @@ def _on_kw_clear():
     for _k, _v in (("kw_hits_results", []), ("kw_hits_detail", []),
                    ("kw_trace", []), ("kw_counts", {}), ("bb_kw_hits", []),
                    ("kw_unscanned", []), ("kw_scanned_n", 0),
-                   ("kw_cleared_n", 0), ("kw_unscanned_n", 0)):
+                   ("kw_cleared_n", 0), ("kw_unscanned_n", 0),
+                   ("kw_skipped_n", 0)):
         try:
             str_lit.session_state[_k] = _v
         except Exception:
@@ -15508,11 +15619,16 @@ def _on_kw_trace_clear():
 # v13.86 FIX KW-UNSCANNED-1: the run-scoped counters and the unscanned list are
 # dropped here with the rest of the run state, so a new unlock never opens onto
 # the last user's unscanned queue.
+#
+# v13.86 FIX KW-LAST-1: the skip list, the worker mode and the fixed count are
+# popped here too, then re-seeded from the new user's own state file just below,
+# so no session can inherit another user's skip list or worker count.
 _kw_run_owner = _cache_owner()
 if str_lit.session_state.get("_kw_run_owner") != _kw_run_owner:
     for _k in ("bb_kw_trace_show", "_kw_rehydrated_stamp", "_kw_flash",
                "kw_trace", "kw_counts", "kw_hits_detail", "kw_unscanned",
-               "kw_scanned_n", "kw_cleared_n", "kw_unscanned_n",
+               "kw_scanned_n", "kw_cleared_n", "kw_unscanned_n", "kw_skipped_n",
+               "bb_kw_skip_words", "bb_kw_worker_mode", "bb_kw_worker_n",
                "_kw_rescan_flash"):
         str_lit.session_state.pop(_k, None)
     str_lit.session_state["_kw_run_owner"] = _kw_run_owner
@@ -15524,6 +15640,25 @@ for _k, _v in (("bb_kw_run_on", False), ("bb_kw_run_words", ""),
                ("bb_kw_run_limit", 100)):
     if _k not in str_lit.session_state:
         str_lit.session_state[_k] = list(_v) if isinstance(_v, list) else _v
+
+# v13.86 FIX KW-LAST-1: the skip list and the worker controls come back from this
+# user's own kw_panel_state.json. Seeded BEFORE the widgets exist and never passed
+# as a `value=`, so Streamlit takes the session value without a duplicate-default
+# warning. The count is clamped here, because a number_input whose session value
+# sits outside its own bounds refuses to draw.
+_kw_pstate = _kw_panel_state_load()
+if "bb_kw_skip_words" not in str_lit.session_state:
+    str_lit.session_state["bb_kw_skip_words"] = str(_kw_pstate.get("skip") or "")
+if str_lit.session_state.get("bb_kw_worker_mode") not in KW_WORKER_MODES:
+    str_lit.session_state["bb_kw_worker_mode"] = (
+        _kw_pstate.get("wmode") if _kw_pstate.get("wmode") in KW_WORKER_MODES
+        else "auto")
+try:
+    _kw_wn_now = int(str_lit.session_state.get("bb_kw_worker_n")
+                     or _kw_pstate.get("wn") or KW_SCAN_WORKERS)
+except Exception:
+    _kw_wn_now = KW_SCAN_WORKERS
+str_lit.session_state["bb_kw_worker_n"] = max(1, min(16, _kw_wn_now))
 
 if str_lit.session_state.get("bb_kw_run_folder") not in KW_SCOPES:
     str_lit.session_state["bb_kw_run_folder"] = KW_SCOPE_INBOX
@@ -15603,6 +15738,40 @@ if _kw_run_on:
     else:
         str_lit.caption("Hits land in the 🔎 Keyword Hits bucket and in the ZIP under "
                         "`keyword_bodies/`, with an occurrence count per keyword.")
+
+    # v13.86 FIX KW-SKIP-1 / KW-WORKERS-1: the skip list and the worker controls.
+    _kws1, _kws2, _kws3 = str_lit.columns([0.5, 0.26, 0.24])
+    with _kws1:
+        str_lit.text_input(
+            "Skip mails containing (optional)", key="bb_kw_skip_words",
+            on_change=_kw_scan_settings_save,
+            placeholder="bot, telegram, unsubscribe, no-reply",
+            help="Case-insensitive, commas separate them. A mail carrying any of "
+                 "these in its subject, sender, recipient or body is NOT a hit - it "
+                 "is counted as skipped by the list, never as clean, and its body is "
+                 f"not written to disk. Up to {KW_SKIP_MAX} words. Empty means "
+                 f"nothing is skipped.")
+    with _kws2:
+        str_lit.selectbox(
+            "Scan workers", list(KW_WORKER_MODES), key="bb_kw_worker_mode",
+            on_change=_kw_scan_settings_save,
+            help="auto: the pool starts at "
+                 f"{KW_SCAN_WORKERS} and grows toward {KW_SCAN_WORKERS_MAX} as the "
+                 "queue deepens, then falls back as it clears. fixed: your own count, "
+                 "which never moves. Each worker holds one mailbox open, so a very "
+                 "high fixed count can trip a host's own connection limit.")
+    with _kws3:
+        if str_lit.session_state.get("bb_kw_worker_mode") == "fixed":
+            str_lit.number_input("Workers", 1, 16, key="bb_kw_worker_n",
+                                 on_change=_kw_scan_settings_save,
+                                 help="Concurrent scans. 1-16.")
+        else:
+            str_lit.caption(f"auto · {KW_SCAN_WORKERS}-{KW_SCAN_WORKERS_MAX}")
+    _kw_skip_now = _kw_skip_words()
+    if _kw_skip_now:
+        str_lit.caption("Skipping: " + ", ".join(_kw_skip_now[:12])
+                        + (" …" if len(_kw_skip_now) > 12 else "")
+                        + " - matched against subject, sender, recipient and body.")
 
 # ---- the gate, the clear buttons, the trace gate, the restore ----
 _kw_flash = str_lit.session_state.pop("_kw_flash", None)
@@ -15714,13 +15883,64 @@ def keyword_hits_wanted() -> bool:
         return False
 
 
-def _kw_pool_get():
+def _kw_worker_target(pending=0) -> int:
+    """How many scan workers this submit should have. Script thread only.
+
+    v13.86 FIX KW-WORKERS-1: "fixed" is the user's own number and never moves.
+    "auto" starts at KW_SCAN_WORKERS and adds one worker per 8 waiting scans, up
+    to KW_SCAN_WORKERS_MAX, so a deep backlog widens the pool and a clearing one
+    narrows it. Read defensively - a session that never touched the control gets
+    auto at the floor.
+    """
+    try:
+        mode = str(str_lit.session_state.get("bb_kw_worker_mode") or "auto")
+    except Exception:
+        mode = "auto"
+    if mode == "fixed":
+        try:
+            n = int(str_lit.session_state.get("bb_kw_worker_n") or KW_SCAN_WORKERS)
+        except Exception:
+            n = KW_SCAN_WORKERS
+        return max(1, min(16, n))
+    try:
+        pend = int(pending or 0)
+    except Exception:
+        pend = 0
+    return max(KW_SCAN_WORKERS,
+               min(KW_SCAN_WORKERS_MAX, KW_SCAN_WORKERS + pend // 8))
+
+
+def _kw_pool_get(pending=0):
+    """The scan pool, rebuilt when the target size changes.
+
+    v13.86 FIX KW-WORKERS-1: a ThreadPoolExecutor cannot be resized, so the pool
+    is replaced and the old one is shut down with wait=False - which stops new
+    work but still runs everything already queued in it. The workers append to
+    module state, not to the pool, so a swap can never lose a result. Only the
+    script thread calls this, so the target is read on the right thread.
+    """
     global _kw_pool
+    target = _kw_worker_target(pending)
+    stale = None
     with _kw_lock:
-        if _kw_pool is None:
-            _kw_pool = ThreadPoolExecutor(max_workers=KW_SCAN_WORKERS,
-                                          thread_name_prefix="kw-scan")
-        return _kw_pool
+        if _kw_pool is not None:
+            try:
+                cur = int(getattr(_kw_pool, "_max_workers", 0) or 0)
+            except Exception:
+                cur = 0
+            if cur == target:
+                return _kw_pool
+            stale = _kw_pool
+            _kw_pool = None
+        _kw_pool = ThreadPoolExecutor(max_workers=target,
+                                      thread_name_prefix="kw-scan")
+        pool = _kw_pool
+    if stale is not None:
+        try:
+            stale.shutdown(wait=False)
+        except Exception:
+            pass
+    return pool
 
 
 def kw_pending(scope=None) -> int:
@@ -15920,6 +16140,7 @@ def _kw_scan_pure(combo, cfg, out):
     body_scan = int(cfg.get("body_scan") or 25)
     ins = bool(cfg.get("ins", True))
     results_dir = cfg.get("results_dir") or ""
+    skip = cfg.get("skip") or []
 
     try:
         email, password = str(combo).split(":", 1)
@@ -15930,8 +16151,8 @@ def _kw_scan_pure(combo, cfg, out):
     email, password = email.strip(), password.strip()
     out["email"] = email
 
-    trace("INFO", "start", "%s scope=%s window=%s body<=%s fields=%s"
-          % (email, mode, scan, body_scan, ",".join(fields) or "-"))
+    trace("INFO", "start", "%s scope=%s window=%s body<=%s fields=%s skip=%d"
+          % (email, mode, scan, body_scan, ",".join(fields) or "-", len(skip)))
 
     try:
         conf = get_servers(email) or {}
@@ -16011,9 +16232,23 @@ def _kw_scan_pure(combo, cfg, out):
     out["hits"] = (out.get("hits") or [])[:KW_HIT_CAP]
     if out.get("state") == KW_STATE_UNSCANNED:
         return
+    # v13.86 FIX KW-SKIP-1: THE SKIP LIST RUNS HERE - after every path has filled
+    # out["hits"], before the state is decided and before a body is written. A
+    # mail carrying any skip word is not a hit: it is dropped whole and counted
+    # as skipped, so it can never be reported as clean either.
+    if skip and out["hits"]:
+        _kept = [h for h in out["hits"] if not _kw_skip_hit(h, skip)]
+        _dropped = len(out["hits"]) - len(_kept)
+        if _dropped:
+            out["skipped_n"] = int(out.get("skipped_n") or 0) + _dropped
+            out["hits"] = _kept
+            trace("INFO", "skip", "%d hit(s) dropped by the skip list" % _dropped)
     if not out["hits"]:
         out["state"] = KW_STATE_CLEAR
-        trace("INFO", "zero", "no hit for %s in %s" % (email, ",".join(folders)))
+        if int(out.get("skipped_n") or 0):
+            trace("INFO", "skip", "every hit was skipped - counted as clean")
+        else:
+            trace("INFO", "zero", "no hit for %s in %s" % (email, ",".join(folders)))
         return
 
     out["state"] = KW_STATE_HIT
@@ -16039,7 +16274,7 @@ def _kw_scan_pure(combo, cfg, out):
 
 def _kw_scan_worker(combo, cfg, entry, scope, task_cfg):
     res = {"email": "", "hits": [], "trace": [], "entry": entry, "scope": scope,
-           "state": KW_STATE_CLEAR, "combo": str(combo)}
+           "state": KW_STATE_CLEAR, "skipped_n": 0, "combo": str(combo)}
     try:
         _pin_gate_scope(scope)
         seed_task_cfg(task_cfg)
@@ -16067,7 +16302,10 @@ def kw_scan_submit(combo, entry=None):
             _st["run_mark"] = _mark
             _kw_dq(scope).clear()
         pending = int(_st.get("inflight", 0))
-    if pending >= KW_SCAN_QUEUE_MAX:
+    # v13.86 FIX KW-NOCAP-1: KW_SCAN_QUEUE_MAX = 0 means no ceiling at all, so the
+    # test is skipped entirely and an account can only be refused by the pool
+    # itself. A refused submit used to vanish - block 106 discards the answer.
+    if KW_SCAN_QUEUE_MAX and pending >= KW_SCAN_QUEUE_MAX:
         _kw_trace("WARN", "queue", "%d scan(s) pending - skipped %s"
                   % (pending, str(combo).split(":")[0][:40]))
         return False
@@ -16080,6 +16318,7 @@ def kw_scan_submit(combo, entry=None):
                     or list(KW_FIELD_LABELS))],
         "scan": scan,
         "body_scan": max(10, min(scan, KW_BODY_SCAN_CAP)),
+        "skip": _kw_skip_words(),
         "ins": bool(CFG.get("ALLOW_SELF_SIGNED", True)),
         "use_proxy": bool(use_proxy),
         "results_dir": user_file("mail_results"),
@@ -16088,7 +16327,8 @@ def kw_scan_submit(combo, entry=None):
     with _kw_lock:
         _kw_st(scope)["inflight"] = int(_kw_st(scope).get("inflight", 0)) + 1
     try:
-        _kw_pool_get().submit(_kw_scan_worker, combo, cfg, entry, scope, _task_cfg)
+        _kw_pool_get(pending).submit(_kw_scan_worker, combo, cfg, entry, scope,
+                                     _task_cfg)
     except Exception as e:
         with _kw_lock:
             _st = _kw_st(scope)
@@ -16104,15 +16344,15 @@ def kw_scan_resubmit(combo, entry=None):
     v13.86 FIX KW-RESCAN-1: the unscanned list is only useful if it can be
     retried, and a retry must not spend a verification on an account whose
     verdict is already known. The per-run marker is NOT touched, so a re-scan
-    does not clear the other queued results; the queue ceiling still applies and
-    a full queue returns False so the caller can say so.
+    does not clear the other queued results; the queue ceiling still applies when
+    one is set, and a full queue returns False so the caller can say so.
     """
     if not keyword_hits_wanted():
         return False
     scope = _kw_scope()
     with _kw_lock:
         pending = int(_kw_st(scope).get("inflight", 0))
-    if pending >= KW_SCAN_QUEUE_MAX:
+    if KW_SCAN_QUEUE_MAX and pending >= KW_SCAN_QUEUE_MAX:
         return False
     scan = _kw_scan_window()
     cfg = {
@@ -16123,6 +16363,7 @@ def kw_scan_resubmit(combo, entry=None):
                     or list(KW_FIELD_LABELS))],
         "scan": scan,
         "body_scan": max(10, min(scan, KW_BODY_SCAN_CAP)),
+        "skip": _kw_skip_words(),
         "ins": bool(CFG.get("ALLOW_SELF_SIGNED", True)),
         "use_proxy": bool(use_proxy),
         "results_dir": user_file("mail_results"),
@@ -16131,7 +16372,8 @@ def kw_scan_resubmit(combo, entry=None):
     with _kw_lock:
         _kw_st(scope)["inflight"] = int(_kw_st(scope).get("inflight", 0)) + 1
     try:
-        _kw_pool_get().submit(_kw_scan_worker, combo, cfg, entry, scope, _task_cfg)
+        _kw_pool_get(pending).submit(_kw_scan_worker, combo, cfg, entry, scope,
+                                     _task_cfg)
     except Exception as e:
         with _kw_lock:
             _st = _kw_st(scope)
@@ -16148,6 +16390,10 @@ def _kw_note_outcome(item):
     safe. The unscanned list is de-duplicated on the combo and capped, and an
     account that finally opens is dropped from it - so the list only ever holds
     accounts that are STILL unscanned.
+
+    v13.86 FIX KW-SKIP-1: the mails the skip list dropped are counted here, per
+    run, from the worker's own tally - so the panel can say how much noise the
+    list is removing without a second pass over anything.
     """
     state = item.get("state") or KW_STATE_CLEAR
     combo = str(item.get("combo") or "")
@@ -16155,6 +16401,10 @@ def _kw_note_outcome(item):
     if not combo and email:
         combo = email
     try:
+        _sk = int(item.get("skipped_n") or 0)
+        if _sk:
+            str_lit.session_state["kw_skipped_n"] = (
+                int(str_lit.session_state.get("kw_skipped_n") or 0) + _sk)
         if state == KW_STATE_HIT:
             n = int(str_lit.session_state.get("kw_scanned_n") or 0)
             str_lit.session_state["kw_scanned_n"] = n + 1
@@ -21637,6 +21887,25 @@ if _AI is not None:
 #     detail row and its own bucket line still collide exactly as they should and
 #     nothing doubles.
 #
+# v13.86 FIX KW-SCAN-TAIL-1: THE SCANS OUTLIVE THE RUN, AND NOTHING COLLECTED THEM.
+# kw_scan_submit() only refuses at KW_SCAN_QUEUE_MAX (300) in flight, so every
+# VALID account is accepted; but the pool is three workers and one scan takes
+# 13-30s, so a two-minute run finishes with the queue still full. kw_drain() was
+# called on the run thread per account and once more in block 106's finally for
+# 25s - then never again. _kw_pool is a MODULE pool that is never shut down, so
+# the workers kept scanning, appended each finished result to _kw_done[scope],
+# and nothing ever called _kw_apply on them. A 131-account run scanned 15 and
+# discarded the rest of the work. This block now drains on EVERY load while no
+# run is active, which is the only cadence left after the loop is gone: a reload
+# collects everything that landed. The in-flight count is drawn in the summary so
+# the outstanding scans are visible while they run instead of silent.
+#
+# v13.86 FIX KW-SKIP-1: AND THE SKIP LIST IS COUNTED. kw_skipped_n is the number
+# of mails the skip list removed this run. It is mirrored, restored and reset
+# with the run exactly like the other counters, and it is drawn in the summary so
+# the list's work is visible rather than invisible. A skipped mail is not a hit
+# and it is not clean - it is its own figure.
+#
 # v13.86 FIX KW-13: A RELOAD REBUILT NOTHING. A refresh never sets
 # start_engine_btn, and block 106 is the body of the try INSIDE the branch below,
 # so on a reload neither the tabs nor their slots were ever created - the Live
@@ -21679,7 +21948,8 @@ def _kw_live_state_load():
     cost rows, never raise.
     """
     out = {"lines": [], "rows": [], "counts": {}, "trace": [], "unscanned": [],
-           "unscanned_n": 0, "cleared_n": 0, "scanned_n": 0, "saved_at": ""}
+           "unscanned_n": 0, "cleared_n": 0, "scanned_n": 0, "skipped_n": 0,
+           "saved_at": ""}
     path = _kw_live_state_path()
     try:
         if not os.path.exists(path):
@@ -21711,7 +21981,7 @@ def _kw_live_state_load():
                                if isinstance(_rc, dict) else {}),
                 })
             out["rows"] = out["rows"][-_KW_LIVE_SAVE_ROWS:]
-            for _k in ("unscanned_n", "cleared_n", "scanned_n"):
+            for _k in ("unscanned_n", "cleared_n", "scanned_n", "skipped_n"):
                 try:
                     out[_k] = int(_data.get(_k) or 0)
                 except Exception:
@@ -21719,7 +21989,8 @@ def _kw_live_state_load():
             out["saved_at"] = str(_data.get("saved_at") or "")
     except Exception:
         return {"lines": [], "rows": [], "counts": {}, "trace": [], "unscanned": [],
-                "unscanned_n": 0, "cleared_n": 0, "scanned_n": 0, "saved_at": ""}
+                "unscanned_n": 0, "cleared_n": 0, "scanned_n": 0, "skipped_n": 0,
+                "saved_at": ""}
     return out
 
 def _kw_live_state_save(force=False):
@@ -21742,6 +22013,9 @@ def _kw_live_state_save(force=False):
     never has to re-read a body that no longer exists. `full` is not stored: a
     restored row is a real hit row and renders every column it has. The force
     condition counts rows too, so a panel holding only rows is still a panel.
+
+    v13.86 FIX KW-SKIP-1: kw_skipped_n is carried beside the other three, so the
+    skipped figure survives a reload with the hits it belongs to.
     """
     now = time.time()
     try:
@@ -21752,6 +22026,7 @@ def _kw_live_state_save(force=False):
         _unsc_n = int(str_lit.session_state.get("kw_unscanned_n") or 0)
         _cleared_n = int(str_lit.session_state.get("kw_cleared_n") or 0)
         _scanned_n = int(str_lit.session_state.get("kw_scanned_n") or 0)
+        _skipped_n = int(str_lit.session_state.get("kw_skipped_n") or 0)
         _detail = list(str_lit.session_state.get("kw_hits_detail") or [])
     except Exception:
         return
@@ -21794,7 +22069,8 @@ def _kw_live_state_save(force=False):
                "unscanned": _unsc[-_KW_LIVE_UNSC_MAX:],
                "unscanned_n": _unsc_n,
                "cleared_n": _cleared_n,
-               "scanned_n": _scanned_n}
+               "scanned_n": _scanned_n,
+               "skipped_n": _skipped_n}
     path = _kw_live_state_path()
     tmp = path + ".tmp"
     try:
@@ -21845,7 +22121,7 @@ def _kw_live_state_restore():
             str_lit.session_state["kw_unscanned"] = \
                 list(_state["unscanned"])[-_KW_LIVE_UNSC_MAX:]
             _got += 1
-        for _k in ("kw_unscanned_n", "kw_cleared_n", "kw_scanned_n"):
+        for _k in ("kw_unscanned_n", "kw_cleared_n", "kw_scanned_n", "kw_skipped_n"):
             if not int(str_lit.session_state.get(_k) or 0):
                 _v = int(_state.get(_k[3:]) or 0)
                 if _v:
@@ -21859,7 +22135,8 @@ def _kw_live_state_restore():
                         f"({len(_state.get('rows') or [])} hit row(s), "
                         f"{len(_state.get('lines') or [])} hit line(s), "
                         f"{len(_state.get('trace') or [])} trace line(s), "
-                        f"{int(_state.get('unscanned_n') or 0)} unscanned).")
+                        f"{int(_state.get('unscanned_n') or 0)} unscanned, "
+                        f"{int(_state.get('skipped_n') or 0)} skipped).")
         except Exception:
             pass
     return _got
@@ -22103,6 +22380,15 @@ def _kw_hits_html(rows, counts):
     scanned-clean / unscanned, and when anything is unscanned an amber strip
     names the accounts. The strip is a list, not a button - the button lives
     under the panel, because an html block cannot raise a Streamlit event.
+
+    v13.86 FIX KW-SCAN-TAIL-1: AND A FOURTH FIGURE - STILL SCANNING. The queue
+    outlives the run, so "N hit / N clean / N unscanned" alone still hides the
+    accounts that are neither: accepted, queued, and not finished. kw_pending()
+    is the in-flight count, read here so the number is on screen while it is
+    true and gone when it reaches zero.
+
+    v13.86 FIX KW-SKIP-1: AND A FIFTH - SKIPPED BY LIST. A mail the skip list
+    removed is neither a hit nor clean, so it is its own figure beside the rest.
     """
     _occ = (sum(int(v or 0) for v in counts.values())
             or sum(int(r.get("total") or 0) for r in rows))
@@ -22115,13 +22401,25 @@ def _kw_hits_html(rows, counts):
         _unsc_n = int(str_lit.session_state.get("kw_unscanned_n") or 0)
     except Exception:
         _unsc_n = 0
+    try:
+        _skip_n = int(str_lit.session_state.get("kw_skipped_n") or 0)
+    except Exception:
+        _skip_n = 0
+    try:
+        _pend_n = int(kw_pending() or 0)
+    except Exception:
+        _pend_n = 0
     out = [
         "<div style='font-size:13px;margin:0 0 6px 0;opacity:.95'><b>"
         + str(len(rows)) + "</b> hit message(s) &middot; <b>" + str(_occ)
         + "</b> occurrence(s) across <b>" + str(len(_kws)) + "</b> keyword(s)"
         " &middot; <b>" + str(_clear_n) + "</b> scanned clean"
+        + ((" &middot; <b>" + str(_skip_n) + "</b> skipped by list")
+           if _skip_n else "")
         + ((" &middot; <b style='color:#f59e0b'>" + str(_unsc_n)
             + "</b> unscanned") if _unsc_n else "")
+        + ((" &middot; <b style='color:#22d3ee'>" + str(_pend_n)
+            + "</b> still scanning") if _pend_n else "")
         + "</div>"
     ]
     if _unsc_n:
@@ -22163,13 +22461,23 @@ def _kw_hits_html(rows, counts):
                    + str(len(_drawn)) + " hit row(s) - all shown, nothing "
                    "truncated. The Keyword Hits bucket and the ZIP carry every "
                    "line.</div>")
-    elif not _unsc_n:
+    elif not _unsc_n and not _pend_n:
         _n = len(str_lit.session_state.get("kw_hits_results") or [])
         out.append("<div style='font-size:11.5px;opacity:.8'>" + str(_n)
                    + " hit line(s) are stored but none of them could be read as a "
                    "hit - the count table above is what the bucket does say. The "
                    "lines themselves are intact in the bucket and in the ZIP."
                    "</div>")
+    if _pend_n:
+        out.append(
+            "<div style='font-size:11.5px;opacity:.85;margin-top:4px;"
+            "border-left:3px solid #22d3ee;padding:5px 9px;border-radius:6px;"
+            "background:rgba(34,211,238,.07)'>"
+            + str(_pend_n) + " scan(s) are still running for this run - the figures "
+            "above are what has already landed, not the total. They are not zero "
+            "hits and they are not unscanned: they are queued. Their hits land here "
+            "as they finish, and every page load keeps draining them."
+            "</div>")
     return "".join(out)
 
 def _kw_trace_html(trace):
@@ -22275,6 +22583,9 @@ def render_kw_panel():
     reloaded panel renders From, To and the snippet again instead of three
     "(not captured by the run path)" cells. The save happens after the repaint,
     so what is mirrored is always the rows that were just drawn.
+
+    v13.86 FIX KW-SCAN-TAIL-1: a panel holding ONLY still-running scans now counts
+    as content, so it is drawn rather than falling through to the empty caption.
     """
     if not str_lit.session_state.get("bb_kw_panel_show"):
         return
@@ -22310,14 +22621,18 @@ def render_kw_panel():
             pass
     _kw_live_state_save()
 
-    if not counts and not rows and not unsc_n and not trace:
+    try:
+        pend_n = int(kw_pending() or 0)
+    except Exception:
+        pend_n = 0
+    if not counts and not rows and not unsc_n and not trace and not pend_n:
         row_target.caption("No keyword scan yet this run. Hits appear here as they "
                            "land, with the account, folder, date, count and headers. "
                            "Any account that cannot be opened is listed separately as "
                            "unscanned, never as a zero.")
         return
 
-    if counts or rows or unsc_n:
+    if counts or rows or unsc_n or pend_n:
         row_target.markdown(_kw_hits_html(rows, counts), unsafe_allow_html=True)
     else:
         row_target.markdown("**Scanning** - no hit row yet. The trace below is the "
@@ -22329,6 +22644,19 @@ def render_kw_panel():
         trace_target.markdown(_kw_trace_html(trace), unsafe_allow_html=True)
     else:
         trace_target.caption("No scan trace yet.")
+
+# v13.86 FIX KW-SCAN-TAIL-1: COLLECT WHAT THE RUN COULD NOT WAIT FOR. The scan
+# pool is three workers against scans that take 13-30s, so a run of any size ends
+# with the queue still full; block 106 drains during the run and for a bounded
+# tail, and this is the only cadence left afterwards. kw_drain() applies every
+# finished result and repaints itself, so the explicit call below just paints the
+# (now current) state. Skipped while a run is live, where block 106 owns the
+# drain. Guarded, because a session that never scanned has nothing to drain.
+if not STATE.get("run_active"):
+    try:
+        kw_drain()
+    except Exception:
+        pass
 
 # The first paint. Block 087 could not make this call - the function did not
 # exist yet when it ran - so it is made here, immediately after the def, which is
@@ -22503,6 +22831,8 @@ if start_engine_btn:
     # hits and the first new one would look like a duplicate.
     # v13.86 FIX KW-UNSCANNED-1: the unscanned queue and the two new counters go
     # with them, so a new run never opens onto the last run's unscanned accounts.
+    # v13.86 FIX KW-SKIP-1: the skipped figure resets with them, for the same
+    # reason - it belongs to one run.
     str_lit.session_state["kw_counts"] = {}
     str_lit.session_state["kw_trace"] = []
     str_lit.session_state["kw_hits_detail"] = []
@@ -22510,6 +22840,7 @@ if start_engine_btn:
     str_lit.session_state["kw_unscanned_n"] = 0
     str_lit.session_state["kw_scanned_n"] = 0
     str_lit.session_state["kw_cleared_n"] = 0
+    str_lit.session_state["kw_skipped_n"] = 0
     if _sentinel is not None:
         _sentinel.expect(
             "run", "The run finished without producing a single result",
