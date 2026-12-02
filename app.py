@@ -23224,11 +23224,9 @@ if start_engine_btn:
         # submit below is fire-and-forget - kw_scan_submit() is called and its
         # answer thrown away - so a refused submit left no trace anywhere: not in
         # the hits, not in "scanned clean", not in the unscanned list, because
-        # _kw_note_outcome() only ever runs for a scan that STARTED. A run that
-        # finished 131 accounts in two minutes had 15 of them scanned and 116
-        # vanished. This counter is the denominator; the coverage line in the
-        # finally below is what makes the shortfall visible until the queue itself
-        # is fixed. It is a plain local and touches nothing.
+        # _kw_note_outcome() only ever runs for a scan that STARTED. This counter
+        # is the denominator; the coverage line in the finally below is what makes
+        # the shortfall visible. It is a plain local and touches nothing.
         _kw_queued_n = 0
         # FIX FUT-1: imported HERE, by name, rather than testing the builtin. On
         # 3.11+ concurrent.futures.TimeoutError IS TimeoutError, but on 3.10 and
@@ -23675,36 +23673,40 @@ if start_engine_btn:
             # v13.89: the tail of the scans. Bounded, so a hung host cannot hold
             # the export for ever, and drained BEFORE the journal closes so the
             # hits land in the same session the run wrote its results into.
-            # v13.86 FIX KW-COVERAGE-1: 25.0 -> 45.0. At the ~13 s a scan takes in
-            # practice that is one more account or two, and the wait is still
-            # bounded - but it is a dent, not the cure. The cure is a queue that
-            # accepts every VALID instead of refusing at a cap.
+            # v13.86 FIX KW-COVERAGE-1: 25.0 -> 45.0. kw_drain() applies results
+            # WHILE it waits, so this is 45s of real collection, not a sleep - but
+            # it is still a dent: the queue is three workers against 13-30s scans
+            # and a run ends with it full. Block 105 drains on every later load,
+            # which is what finishes the rest.
             try:
                 kw_drain(wait=45.0)
             except Exception:
                 pass
             # v13.86 FIX KW-COVERAGE-1: THE SHORTFALL AS A NUMBER. Queued is what
-            # this run meant to scan, done is what the scan says it finished,
-            # unscanned is what it tried and could not open, and the remainder is
-            # the accounts that were never reached - the ones that used to leave
-            # no trace at all. Read defensively, so a session that has never run a
-            # scan cannot raise here.
+            # this run meant to scan; done is hits; clean is every finished
+            # non-hit (_kw_note_outcome increments kw_cleared_n on those);
+            # unscanned is what it tried and could not open. The remainder plus the
+            # live in-flight count is what is left. Read defensively, so a session
+            # that never ran a scan cannot raise here.
             _kw_done_n = 0
-            _kw_unsc_n = 0
             _kw_clean_n = 0
+            _kw_unsc_n = 0
+            _kw_pend_n = 0
             try:
                 _kw_done_n = int(str_lit.session_state.get("kw_scanned_n") or 0)
-                _kw_unsc_n = int(str_lit.session_state.get("kw_unscanned_n") or 0)
                 _kw_clean_n = int(str_lit.session_state.get("kw_cleared_n") or 0)
+                _kw_unsc_n = int(str_lit.session_state.get("kw_unscanned_n") or 0)
+                _kw_pend_n = int(kw_pending() or 0)
             except Exception:
                 pass
-            _kw_left_n = max(0, _kw_queued_n - _kw_done_n - _kw_unsc_n)
+            _kw_left_n = max(
+                0, _kw_queued_n - _kw_done_n - _kw_clean_n - _kw_unsc_n - _kw_pend_n)
             if _kw_queued_n:
                 log_startup(
                     f"KEYWORD SCAN COVERAGE -> {_kw_queued_n} VALID account(s) queued, "
-                    f"{_kw_done_n} scan(s) finished ({_kw_clean_n} clean), "
-                    f"{_kw_unsc_n} unscanned, {_kw_left_n} NOT REACHED before the run "
-                    f"ended.")
+                    f"{_kw_done_n} with hits, {_kw_clean_n} clean, "
+                    f"{_kw_unsc_n} unscanned, {_kw_pend_n} still scanning, "
+                    f"{_kw_left_n} not reached before the run ended.")
             live_journal_close(_journal_scope)
             try:
                 import sentinel as _s8
@@ -23816,8 +23818,30 @@ if start_engine_btn:
             # produced by this run, so they are read here rather than snapshotted
             # by block 106 - and they are only written when there are any.
             kw_hits_path = os.path.join(CFG["RESULTS_DIR"], f"kw_hits_{stamp}.txt")
+            # v13.86 FIX KW-SCAN-TAIL-1: THE LAST DRAIN BEFORE THE SNAPSHOT. The
+            # scan pool outlives the run, so between block 106's tail and here more
+            # results will have finished and be sitting unapplied in _kw_done. This
+            # collects them before the files are written, so the export carries
+            # them. It applies while it waits, so the 20s is work, not a sleep.
+            try:
+                kw_drain(wait=20.0)
+            except Exception:
+                pass
+            # And whatever is STILL running is named in the keyword file, so the
+            # archive can never look complete when the queue is not. A later page
+            # load drains the rest into the panel.
+            _kw_pend_n = 0
+            try:
+                _kw_pend_n = int(kw_pending() or 0)
+            except Exception:
+                _kw_pend_n = 0
             with session_state_lock:
                 kw_hits_snapshot = list(str_lit.session_state.get("kw_hits_results") or [])
+            _kw_pend_note = (
+                f"# {_kw_pend_n} keyword scan(s) were still running when this run "
+                f"ended. Their hits are NOT in this file - they are not zero hits and "
+                f"they are not unscanned. Reload the page and they land in the panel "
+                f"as they finish.\n" if _kw_pend_n else "")
             try:
                 os.makedirs(CFG["RESULTS_DIR"], exist_ok=True)
             except OSError:
@@ -23841,11 +23865,17 @@ if start_engine_btn:
                                    (proxy_path, proxy_snapshot),
                                    (retry_path, retry_snapshot), (rbl_path, rbl_snapshot),
                                    (smtp_path, smtp_snapshot), (dns_path, dns_snapshot),
-                                   (skip_path, skip_snapshot), (unknown_path, unknown_snapshot),
-                                   (kw_hits_path, kw_hits_snapshot)):
+                                   (skip_path, skip_snapshot), (unknown_path, unknown_snapshot)):
                     _atomic_write_text(
                         path,
                         hdr + "\n".join(str(i) for i in snap) + ("\n" if snap else ""))
+                # The keyword file is written on its own so the still-running note
+                # sits under the header, where a reader meets it first.
+                _atomic_write_text(
+                    kw_hits_path,
+                    hdr + _kw_pend_note
+                    + "\n".join(str(i) for i in kw_hits_snapshot)
+                    + ("\n" if kw_hits_snapshot else ""))
 
             # v13.51: _write_clean_valid returns (stored_total, this_run_count), so
             # the UI shows THIS run's valid count instead of the lifetime total.
@@ -23896,9 +23926,12 @@ if start_engine_btn:
                 # v13.79 WAVE 6: the keyword hits, plus every body file the reader
                 # already wrote to disk under keyword_bodies/. Read from disk, so
                 # the archive carries the full message, not the trimmed view.
+                # v13.86 FIX KW-SCAN-TAIL-1: the still-running note goes in here
+                # too, so the archive cannot read as a complete scan either.
                 if kw_hits_snapshot:
                     z.writestr("keyword_hits.txt",
-                               hdr + "\n".join(str(i) for i in kw_hits_snapshot) + "\n")
+                               hdr + _kw_pend_note
+                               + "\n".join(str(i) for i in kw_hits_snapshot) + "\n")
                     # v13.87: CAPPED TO THE NEWEST DIRECTORIES. The body folders
                     # are named by the READER's stamp, not this run's, so every
                     # export used to sweep every folder ever written - a run
