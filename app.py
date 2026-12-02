@@ -21512,7 +21512,7 @@ if _AI is not None:
 # v13.86 FIX KW-2: AND THE PANEL NOW HAS A TARGET BESIDE THE TABS. _kw_live sits
 # under the keyword controls, hundreds of lines above the run tabs, so during a
 # run the hits were painted off-screen and after the run the tabs no longer
-# existed to paint into. The third tab below creates three elements of its own and
+# existed to paint into. The third tab below creates two elements of its own and
 # _kw_panel holds them; it is a MODULE value, so it resets every script run and
 # render_kw_panel() falls back to _kw_live whenever the tabs are not on screen.
 # Block 106 already calls render_kw_panel() after every scan, so the panel
@@ -21544,11 +21544,8 @@ if _AI is not None:
 # nothing but the summary line - which is the reported symptom, hits missing
 # while the trace showed. The trace had the mirror-image fault: it was drawn
 # unconditionally and only into `tab_trace`, so it could never be switched off
-# and never appeared under the controls. Both are drawn into EVERY surface now,
-# in this order per surface: summary, per-keyword table, every row, then the
-# trace - and the trace only while its own gate (bb_kw_trace_show) is on. The
-# trace is also an HTML block rather than st.code, so it no longer greys out
-# while the run works.
+# and never appeared under the controls. The trace is also an HTML block rather
+# than st.code, so it no longer greys out while the run works.
 #
 # v13.86 FIX KW-PANEL-6: THE PANEL CRASHED THE PAGE. The trace block was built by
 # concatenating ten literals and then applying ONE % operator to the result - and
@@ -21561,8 +21558,6 @@ if _AI is not None:
 # box. The hit block had the same class of bug waiting for it. Both are built by
 # PLAIN CONCATENATION now - no % operator ever touches a CSS string - and the two
 # builders are named functions so neither can regress into a formatted literal.
-# The per-surface caption that repeated three times is folded INTO the html, so
-# each surface paints exactly one block per group.
 #
 # v13.86 FIX KW-PANEL-7: THE HIT BUILDER STILL HAD THE BUG IN A SECOND FORM. Its
 # two style strings were built ONCE, above the generator, from `lbl` and `val` -
@@ -21577,15 +21572,133 @@ if _AI is not None:
 # invisible. It now carries hit / scanned-clean / unscanned side by side, and an
 # amber strip lists the unscanned accounts with a "Re-scan these" button that
 # re-queues exactly them through kw_scan_resubmit() - no re-check, no new verdict.
-# The strip is drawn in every surface, above the rows, and only while something is
-# unscanned. _kw_note_outcome() (block 087) maintains the list on the script
-# thread, so a re-scanned account drops off it the moment it finally opens.
-_kw_panel = {"head": None, "hits": None, "trace": None}
+# The strip is drawn above the rows and only while something is unscanned.
+# _kw_note_outcome() (block 087) maintains the list on the script thread, so a
+# re-scanned account drops off it the moment it finally opens.
+#
+# v13.86 FIX KW-PANEL-8: THE LABEL PRINTED THREE TIMES. KW-PANEL-5 fixed WHICH
+# surfaces were legal and then painted EVERY legal surface on EVERY call - the
+# whole hit block (summary line, unscanned strip, keyword table, every row) went
+# into _kw_live AND _kw_panel["head"] AND ["hits"] AND ["trace"]. On a phone that
+# reads as the panel repeated three times, stacked, with the third copy sitting
+# where the scan log should be. It is TWO elements now - one head, one trace - and
+# the renderer picks exactly ONE surface per group: the tab while a run is on
+# screen, the slot under the controls otherwise. Never both, so nothing repeats.
+#
+# v13.86 FIX KW-LIVE-1: AND THE PANEL SURVIVES A RELOAD. kw_trace was
+# session_state only and was written to disk NOWHERE, so a refresh - or a
+# backgrounded phone tab being reaped - deleted the whole scan log with no restore
+# path at all; and the hits only ever came back through _kw_rehydrate_hits(),
+# which needs a kw_hits_*.txt that block 107 does not write until the run has
+# ENDED, so a reload mid-run lost those too. The live panel state (hit lines,
+# counts and trace) is mirrored into this user's own kw_live_state.json on every
+# paint, throttled, and read back when the session is empty. Everything goes
+# through user_file(), so one user can never restore another's hits.
+_kw_panel = {"head": None, "trace": None}
 
 _KW_ROW_CAP = 0           # 0 = no cap; every row is drawn, the scroller holds them
 _KW_TRACE_CAP = 0         # 0 = no cap; every trace line is drawn, the scroller holds it
 _KW_SNIP = 170            # characters of body shown around a hit
 _KW_HEALED = {"stamp": ""}
+
+# ---- v13.86 FIX KW-LIVE-1: the panel's own live mirror, per user -------------
+KW_LIVE_STATE_NAME = "kw_live_state.json"
+_KW_LIVE_SAVE_MAX = 2000
+_KW_LIVE_SAVE_EVERY = 1.0
+_KW_LIVE_LAST = {"ts": 0.0}
+
+
+def _kw_live_state_path():
+    try:
+        return user_file(KW_LIVE_STATE_NAME)
+    except Exception:
+        return KW_LIVE_STATE_NAME
+
+
+def _kw_live_state_load():
+    """This user's mirrored panel state. Never raises, always a dict."""
+    out = {"lines": [], "counts": {}, "trace": [], "saved_at": ""}
+    path = _kw_live_state_path()
+    try:
+        if not os.path.exists(path):
+            return out
+        with open(path, encoding="utf-8") as _fh:
+            _data = json.load(_fh)
+        if isinstance(_data, dict):
+            out["lines"] = [str(_x) for _x in (_data.get("lines") or [])][-_KW_LIVE_SAVE_MAX:]
+            out["trace"] = [str(_x) for _x in (_data.get("trace") or [])][-KW_TRACE_MAX:]
+            _c = _data.get("counts")
+            if isinstance(_c, dict):
+                out["counts"] = {str(_k): int(_v or 0) for _k, _v in _c.items()}
+            out["saved_at"] = str(_data.get("saved_at") or "")
+    except Exception:
+        return {"lines": [], "counts": {}, "trace": [], "saved_at": ""}
+    return out
+
+
+def _kw_live_state_save(force=False):
+    """Mirror the panel to this user's own file, atomically and throttled.
+
+    Throttled to one write a second so a fast scan cannot turn the mirror into a
+    disk storm, and forced whenever one of the two lists is EMPTY - which is what
+    makes a clear stick instead of being overwritten by the next paint.
+    """
+    now = time.time()
+    try:
+        _lines = list(str_lit.session_state.get("kw_hits_results") or [])
+        _trace = list(str_lit.session_state.get("kw_trace") or [])
+        _counts = dict(str_lit.session_state.get("kw_counts") or {})
+    except Exception:
+        return
+    if not force and _lines and _trace:
+        if (now - float(_KW_LIVE_LAST.get("ts") or 0.0)) < _KW_LIVE_SAVE_EVERY:
+            return
+    _KW_LIVE_LAST["ts"] = now
+    payload = {"saved_at": datetime.now().strftime("%Y-%m-%d %H:%M:%S"),
+               "lines": _lines[-_KW_LIVE_SAVE_MAX:],
+               "counts": _counts,
+               "trace": _trace[-KW_TRACE_MAX:]}
+    path = _kw_live_state_path()
+    tmp = path + ".tmp"
+    try:
+        with file_write_lock:
+            with open(tmp, "w", encoding="utf-8") as _fh:
+                json.dump(payload, _fh, indent=1)
+            os.replace(tmp, path)
+    except Exception:
+        pass
+
+
+def _kw_live_state_restore():
+    """Put the mirrored panel back after a reload. Only when BOTH lists are empty.
+
+    A rerun keeps session_state, so a rerun never restores over live data - only a
+    reload, where both lists are genuinely gone, reaches the file.
+    """
+    try:
+        if str_lit.session_state.get("kw_hits_results"):
+            return 0
+        if str_lit.session_state.get("kw_trace"):
+            return 0
+    except Exception:
+        return 0
+    _state = _kw_live_state_load()
+    _lines = _state.get("lines") or []
+    if not _lines:
+        return 0
+    try:
+        str_lit.session_state["kw_hits_results"] = _lines[-KW_BUCKET_MAX:]
+        str_lit.session_state["kw_counts"] = dict(_state.get("counts") or {})
+        if _state.get("trace"):
+            str_lit.session_state["kw_trace"] = list(_state["trace"])[-KW_TRACE_MAX:]
+    except Exception:
+        return 0
+    try:
+        log_startup(f"Keyword panel restored from {KW_LIVE_STATE_NAME} "
+                    f"({len(_lines)} hit line(s)).")
+    except Exception:
+        pass
+    return len(_lines)
 
 
 def _kw_snippet(body, keywords):
@@ -21953,14 +22066,14 @@ def _kw_rescan_unscanned():
 def render_kw_panel():
     """The live hit panel. Cheap, module level, repainted by block 106.
 
-    v13.86 FIX KW-PANEL-5: EVERY SURFACE, EVERY TIME.
+    v13.86 FIX KW-PANEL-8: ONE SURFACE PER GROUP, EVERY TIME.
     `_kw_live` is the slot under the keyword controls and it is ALWAYS present.
-    The three tab elements exist only while a run is on screen. The old code
-    picked ONE of the two per group, so during a run the rows went to the tab and
-    the panel under the controls got nothing but a summary - exactly "only the
-    trace is showing, no hits". The lists are built once and drawn into all of
-    them: rows into the live slot and the hits tab, the trace into the live slot
-    and the trace tab. Nothing is ever gated on the tab existing.
+    The two tab elements exist only while a run is on screen. The target for the
+    hits is the tab's head while a run is up and the live slot otherwise; the
+    target for the trace is the tab's trace element while a run is up and the
+    live slot otherwise. Exactly one of each, so the summary line, the unscanned
+    strip, the table and every row are painted ONCE - the three-times label came
+    from painting every legal surface on every call.
 
     v13.86 FIX KW-PANEL-2: the panel gate wins, and there is no row cap. With the
     gate off nothing is drawn at all; with it on, EVERY row is drawn inside the
@@ -21979,28 +22092,25 @@ def render_kw_panel():
     block with an explicit colour and full opacity instead of st.code, so it does
     not read as a disabled grey box while a run is working.
 
-    v13.86 FIX KW-PANEL-6: one html block per surface per group, built by
-    concatenation. See the block comment above for the % / ";" crash this ends.
+    v13.86 FIX KW-PANEL-6: one html block per group, built by concatenation. See
+    the block comment above for the % / ";" crash this ends.
 
     v13.86 FIX KW-UNSCANNED-2: an unscanned count alone puts the panel in the
     summary state, so a run that opened nothing still shows the strip instead of
     a "no scan yet" caption.
+
+    v13.86 FIX KW-LIVE-1: the panel restores itself after a reload and mirrors
+    itself to disk. Restore runs first, save runs last, so an empty session can
+    never overwrite a good mirror before it has been read.
     """
     if not str_lit.session_state.get("bb_kw_panel_show"):
         return
     live = globals().get("_kw_live")
-    # Every surface a group may be drawn into. Identity, not equality, so two
-    # DeltaGenerators can never be collapsed into one.
-    row_surfaces, trace_surfaces = [], []
-    for _s in (live, _kw_panel.get("head"), _kw_panel.get("hits"),
-               _kw_panel.get("trace")):
-        if _s is None:
-            continue
-        if not any(_s is _x for _x in row_surfaces):
-            row_surfaces.append(_s)
-        if not any(_s is _x for _x in trace_surfaces):
-            trace_surfaces.append(_s)
-    if not row_surfaces:
+    _head = _kw_panel.get("head")
+    _tr_el = _kw_panel.get("trace")
+    row_target = _head if _head is not None else live
+    trace_target = _tr_el if _tr_el is not None else live
+    if row_target is None:
         return
     try:
         counts = dict(str_lit.session_state.get("kw_counts") or {})
@@ -22010,9 +22120,9 @@ def render_kw_panel():
     except Exception:
         counts, trace, rows, unsc_n = {}, [], [], 0
     if not counts and not rows and not unsc_n:
-        # Last resort before calling the panel empty: refill from this user's
-        # newest bucket file and read it again. Once per file, cleared-aware.
-        if _kw_rehydrate_here():
+        # Last resort before calling the panel empty: the reload mirror first, then
+        # this user's newest bucket file. Both are once-per-file and cleared-aware.
+        if _kw_live_state_restore() or _kw_rehydrate_here():
             try:
                 counts = dict(str_lit.session_state.get("kw_counts") or {})
                 trace = list(str_lit.session_state.get("kw_trace") or [])
@@ -22020,33 +22130,27 @@ def render_kw_panel():
                 unsc_n = int(str_lit.session_state.get("kw_unscanned_n") or 0)
             except Exception:
                 counts, trace, rows, unsc_n = {}, [], [], 0
+    _kw_live_state_save()
 
     if not counts and not rows and not unsc_n and not trace:
-        for _s in row_surfaces:
-            _s.caption("No keyword scan yet this run. Hits appear here as they "
-                       "land, with the account, folder, date, count and headers. "
-                       "Any account that cannot be opened is listed separately as "
-                       "unscanned, never as a zero.")
+        row_target.caption("No keyword scan yet this run. Hits appear here as they "
+                           "land, with the account, folder, date, count and headers. "
+                           "Any account that cannot be opened is listed separately as "
+                           "unscanned, never as a zero.")
         return
 
     if counts or rows or unsc_n:
-        _hits_html = _kw_hits_html(rows, counts)
-        for _s in row_surfaces:
-            _s.markdown(_hits_html, unsafe_allow_html=True)
+        row_target.markdown(_kw_hits_html(rows, counts), unsafe_allow_html=True)
     else:
-        for _s in row_surfaces:
-            _s.markdown("**Scanning** - no hit row yet. The trace below is the "
-                        "scan's own log, not a hit list.")
+        row_target.markdown("**Scanning** - no hit row yet. The trace below is the "
+                            "scan's own log, not a hit list.")
 
     if not str_lit.session_state.get("bb_kw_trace_show", True):
         return
     if trace:
-        _trace_html = _kw_trace_html(trace)
-        for _s in trace_surfaces:
-            _s.markdown(_trace_html, unsafe_allow_html=True)
+        trace_target.markdown(_kw_trace_html(trace), unsafe_allow_html=True)
     else:
-        for _s in trace_surfaces:
-            _s.caption("No scan trace yet.")
+        trace_target.caption("No scan trace yet.")
 
 
 # The first paint. Block 087 could not make this call - the function did not
@@ -22388,6 +22492,12 @@ if start_engine_btn:
         with exec_tab3:
             # The elements the panel paints into. Kept in the module dict, not in
             # session_state - a container belongs to ONE script run.
+            #
+            # v13.86 FIX KW-PANEL-8: TWO ELEMENTS, NOT THREE. This tab used to make
+            # a head, a hits AND a trace slot and the renderer painted the whole hit
+            # block into all three, so the summary line and every row appeared three
+            # times down the tab. One head (the hits) and one trace is the whole set
+            # now, and render_kw_panel() fills exactly one of them per group.
             str_lit.caption(
                 "Every keyword hit as it lands: the account, the folder, the email "
                 "date, how many times the keyword hit, the headers and a window of "
@@ -22396,7 +22506,6 @@ if start_engine_btn:
                 "disk under mail_results/kw_hits_*. Accounts that never opened are "
                 "listed as UNSCANNED above the rows - they are not zero hits.")
             _kw_panel["head"] = str_lit.empty()
-            _kw_panel["hits"] = str_lit.empty()
             _kw_panel["trace"] = str_lit.empty()
         # First paint inside the tab, so it is populated before the first account
         # is dispatched rather than after it.
