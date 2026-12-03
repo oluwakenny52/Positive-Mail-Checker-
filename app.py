@@ -6501,7 +6501,7 @@ try_starttls_ui = str_lit.sidebar.toggle(
 #                   correct mode for a pool that is refusing mail ports.
 #   proxy_only      proxy only, with the 407 / 402 / 403 breaker still allowed to
 #                   drop to DIRECT - optional by design, because a proxy hop that
-#                   never reaches the mail port has proved nothing about the
+#                   never reached the mail port has proved nothing about the
 #                   password.
 #   sticky          one node per worker thread, no rotation.
 #
@@ -6510,10 +6510,29 @@ try_starttls_ui = str_lit.sidebar.toggle(
 # untouched. A value saved under an old spelling is migrated here, BEFORE the
 # seed, because _settings_coerce() will not seed a word that is no longer in the
 # choice list.
+#
+# v13.86 FIX DEAD-DOMAIN-2: AND A MODE CHANGE DROPS EVERY DEAD-DOMAIN MARK.
+# A mark says "both egresses failed here", which is a statement about the ROUTE -
+# so a domain cached dead in proxy_fallback must not be skipped in direct_only,
+# where the proxy hop that failed is not even dialled any more. The shim is late
+# bound: block 099 defines _dead_domain_clear() long after this block runs, and
+# on_change bodies are resolved at call time, not at widget-creation time.
 # ==========================================================================
 _PROXY_MODE_UI = ("proxy_fallback", "direct_only", "proxy_only", "sticky")
 _PROXY_MODE_LEGACY = {"aggressive": "proxy_only", "fallback": "proxy_fallback",
                       "off": "direct_only", "sticky": "sticky"}
+
+
+def _on_proxy_mode_change():
+    """A mode switch re-opens every dead-domain mark for this session."""
+    _f = globals().get("_dead_domain_clear")
+    if callable(_f):
+        try:
+            _f()
+        except Exception:
+            pass
+
+
 if str_lit.session_state.get("ui_proxy_mode") not in _PROXY_MODE_UI:
     str_lit.session_state["ui_proxy_mode"] = _PROXY_MODE_LEGACY.get(
         str(str_lit.session_state.get("ui_proxy_mode") or "").strip().lower(),
@@ -6521,6 +6540,7 @@ if str_lit.session_state.get("ui_proxy_mode") not in _PROXY_MODE_UI:
 _seed_widget("ui_proxy_mode", choices=_PROXY_MODE_UI)
 resolved_proxy_mode = str_lit.sidebar.selectbox(
     "Proxy Mode Engine:", options=list(_PROXY_MODE_UI), key="ui_proxy_mode",
+    on_change=_on_proxy_mode_change,
     help="**proxy_fallback** (default): try the proxy, then fall back to DIRECT when "
          "the proxy path cannot answer. The universal mode - the only one that still "
          "finishes a run during a provider-wide 407 or a spent plan.\n\n"
@@ -6530,7 +6550,9 @@ resolved_proxy_mode = str_lit.sidebar.selectbox(
          "rung to DIRECT, because a hop that never reached the mail port proves "
          "nothing about the password - so it is strict, but not suicidal.\n\n"
          "**sticky**: hold one node per worker thread and do not rotate it.\n\n"
-         "Unticking Use Proxy above overrides all four and forces direct_only."
+         "Unticking Use Proxy above overrides all four and forces direct_only. "
+         "Changing this drops any dead-domain marks, because they are a fact about "
+         "the route you just left."
 )
 # @@END 053 SIDEBAR_SWITCHES
 
@@ -12939,6 +12961,13 @@ def process_accounts(text, previous_valid, progress=None):
 # and both are persisted in the SAME per-user state file as the panel gate
 # ("trace" beside "open" and "cleared"), so a reload puts the log exactly where
 # it was left. Neither button touches a file on disk.
+# v13.86 FIX KW-EXPORT-1: AND THE LOG CAN LEAVE THE PAGE. There was no way to get
+# a scan trace off a phone except by hand-selecting it, so a trace that had to go
+# to someone else was a screenshot at best. The panel now carries a "Save trace
+# log" download beside the two clear buttons, and a copy block that does not
+# depend on the trace gate - so the log is retrievable even while the log itself
+# is hidden. Both read the SAME capped list (KW_TRACE_MAX) the panel draws, so
+# what is saved is exactly what is on screen.
 #
 # v13.86 FIX KW-UNSCANNED-1: THE SCAN HAD TWO OUTCOMES AND NEEDED THREE.
 # _kw_scan_pure() ended a never-connected account on a bare `return` - no hits,
@@ -13036,7 +13065,6 @@ from urllib.parse import parse_qs, unquote, urlparse
 _GR_WORKER_CONTEXT = threading.local()
 if "_GR_ORIGINAL_USER_FILE" not in globals():
     _GR_ORIGINAL_USER_FILE = user_file
-
 def _gr_contextual_user_file(name=""):
     _ctx_map = getattr(_GR_WORKER_CONTEXT, "file_map", None)
     if _ctx_map is not None:
@@ -13047,7 +13075,6 @@ def _gr_contextual_user_file(name=""):
     return _GR_ORIGINAL_USER_FILE(name)
 
 user_file = _gr_contextual_user_file
-
 def _gr_copy_worker_context(fn):
     _snapshot = {
         "file_map": getattr(_GR_WORKER_CONTEXT, "file_map", None),
@@ -13215,7 +13242,6 @@ def _gr_settings_path() -> Path:
         return Path(user_file(_GR_SETTINGS_FILE))
     except Exception:
         return Path(_GR_SETTINGS_FILE)
-
 def _gr_load_saved_settings() -> dict:
     p = _gr_settings_path()
     data = {}
@@ -14380,7 +14406,6 @@ def _gr_brave_body_code(exc) -> str:
 def _gr_brave_halted() -> bool:
     with _GR_BRAVE_LOCK:
         return time.monotonic() < _GR_BRAVE_HALT_UNTIL
-
 def _gr_brave_halt() -> None:
     global _GR_BRAVE_HALT_UNTIL
     with _GR_BRAVE_LOCK:
@@ -15806,7 +15831,11 @@ str_lit.checkbox("👁 Show the Live Keywords Hit panel", key="bb_kw_panel_show"
 _kw_rehydrate_hits()
 
 if str_lit.session_state.get("bb_kw_panel_show"):
-    _kwc1, _kwc2, _kwc3 = str_lit.columns([0.52, 0.24, 0.24])
+    # v13.86 FIX KW-EXPORT-1: THE LOG CAN NOW LEAVE THE PAGE. The save button sits
+    # with the clear buttons and the copy block below it, and both read the SAME
+    # capped list the panel draws - so what is saved is exactly what is on screen.
+    _kw_trace_now = list(str_lit.session_state.get("kw_trace") or [])
+    _kwc1, _kwc2, _kwc3, _kwc4 = str_lit.columns([0.40, 0.20, 0.20, 0.20])
     with _kwc1:
         str_lit.caption("Every hit stays on this panel and survives a refresh. Hits "
                         "also land in the 🔎 Keyword Hits bucket and the ZIP.")
@@ -15820,11 +15849,29 @@ if str_lit.session_state.get("bb_kw_panel_show"):
                        on_click=_on_kw_trace_clear,
                        help="Empties ONLY the scan log. The hits, the counts and the "
                             "files on disk are untouched.")
+    with _kwc4:
+        str_lit.download_button(
+            "⬇️ Save trace log",
+            data="\n".join(_kw_trace_now) + ("\n" if _kw_trace_now else ""),
+            file_name=("keyword_trace_"
+                       f"{datetime.now().strftime('%Y%m%d_%H%M%S')}.txt"),
+            mime="text/plain", width="stretch", key="kw_trace_dl",
+            disabled=not _kw_trace_now,
+            help="Saves the whole scan log as a .txt file, newest line last, exactly "
+                 "as the panel draws it. Works while the trace gate is off too.")
     str_lit.checkbox("📜 Show the live scan trace log", key="bb_kw_trace_show",
                      on_change=_on_kw_trace_gate,
                      help="On: the scan's own step log is drawn under the hits. Off: "
                           "the log is hidden and the hits stay exactly where they are. "
                           "The setting survives a reload.")
+    # The copy surface: a code block carries a copy icon of its own, and it does not
+    # depend on the trace gate, so the log is retrievable while it is hidden.
+    with str_lit.expander(f"📋 Copy the scan trace log ({len(_kw_trace_now)} line(s))",
+                          expanded=False):
+        str_lit.caption("Hover the block and use its copy icon, or select it by hand. "
+                        "This is the same list the panel draws and the save button "
+                        "writes - the newest 400 lines.")
+        str_lit.code("\n".join(_kw_trace_now) or "(no trace yet)", language="text")
 
 _kw_live = str_lit.empty()
 # v13.86 FIX KW-PANEL-10: the Re-scan button needs a slot of its OWN. Painting it
@@ -20175,22 +20222,54 @@ def read_mailbox_messages(email, password, server, proxy_str=None, limit=10, pag
 #
 # The trip itself is called from block 104's transport tail, which is the only
 # place that knows both egresses were tried and neither produced an answer.
+#
+# v13.86 FIX DEAD-DOMAIN-2: A MARK IS BOUND TO THE POOL IT WAS EARNED ON.
+# A dead-domain mark is evidence about a route, and the route includes the pool -
+# so a changed pool re-opens the question. The pool is fingerprinted as
+# (count, first line, last line): O(1), so it is checked on every account, and a
+# fetch, an import, a restore, a source switch, a re-probe prune or a quarantine
+# collapse all invalidate the marks for that scope only. Block 053's mode
+# on_change calls _dead_domain_clear() for the same reason.
 # ==========================================================================
 _DEAD_DOMAIN_TTL = 1800.0
 _DEAD_DOMAIN_MAX = 400
 
 
-def _dead_domain_table():
-    """THIS scope's dead-domain table. Pruned on read, never shared."""
+def _dead_domain_sig(pool):
+    """(count, first, last) for a pool - cheap enough to take per account."""
+    if pool is None:
+        return None
+    try:
+        return "%d|%s|%s" % (len(pool), str(pool[0])[:40], str(pool[-1])[:40])
+    except Exception:
+        return ""
+
+
+def _dead_domain_table(pool=None):
+    """THIS scope's dead-domain dict. Pruned on read, never shared.
+
+    Passing pool=None keeps whatever signature is already stored, which is what
+    the trip path in block 104 wants: it must not clear the very table it is
+    writing into.
+    """
     try:
         who = _gate_scope()
     except Exception:
         who = "anon"
     tbl = STATE.setdefault("dead_domain_cache", {})
-    mine = tbl.get(who)
+    ent = tbl.get(who)
+    if not isinstance(ent, dict):
+        ent = {}
+        tbl[who] = ent
+    if pool is not None:
+        _sig = _dead_domain_sig(pool)
+        if ent.get("sig") != _sig:
+            ent["domains"] = {}
+            ent["sig"] = _sig
+    mine = ent.get("domains")
     if not isinstance(mine, dict):
         mine = {}
-        tbl[who] = mine
+        ent["domains"] = mine
     now = time.time()
     for _d in [d for d, _ts in mine.items() if (now - _ts) > _DEAD_DOMAIN_TTL]:
         mine.pop(_d, None)
@@ -20204,11 +20283,11 @@ def _dead_domain_table():
     return mine
 
 
-def _dead_domain_age(domain):
-    """Seconds since `domain` was marked dead in this run, or None."""
+def _dead_domain_age(domain, pool=None):
+    """Seconds since `domain` was marked dead on THIS pool, or None."""
     if not domain:
         return None
-    ts = _dead_domain_table().get(domain)
+    ts = _dead_domain_table(pool).get(domain)
     if not ts:
         return None
     age = time.time() - ts
@@ -20232,7 +20311,7 @@ def _dead_domain_trip(domain, hosts_failed=0, flags=None):
 
 
 def _dead_domain_clear():
-    """Drop this scope's marks. Called when the pool or settings change."""
+    """Drop this scope's marks - a mode change, or a pool that is now different."""
     try:
         STATE.setdefault("dead_domain_cache", {}).pop(_gate_scope(), None)
     except Exception:
@@ -20273,14 +20352,14 @@ def check_account_sync(email, password, conf, domain, proxy_pool, thread_state, 
     # Read BEFORE the FAST_MODE test, because a dead domain is dead whether or
     # not FAST_MODE is on, and it is a much stronger statement than a cooldown.
     # The entry is touched on the way past so a long queue keeps it alive.
-    _dead_age = _dead_domain_age(domain)
+    _dead_age = _dead_domain_age(domain, proxy_pool)
     if _dead_age is not None:
-        _dead_domain_table()[domain] = time.time()
+        _dead_domain_table(proxy_pool)[domain] = time.time()
         trace_logs.append(
             f"Dead-domain cache: '{domain}' already failed at the transport level "
-            f"{int(_dead_age)}s ago on this run - failing fast instead of paying the "
-            f"proxy ladder again. Same detail as the first account; the passwords are "
-            f"UNTESTED, not wrong.")
+            f"{int(_dead_age)}s ago on this run and this pool - failing fast instead of "
+            f"paying the proxy ladder again. Same detail as the first account; the "
+            f"passwords are UNTESTED, not wrong.")
         return (None, FAILED,
                 f"dead domain (cached this run {int(_dead_age)}s ago): no host on this "
                 f"domain answered on the proxy OR the direct egress, so the password is "
