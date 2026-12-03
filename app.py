@@ -6572,6 +6572,42 @@ def build_cfg():
     # uses a hardcoded 100/35 ceiling instead - so it is gone rather than left to
     # look authoritative. MAX_WORKERS_START is the only worker number that means
     # anything, and it is the slider verbatim.
+    #
+    # v13.86 FIX DEAD-5: THE DEAD-DOMAIN MARK OUTLIVED THE ROUTE IT DESCRIBED.
+    # Block 053's selectbox clears the marks on its own on_change, but Unticking
+    # Use Proxy is a SECOND door into the same decision: it forces direct_only
+    # right here, in this function, and never runs that callback - so a domain
+    # cached dead on the proxy route stayed marked dead on a direct run and
+    # fail-fasted through the egress that had never been tried.
+    #
+    # The clear lives HERE, not on the checkbox, because this is where the
+    # EFFECTIVE mode is actually decided: it catches the checkbox, the picker, a
+    # hand-edited config and any future programmatic caller in one place, and it
+    # compares rather than reacts, so the dozens of build_cfg() calls that change
+    # nothing cost a dict lookup and clear nothing.
+    #
+    # _dead_domain_clear() is defined in block 099, which runs LATER than this
+    # block, so it is resolved through globals() at call time - the same late
+    # binding block 053's on_change shim already uses. The table is checked
+    # first: an empty table means nothing to clear and nothing to log.
+    _eff_proxy_mode = (_PROXY_MODE_INTERNAL.get(resolved_proxy_mode, "fallback")
+                       if use_proxy else "off")
+    try:
+        _seen_mode = str_lit.session_state.get("_eff_egress_mode")
+        if _seen_mode is not None and _seen_mode != _eff_proxy_mode:
+            if globals().get("_dead_domain_table"):
+                _clr = globals().get("_dead_domain_clear")
+                if callable(_clr):
+                    _clr()
+                    try:
+                        log_probe_event(
+                            "egress mode %s -> %s: dead-domain marks re-opened"
+                            % (_seen_mode, _eff_proxy_mode))
+                    except Exception:
+                        pass
+        str_lit.session_state["_eff_egress_mode"] = _eff_proxy_mode
+    except Exception:
+        pass
     return {
         "MODE_NAME": engine_config.mode_name,
         "PROTOCOLS": list(protocol_pick or PROTOCOL_SELECTION_DEFAULT),
@@ -6582,8 +6618,7 @@ def build_cfg():
         "MAX_ACCOUNTS": max_acc,
         "BLACKLIST_CF": blacklist_cf,
         # Unticking Use Proxy is direct_only, whatever the picker says.
-        "PROXY_MODE": (_PROXY_MODE_INTERNAL.get(resolved_proxy_mode, "fallback")
-                       if use_proxy else "off"),
+        "PROXY_MODE": _eff_proxy_mode,
         "RETRY_CONNECTION_FAILED": 1 if retry_cf else 0,
         "ALLOW_SELF_SIGNED": self_signed,
         # unticking "Allow Self-Signed" means STRICT - no silent fallback to unverified.
