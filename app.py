@@ -24255,12 +24255,13 @@ if start_engine_btn:
                                 if em_val:
                                     str_lit.session_state.checked_emails_set.add(em_val)
                                 if st_val == VALID:
-                                    if res["line"] not in str_lit.session_state.valid_results:
+                                    _kw_seen = res["line"] in str_lit.session_state.valid_results
+                                    if not _kw_seen:
                                         str_lit.session_state.valid_results.append(res["line"])
                                         str_lit.session_state.run_valid_count += 1
-                                        if keyword_hits_wanted():
-                                            _kw_scan_line = res["line"]
-                                            _kw_queued_n += 1
+                                    if keyword_hits_wanted():
+                                        _kw_scan_line = res["line"]
+                                        _kw_queued_n += 1
                                     str_lit.session_state.clean_valid_count = \
                                         str_lit.session_state.run_valid_count
                                 elif st_val == WRONG:
