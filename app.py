@@ -13019,6 +13019,17 @@ def process_accounts(text, previous_valid, progress=None):
 # run happened to paint it. kw_trace_full is popped in the owner gate, so one
 # user never opens onto another user's log, and a new run clears it by
 # start_timestamp.
+# v13.86 FIX KW-EXPORT-3: THE EXPORT SURFACES HAD A STALE SLOT. The save button
+# and the copy block were drawn once, at their position on the page, and never
+# again - so a drained batch filled kw_trace_full AFTER the draw and the copy
+# block went on saying "0 line(s)" over a log that was visibly growing. They live
+# in their own placeholder now and are re-rendered whenever kw_drain() moves a
+# result, so the count and the payload follow the log instead of lagging it. If
+# the full list is empty while the display ring already has lines - a hot reload
+# mid-session, or a run-start clear that landed between the write and the draw -
+# the export falls back to the ring rather than reporting nothing. And the
+# run-start clear is gated on the ring being empty now, so a re-stamped
+# start_timestamp can no longer wipe the full log on a rerun.
 #
 # v13.86 FIX KW-UNSCANNED-1: THE SCAN HAD TWO OUTCOMES AND NEEDED THREE.
 # _kw_scan_pure() ended a never-connected account on a bare `return` - no hits,
@@ -15714,6 +15725,66 @@ def _kw_trace_html_local(lines):
         + "</div>"
     )
 
+def _kw_export_lines():
+    """The lines the export surfaces carry. Never raises.
+
+    v13.86 FIX KW-EXPORT-3: kw_trace_full is the answer, but a hot reload can
+    leave the display ring populated while the export list is still empty - so
+    the ring is the fallback rather than a "0 line(s)" box over a visible log.
+    """
+    try:
+        _full = list(str_lit.session_state.get("kw_trace_full") or [])
+    except Exception:
+        _full = []
+    if _full:
+        return _full
+    try:
+        return list(str_lit.session_state.get("kw_trace") or [])
+    except Exception:
+        return []
+
+def _render_kw_export_slot():
+    """Draw the save button and the copy block into their own slot. Never raises.
+
+    v13.86 FIX KW-EXPORT-3: these two surfaces used to be drawn once, at their
+    position on the page, and never again - so a batch that drained after the
+    draw left them showing the state from before it, and the copy block sat at
+    "0 line(s)" over a log that was visibly growing. kw_drain() calls this
+    whenever it moves a result, so the payload and the count follow the log
+    instead of lagging it.
+    """
+    _slot = globals().get("_kw_export_slot")
+    if _slot is None:
+        return
+    _lines = _kw_export_lines()
+    try:
+        _slot.empty()
+        with _slot.container():
+            str_lit.download_button(
+                "⬇️ Save full trace log",
+                data="\n".join(_lines) + ("\n" if _lines else ""),
+                file_name=("keyword_trace_"
+                           f"{datetime.now().strftime('%Y%m%d_%H%M%S')}.txt"),
+                mime="text/plain", width="stretch", key="kw_trace_dl",
+                disabled=not _lines,
+                help="Saves the WHOLE scan log, every line of it, newest line "
+                     "last. The block above draws only the newest 400 lines; the "
+                     "file carries all of them. Works while the trace gate is off "
+                     "too.")
+            # The copy surface: a code block carries a copy icon of its own, and
+            # it does not depend on the trace gate, so the log is retrievable
+            # while it is hidden.
+            with str_lit.expander(
+                    f"📋 Copy the full trace log ({len(_lines)} line(s))",
+                    expanded=False):
+                str_lit.caption("Hover the block and use its copy icon, or select "
+                                "it by hand. This is the WHOLE log, not the newest "
+                                "400 lines the block above draws - so a long run "
+                                "copies in full.")
+                str_lit.code("\n".join(_lines) or "(no trace yet)", language="text")
+    except Exception:
+        pass
+
 # v13.86 FIX KW-MEM-3: THE OWNER GATE USED TO THROW AWAY THIS USER'S OWN
 # SETTINGS. It popped all six bb_kw_run_* keys plus the panel gate on EVERY first
 # load of a session - and block 045 has ALREADY seeded those exact keys from this
@@ -15760,7 +15831,11 @@ _kw_stamp_now = str(str_lit.session_state.get("start_timestamp") or "")
 if _kw_stamp_now and _kw_stamp_now != str(
         str_lit.session_state.get("_kw_full_stamp") or ""):
     str_lit.session_state["_kw_full_stamp"] = _kw_stamp_now
-    if str_lit.session_state.get("kw_trace_full"):
+    # v13.86 FIX KW-EXPORT-3: only a genuinely new run clears the full log. Block
+    # 105 empties kw_trace when a run starts, so an empty ring is the run-start
+    # signal - and a rerun that merely re-stamped the timestamp can no longer
+    # wipe the export between the write and the draw.
+    if not str_lit.session_state.get("kw_trace"):
         str_lit.session_state["kw_trace_full"] = []
 
 for _k, _v in (("bb_kw_run_on", False), ("bb_kw_run_words", ""),
@@ -15935,10 +16010,9 @@ _kw_rehydrate_hits()
 # panel gate could switch off. The export reads kw_trace_full, which is never
 # capped, so a long run is saved whole; the block below only draws the newest
 # KW_TRACE_MAX lines, exactly like the panel does.
-_kw_full_now = list(str_lit.session_state.get("kw_trace_full") or [])
 _kw_tail_now = list(str_lit.session_state.get("kw_trace") or [])
 
-_kwt1, _kwt2, _kwt3 = str_lit.columns([0.42, 0.26, 0.32])
+_kwt1, _kwt2 = str_lit.columns([0.62, 0.38])
 with _kwt1:
     str_lit.checkbox("📜 Show the live scan trace log", key="bb_kw_trace_show",
                      on_change=_on_kw_trace_gate,
@@ -15951,17 +16025,13 @@ with _kwt2:
                    help="Empties ONLY the scan log, display and full export list "
                         "alike. The hits, the counts and the files on disk are "
                         "untouched.")
-with _kwt3:
-    str_lit.download_button(
-        "⬇️ Save full trace log",
-        data="\n".join(_kw_full_now) + ("\n" if _kw_full_now else ""),
-        file_name=("keyword_trace_"
-                   f"{datetime.now().strftime('%Y%m%d_%H%M%S')}.txt"),
-        mime="text/plain", width="stretch", key="kw_trace_dl",
-        disabled=not _kw_full_now,
-        help="Saves the WHOLE scan log, every line of it, newest line last. The "
-             "block below draws only the newest 400 lines; the file carries all "
-             "of them. Works while the trace gate is off too.")
+
+# v13.86 FIX KW-EXPORT-3: the export surfaces get a slot of their own and are
+# re-rendered from kw_drain(), so they can no longer be left behind by a drain
+# that finished after this point in the page.
+_kw_export_slot = str_lit.empty()
+_kw_full_now = _kw_export_lines()
+_render_kw_export_slot()
 
 _kw_trace_slot = str_lit.empty()
 if str_lit.session_state.get("bb_kw_trace_show"):
@@ -15971,15 +16041,6 @@ if str_lit.session_state.get("bb_kw_trace_show"):
         str_lit.caption(f"{len(_kw_full_now)} line(s) in the full log · newest "
                         f"{len(_kw_tail_now)} drawn above · the save button carries "
                         f"all {len(_kw_full_now)}.")
-
-# The copy surface: a code block carries a copy icon of its own, and it does not
-# depend on the trace gate, so the log is retrievable while it is hidden.
-with str_lit.expander(f"📋 Copy the full trace log ({len(_kw_full_now)} line(s))",
-                      expanded=False):
-    str_lit.caption("Hover the block and use its copy icon, or select it by hand. "
-                    "This is the WHOLE log, not the newest 400 lines the block above "
-                    "draws - so a long run copies in full.")
-    str_lit.code("\n".join(_kw_full_now) or "(no trace yet)", language="text")
 
 if str_lit.session_state.get("bb_kw_panel_show"):
     # v13.86 FIX KW-EXPORT-1: THE LOG CAN NOW LEAVE THE PAGE - see the save button
@@ -16761,6 +16822,12 @@ def kw_drain(wait=0.0):
     if moved:
         try:
             render_kw_panel()
+        except Exception:
+            pass
+        # v13.86 FIX KW-EXPORT-3: the export surfaces were drawn before this
+        # drain ran, so they are re-rendered now that the lists have changed.
+        try:
+            _render_kw_export_slot()
         except Exception:
             pass
     return moved
