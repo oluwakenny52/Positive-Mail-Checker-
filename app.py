@@ -1278,7 +1278,13 @@ SETTING_DEFAULTS = {
     "ui_geo_call": False,
     "ui_conn_hint": "Auto",
     "ui_starttls": True,
-    "ui_proxy_mode": "fallback",
+    # v13.86 FIX MODE-1: THE UI VALUE IS THE EXPLICIT NAME NOW.
+    # The three modes are proxy_fallback / direct_only / proxy_only, and the
+    # fourth (sticky) is kept because it is a real behaviour, not a synonym.
+    # build_cfg() maps every one of them onto the internal word the engine has
+    # always read, so no consumer below learns a new spelling. The default is
+    # proxy_fallback - the identical behaviour the old "fallback" default had.
+    "ui_proxy_mode": "proxy_fallback",
     "chk_use_proxy": True,
     "chk_retry_cf": True,
     "chk_self_signed": True,
@@ -4624,7 +4630,13 @@ _SETTING_KINDS = {
     "ui_geo_call": ("bool", 0, 0, None),
     "ui_conn_hint": ("choice", 0, 0, ("Auto", "VPN ON", "VPN OFF")),
     "ui_starttls": ("bool", 0, 0, None),
-    "ui_proxy_mode": ("choice", 0, 0, ("aggressive", "fallback", "sticky", "off")),
+    # v13.86 FIX MODE-1: the option list is the three explicit names plus sticky.
+    # A value saved under the old spelling ("aggressive" / "fallback" / "off")
+    # is not in this tuple, so _settings_coerce() answers _MISSING and the key is
+    # simply not seeded - block 053's own migration then puts the right new name
+    # on it. Nothing here has to know the old words.
+    "ui_proxy_mode": ("choice", 0, 0,
+                      ("proxy_fallback", "direct_only", "proxy_only", "sticky")),
     "chk_use_proxy": ("bool", 0, 0, None),
     "chk_retry_cf": ("bool", 0, 0, None),
     "chk_self_signed": ("bool", 0, 0, None),
@@ -6475,17 +6487,64 @@ try_starttls_ui = str_lit.sidebar.toggle(
          "143/110 are often firewalled from cloud egress."
 )
 
-_seed_widget("ui_proxy_mode", choices=("aggressive", "fallback", "sticky", "off"))
+# ==========================================================================
+# v13.86 FIX MODE-1: THE MODE PICKER NOW NAMES WHAT IT DOES.
+#
+# The old list was aggressive / fallback / sticky / off - three of the four were
+# jargon, and "off" read as "proxy off" while it is really "direct only". The
+# three real behaviours are named explicitly now:
+#
+#   proxy_fallback  proxy first, then DIRECT when the proxy path cannot answer.
+#                   The default, and the only mode that survives a provider-wide
+#                   407 or a spent plan.
+#   direct_only     DIRECT only, never a proxy. Cheapest and fastest, and the
+#                   correct mode for a pool that is refusing mail ports.
+#   proxy_only      proxy only, with the 407 / 402 / 403 breaker still allowed to
+#                   drop to DIRECT - optional by design, because a proxy hop that
+#                   never reaches the mail port has proved nothing about the
+#                   password.
+#   sticky          one node per worker thread, no rotation.
+#
+# The UI values are NEW; the engine keeps its four internal words. build_cfg()
+# (block 054) maps them, so 068 / 100 / 103 and every `!= "off"` test are
+# untouched. A value saved under an old spelling is migrated here, BEFORE the
+# seed, because _settings_coerce() will not seed a word that is no longer in the
+# choice list.
+# ==========================================================================
+_PROXY_MODE_UI = ("proxy_fallback", "direct_only", "proxy_only", "sticky")
+_PROXY_MODE_LEGACY = {"aggressive": "proxy_only", "fallback": "proxy_fallback",
+                      "off": "direct_only", "sticky": "sticky"}
+if str_lit.session_state.get("ui_proxy_mode") not in _PROXY_MODE_UI:
+    str_lit.session_state["ui_proxy_mode"] = _PROXY_MODE_LEGACY.get(
+        str(str_lit.session_state.get("ui_proxy_mode") or "").strip().lower(),
+        "proxy_fallback")
+_seed_widget("ui_proxy_mode", choices=_PROXY_MODE_UI)
 resolved_proxy_mode = str_lit.sidebar.selectbox(
-    "Proxy Mode Engine:", options=["aggressive", "fallback", "sticky", "off"],
-    key="ui_proxy_mode",
-    help="aggressive: proxy only. fallback: proxy then direct (default, universal). "
-         "sticky: one proxy per worker thread. off: never use proxies. With a "
-         "provider-wide 407, 'off' is the only mode that can finish a run."
+    "Proxy Mode Engine:", options=list(_PROXY_MODE_UI), key="ui_proxy_mode",
+    help="**proxy_fallback** (default): try the proxy, then fall back to DIRECT when "
+         "the proxy path cannot answer. The universal mode - the only one that still "
+         "finishes a run during a provider-wide 407 or a spent plan.\n\n"
+         "**direct_only**: DIRECT only, never a proxy. Fastest and cheapest, and the "
+         "right answer when the pool is refusing mail ports (a 407 / 402 / 403 wall).\n\n"
+         "**proxy_only**: proxy only. The 407 / 402 / 403 breaker may still drop a "
+         "rung to DIRECT, because a hop that never reached the mail port proves "
+         "nothing about the password - so it is strict, but not suicidal.\n\n"
+         "**sticky**: hold one node per worker thread and do not rotate it.\n\n"
+         "Unticking Use Proxy above overrides all four and forces direct_only."
 )
 # @@END 053 SIDEBAR_SWITCHES
 
 # @@BLOCK 054 BUILD_CFG deps=011,020,046,047,048,049,050,051,052,053
+# v13.86 FIX MODE-1: THE UI SPEAKS EXPLICIT NAMES, THE ENGINE KEEPS ITS OWN.
+# Block 053 offers proxy_fallback / direct_only / proxy_only / sticky; everything
+# below still reads PROXY_MODE as fallback / off / aggressive / sticky, so no
+# consumer (block 068's SMTP probe, block 100's phase setup, block 103's routing,
+# every `!= "off"` test) has to learn a new spelling. An unknown value can only
+# arrive from a hand-edited config and falls back to the safe one.
+_PROXY_MODE_INTERNAL = {"proxy_fallback": "fallback", "direct_only": "off",
+                        "proxy_only": "aggressive", "sticky": "sticky"}
+
+
 def build_cfg():
     # v13.53: MAX_WORKERS_MAX was published here and read by NOTHING - block 106
     # uses a hardcoded 100/35 ceiling instead - so it is gone rather than left to
@@ -6500,7 +6559,9 @@ def build_cfg():
         # v13.71: 0 passes straight through and block 105 reads it as "all".
         "MAX_ACCOUNTS": max_acc,
         "BLACKLIST_CF": blacklist_cf,
-        "PROXY_MODE": resolved_proxy_mode if use_proxy else "off",
+        # Unticking Use Proxy is direct_only, whatever the picker says.
+        "PROXY_MODE": (_PROXY_MODE_INTERNAL.get(resolved_proxy_mode, "fallback")
+                       if use_proxy else "off"),
         "RETRY_CONNECTION_FAILED": 1 if retry_cf else 0,
         "ALLOW_SELF_SIGNED": self_signed,
         # unticking "Allow Self-Signed" means STRICT - no silent fallback to unverified.
@@ -20085,7 +20146,99 @@ def read_mailbox_messages(email, password, server, proxy_str=None, limit=10, pag
         return False, [], str(e)
 # @@END 098 READ_MAILBOX
 
-# @@BLOCK 099 CHECK_WRAPPER deps=009,023,039
+# @@BLOCK 099 CHECK_WRAPPER deps=009,023,024,039
+# ==========================================================================
+# v13.86 FIX DEAD-DOMAIN-1: A DEAD DOMAIN WAS RE-WALKED IN FULL, ACCOUNT AFTER
+# ACCOUNT.
+#
+# In the 23:19 run 33 of 36 FAILED rows came from two domains - out-mail.net (21)
+# and efremails.com (12) - and both had been VALID in earlier runs, so the host
+# was refusing, not the passwords. Every one of those accounts still paid the
+# whole ladder: proxy phase, rotations, two consecutive timeouts, the direct
+# sweep, the SMTP failed check. That cost is PER ACCOUNT, so the second account
+# on a dead domain bought exactly the FAILED answer the first one already had.
+#
+# A transport-level verdict is a fact about the DOMAIN, not about the combo. When
+# one account has exhausted BOTH egresses without a single auth-shaped answer,
+# the domain is remembered for the rest of the run and every later account on it
+# fails fast in one line, with its own detail. The table is per scope, so two
+# users never share one, and an entry expires after _DEAD_DOMAIN_TTL so a domain
+# that recovers mid-run is re-tested on its own.
+#
+# WHAT DOES *NOT* TRIP IT, deliberately:
+#   * any auth-shaped answer at all - WRONG, APP, RBL, RETRY, LOGIN_DROPPED. The
+#     domain answered, so it is alive and worth dialling again;
+#   * a proxy-only tail (407 / 402 / 403 with no direct sweep). The POOL is the
+#     problem there and the domain would very likely answer through another
+#     egress, so caching it dead would be a lie;
+#   * a DNS failure. The FAST_MODE cooldown already owns that one.
+#
+# The trip itself is called from block 104's transport tail, which is the only
+# place that knows both egresses were tried and neither produced an answer.
+# ==========================================================================
+_DEAD_DOMAIN_TTL = 1800.0
+_DEAD_DOMAIN_MAX = 400
+
+
+def _dead_domain_table():
+    """THIS scope's dead-domain table. Pruned on read, never shared."""
+    try:
+        who = _gate_scope()
+    except Exception:
+        who = "anon"
+    tbl = STATE.setdefault("dead_domain_cache", {})
+    mine = tbl.get(who)
+    if not isinstance(mine, dict):
+        mine = {}
+        tbl[who] = mine
+    now = time.time()
+    for _d in [d for d, _ts in mine.items() if (now - _ts) > _DEAD_DOMAIN_TTL]:
+        mine.pop(_d, None)
+    if len(mine) > _DEAD_DOMAIN_MAX:
+        for _d, _ts in sorted(mine.items(), key=lambda kv: kv[1])[:-_DEAD_DOMAIN_MAX]:
+            mine.pop(_d, None)
+    # A forgotten scope must not leave its table for the life of the process.
+    if len(tbl) > 32:
+        for _k in [k for k in list(tbl) if k != who][:len(tbl) - 32]:
+            tbl.pop(_k, None)
+    return mine
+
+
+def _dead_domain_age(domain):
+    """Seconds since `domain` was marked dead in this run, or None."""
+    if not domain:
+        return None
+    ts = _dead_domain_table().get(domain)
+    if not ts:
+        return None
+    age = time.time() - ts
+    return age if age <= _DEAD_DOMAIN_TTL else None
+
+
+def _dead_domain_trip(domain, hosts_failed=0, flags=None):
+    """Remember `domain` after BOTH egresses failed with no auth answer."""
+    if not domain:
+        return False
+    f = flags or {}
+    if f.get("saw_auth") or f.get("saw_login_drop"):
+        return False
+    try:
+        if int(hosts_failed or 0) < 1:
+            return False
+    except Exception:
+        return False
+    _dead_domain_table()[domain] = time.time()
+    return True
+
+
+def _dead_domain_clear():
+    """Drop this scope's marks. Called when the pool or settings change."""
+    try:
+        STATE.setdefault("dead_domain_cache", {}).pop(_gate_scope(), None)
+    except Exception:
+        pass
+
+
 def check_account_sync(email, password, conf, domain, proxy_pool, thread_state, trace_logs=None):
     """Thin FAST_MODE cooldown wrapper around _check_account_core().
 
@@ -20115,6 +20268,25 @@ def check_account_sync(email, password, conf, domain, proxy_pool, thread_state, 
     if trace_logs is None:
         trace_logs = []
     _cfg = live_cfg()
+
+    # ---- v13.86 FIX DEAD-DOMAIN-1: the fail-fast gate ---------------------
+    # Read BEFORE the FAST_MODE test, because a dead domain is dead whether or
+    # not FAST_MODE is on, and it is a much stronger statement than a cooldown.
+    # The entry is touched on the way past so a long queue keeps it alive.
+    _dead_age = _dead_domain_age(domain)
+    if _dead_age is not None:
+        _dead_domain_table()[domain] = time.time()
+        trace_logs.append(
+            f"Dead-domain cache: '{domain}' already failed at the transport level "
+            f"{int(_dead_age)}s ago on this run - failing fast instead of paying the "
+            f"proxy ladder again. Same detail as the first account; the passwords are "
+            f"UNTESTED, not wrong.")
+        return (None, FAILED,
+                f"dead domain (cached this run {int(_dead_age)}s ago): no host on this "
+                f"domain answered on the proxy OR the direct egress, so the password is "
+                f"untested rather than wrong. Skipped without re-dialling - retry the "
+                f"domain later, or from another egress, once the host answers again.",
+                None, trace_logs)
 
     if not _cfg.get("FAST_MODE", True):
         return _check_account_core(email, password, conf, domain, proxy_pool,
@@ -21372,7 +21544,7 @@ def _check_account_core(email, password, conf, domain, proxy_pool, thread_state,
                     return res
 # @@END 103 CORE_PHASES
 
-# @@BLOCK 104 CORE_TAIL deps=016,023,100,103
+# @@BLOCK 104 CORE_TAIL deps=016,023,099,100,103
     except Exception as e:
         trace_logs.append(f"Critical Exception in runner: {str(e)}")
         if best_verdict["status"] is not None:
@@ -21399,6 +21571,37 @@ def _check_account_core(email, password, conf, domain, proxy_pool, thread_state,
                     detail = detail + _wn
             if best_verdict["status"] == LOGIN_DROPPED:
                 detail = f"{detail} | " + _login_dropped_detail()
+            # ==========================================================
+            # v13.86 FIX TAIL-WRONG-1: AN UNCONFIRMED WRONG MUST NOT BEAT A
+            # LOGIN_DROPPED.
+            #
+            # Reaching this block with WRONG in hand proves it was never
+            # CONFIRMED: _handle_app_or_wrong() returns the moment a WRONG is
+            # confirmed, so a confirmed one never gets here. What is left is a
+            # PROVISIONAL WRONG from one host - and if any other host accepted
+            # the LOGIN command and then hung up (* BYE), the honest answer is
+            # LOGIN_DROPPED, because a hang-up leaves the password UNTESTED
+            # while a lone host's rejection is only a guess about a box that may
+            # not even own the mailbox.
+            #
+            # The one WRONG that must survive it is a confirm-only rung: a clean
+            # 535 from SMTP submission or a clean NO from ManageSieve is a real
+            # credential answer, so those are exempt by their own detail text.
+            # APP is left alone - an XOAUTH2 APP is forced and definitive.
+            # ==========================================================
+            if (best_verdict["status"] == WRONG
+                    and flags.get("saw_login_drop")
+                    and "(confirm-only)" not in detail):
+                trace_logs.append(
+                    f"Retained [{WRONG}] was PROVISIONAL (never confirmed by a second "
+                    f"local host) and another host accepted the LOGIN then hung up "
+                    f"(* BYE). A hang-up leaves the password untested, so LOGIN_DROPPED "
+                    f"outranks an unconfirmed rejection.")
+                return None, LOGIN_DROPPED, (
+                    f"provisional {WRONG} on {_bh or 'one host'} was never confirmed, and "
+                    f"another host accepted the LOGIN then closed the socket | "
+                    + _login_dropped_detail()
+                ), None, trace_logs
             trace_logs.append("Ladder exhausted with no live answer -> returning retained "
                               f"verdict [{best_verdict['status']}].")
             return None, best_verdict["status"], detail, None, trace_logs
@@ -21505,11 +21708,24 @@ def _check_account_core(email, password, conf, domain, proxy_pool, thread_state,
     # that decides what to do next. The count of hosts that failed at the
     # transport level is real (net_failed_hosts), so it is printed, and the advice
     # splits on ran_direct.
+    #
+    # v13.86 FIX DEAD-DOMAIN-1: AND THIS IS THE ONE PLACE THAT KNOWS THE DOMAIN IS
+    # DEAD. Everything above either produced an auth answer (so the domain is
+    # alive) or is a proxy-only tail (so the pool is the suspect). Only the
+    # ran_direct arm below has tried BOTH egresses and got nothing back - which is
+    # a fact about the domain, so the domain is marked and every later account on
+    # it fails fast in block 099. The mark is skipped when an auth answer was seen
+    # anywhere, so a slow-but-alive host is never cached.
     _nf_n = len(net_failed_hosts)
     if flags.get("ran_direct"):
         trace_logs.append(
             f"{_nf_n} host(s) failed at the transport level on BOTH the proxy and the "
             f"direct egress -> the host list is the problem, not the password.")
+        if _dead_domain_trip(domain, _nf_n, flags):
+            trace_logs.append(
+                f"Domain '{domain}' marked dead for the rest of this run - the remaining "
+                f"accounts on it will fail fast instead of paying this ladder again "
+                f"(re-tested automatically after {_DEAD_DOMAIN_TTL / 60:.0f} min).")
         return None, FAILED, (
             f"no host answered - {_nf_n} host(s) timed out or refused, and the DIRECT sweep "
             f"had already run, so the same hosts were dialled from a second egress and "
