@@ -13003,6 +13003,22 @@ def process_accounts(text, previous_valid, progress=None):
 # depend on the trace gate - so the log is retrievable even while the log itself
 # is hidden. Both read the SAME capped list (KW_TRACE_MAX) the panel draws, so
 # what is saved is exactly what is on screen.
+# v13.86 FIX KW-EXPORT-2: AND THE EXPORT WAS READING THE WRONG LIST. kw_trace is
+# the DISPLAY ring - 400 lines, newest kept - so "Save trace log" and the copy
+# block could only ever hand out the tail of a run, and a long batch lost its
+# head long before anyone saved it. There are two lists now: kw_trace stays
+# capped for the panel, kw_trace_full is the export list and is never capped.
+# Every writer touches both, so the export is the whole run by construction
+# rather than by hope. The log's own gate, its clear button and both export
+# surfaces also moved OUT of the panel gate: they used to sit inside it, so
+# turning the panel off took the trace switch and the export with it. The
+# "Under-The-Hood Background Trace" CSV field is verified after the write and
+# repaired from the full line set if the inner write lost the tail. The trace
+# also draws here now, into its own slot under the gate, gated on
+# bb_kw_trace_show - so it is visible on this page instead of only wherever a
+# run happened to paint it. kw_trace_full is popped in the owner gate, so one
+# user never opens onto another user's log, and a new run clears it by
+# start_timestamp.
 #
 # v13.86 FIX KW-UNSCANNED-1: THE SCAN HAD TWO OUTCOMES AND NEEDED THREE.
 # _kw_scan_pure() ended a never-connected account on a bare `return` - no hits,
@@ -15644,8 +15660,8 @@ def _kw_rehydrate_hits():
 def _on_kw_clear():
     """Empty the panel AND record the newest file as cleared, so it stays empty."""
     for _k, _v in (("kw_hits_results", []), ("kw_hits_detail", []),
-                   ("kw_trace", []), ("kw_counts", {}), ("bb_kw_hits", []),
-                   ("kw_unscanned", []), ("kw_scanned_n", 0),
+                   ("kw_trace", []), ("kw_trace_full", []), ("kw_counts", {}),
+                   ("bb_kw_hits", []), ("kw_unscanned", []), ("kw_scanned_n", 0),
                    ("kw_cleared_n", 0), ("kw_unscanned_n", 0),
                    ("kw_skipped_n", 0)):
         try:
@@ -15663,12 +15679,40 @@ def _on_kw_clear():
     str_lit.session_state["_kw_flash"] = ("success", "Keyword hits cleared.")
 
 def _on_kw_trace_clear():
-    """Empty ONLY the scan log. Hits, counts and the files on disk are untouched."""
-    try:
-        str_lit.session_state["kw_trace"] = []
-    except Exception:
-        pass
+    """Empty ONLY the scan log. Hits, counts and the files on disk are untouched.
+
+    v13.86 FIX KW-EXPORT-2: both the display ring and the full export list are
+    emptied, so a clear really is a clear and the next save cannot hand back the
+    lines that were just thrown away.
+    """
+    for _k in ("kw_trace", "kw_trace_full"):
+        try:
+            str_lit.session_state[_k] = []
+        except Exception:
+            pass
     str_lit.session_state["_kw_flash"] = ("success", "Keyword scan trace cleared.")
+
+def _kw_trace_html_local(lines):
+    """Render trace lines as a scrolling monospace block. Never raises.
+
+    v13.86 FIX KW-EXPORT-2: the trace draws into its own slot under the gate now,
+    so it is on the page where the switch that owns it is, instead of only
+    wherever a run happened to paint it. Escaped first, so a line carrying a
+    fragment of HTML cannot break the block.
+    """
+    try:
+        _body = _html_mod.escape("\n".join(str(x) for x in (lines or [])))
+    except Exception:
+        _body = ""
+    return (
+        "<div style=\"max-height:320px;overflow:auto;background:#0e1117;"
+        "border:1px solid #30363d;border-radius:6px;padding:8px;"
+        "font-family:ui-monospace,SFMono-Regular,Menlo,monospace;"
+        "font-size:0.72rem;line-height:1.35;white-space:pre-wrap;"
+        "word-break:break-word;color:#c9d1d9;\">"
+        + (_body or "(no trace yet)")
+        + "</div>"
+    )
 
 # v13.86 FIX KW-MEM-3: THE OWNER GATE USED TO THROW AWAY THIS USER'S OWN
 # SETTINGS. It popped all six bb_kw_run_* keys plus the panel gate on EVERY first
@@ -15690,15 +15734,34 @@ def _on_kw_trace_clear():
 # v13.86 FIX KW-LAST-1: the skip list, the worker mode and the fixed count are
 # popped here too, then re-seeded from the new user's own state file just below,
 # so no session can inherit another user's skip list or worker count.
+#
+# v13.86 FIX KW-EXPORT-2: kw_trace_full and its run stamp are run-scoped too, so
+# they are dropped here with kw_trace - a new unlock never opens onto the last
+# user's exported log.
 _kw_run_owner = _cache_owner()
 if str_lit.session_state.get("_kw_run_owner") != _kw_run_owner:
     for _k in ("bb_kw_trace_show", "_kw_rehydrated_stamp", "_kw_flash",
-               "kw_trace", "kw_counts", "kw_hits_detail", "kw_unscanned",
+               "kw_trace", "kw_trace_full", "_kw_full_stamp", "kw_counts",
+               "kw_hits_detail", "kw_unscanned",
                "kw_scanned_n", "kw_cleared_n", "kw_unscanned_n", "kw_skipped_n",
                "bb_kw_skip_words", "bb_kw_worker_mode", "bb_kw_worker_n",
                "_kw_rescan_flash"):
         str_lit.session_state.pop(_k, None)
     str_lit.session_state["_kw_run_owner"] = _kw_run_owner
+
+# v13.86 FIX KW-EXPORT-2: a NEW run starts a NEW full log. start_timestamp is
+# written when a run begins and popped when it ends, so comparing it with the
+# last stamp seen clears exactly once per run and never on an idle rerun - the
+# finished run's log stays available until the next one starts. The list is
+# created here so every reader below has something to read.
+if "kw_trace_full" not in str_lit.session_state:
+    str_lit.session_state["kw_trace_full"] = []
+_kw_stamp_now = str(str_lit.session_state.get("start_timestamp") or "")
+if _kw_stamp_now and _kw_stamp_now != str(
+        str_lit.session_state.get("_kw_full_stamp") or ""):
+    str_lit.session_state["_kw_full_stamp"] = _kw_stamp_now
+    if str_lit.session_state.get("kw_trace_full"):
+        str_lit.session_state["kw_trace_full"] = []
 
 for _k, _v in (("bb_kw_run_on", False), ("bb_kw_run_words", ""),
                ("bb_kw_run_folder", KW_SCOPE_INBOX),
@@ -15865,48 +15928,71 @@ str_lit.checkbox("👁 Show the Live Keywords Hit panel", key="bb_kw_panel_show"
 
 _kw_rehydrate_hits()
 
+# v13.86 FIX KW-EXPORT-2: THE LOG'S OWN GATE, ITS CLEAR BUTTON AND BOTH EXPORT
+# SURFACES LIVE OUTSIDE THE PANEL GATE. They used to sit inside it, so hiding the
+# panel took the trace switch, the clear button and the save with it - the one
+# surface that is supposed to be independent of the panel was the one thing the
+# panel gate could switch off. The export reads kw_trace_full, which is never
+# capped, so a long run is saved whole; the block below only draws the newest
+# KW_TRACE_MAX lines, exactly like the panel does.
+_kw_full_now = list(str_lit.session_state.get("kw_trace_full") or [])
+_kw_tail_now = list(str_lit.session_state.get("kw_trace") or [])
+
+_kwt1, _kwt2, _kwt3 = str_lit.columns([0.42, 0.26, 0.32])
+with _kwt1:
+    str_lit.checkbox("📜 Show the live scan trace log", key="bb_kw_trace_show",
+                     on_change=_on_kw_trace_gate,
+                     help="On: the scan's own step log is drawn directly below. Off: "
+                          "the log is hidden and the hits stay exactly where they "
+                          "are. The setting survives a reload.")
+with _kwt2:
+    str_lit.button("🧽 Clear trace log", width="stretch",
+                   on_click=_on_kw_trace_clear,
+                   help="Empties ONLY the scan log, display and full export list "
+                        "alike. The hits, the counts and the files on disk are "
+                        "untouched.")
+with _kwt3:
+    str_lit.download_button(
+        "⬇️ Save full trace log",
+        data="\n".join(_kw_full_now) + ("\n" if _kw_full_now else ""),
+        file_name=("keyword_trace_"
+                   f"{datetime.now().strftime('%Y%m%d_%H%M%S')}.txt"),
+        mime="text/plain", width="stretch", key="kw_trace_dl",
+        disabled=not _kw_full_now,
+        help="Saves the WHOLE scan log, every line of it, newest line last. The "
+             "block below draws only the newest 400 lines; the file carries all "
+             "of them. Works while the trace gate is off too.")
+
+_kw_trace_slot = str_lit.empty()
+if str_lit.session_state.get("bb_kw_trace_show"):
+    _kw_trace_slot.markdown(_kw_trace_html_local(_kw_tail_now),
+                            unsafe_allow_html=True)
+    if _kw_full_now:
+        str_lit.caption(f"{len(_kw_full_now)} line(s) in the full log · newest "
+                        f"{len(_kw_tail_now)} drawn above · the save button carries "
+                        f"all {len(_kw_full_now)}.")
+
+# The copy surface: a code block carries a copy icon of its own, and it does not
+# depend on the trace gate, so the log is retrievable while it is hidden.
+with str_lit.expander(f"📋 Copy the full trace log ({len(_kw_full_now)} line(s))",
+                      expanded=False):
+    str_lit.caption("Hover the block and use its copy icon, or select it by hand. "
+                    "This is the WHOLE log, not the newest 400 lines the block above "
+                    "draws - so a long run copies in full.")
+    str_lit.code("\n".join(_kw_full_now) or "(no trace yet)", language="text")
+
 if str_lit.session_state.get("bb_kw_panel_show"):
-    # v13.86 FIX KW-EXPORT-1: THE LOG CAN NOW LEAVE THE PAGE. The save button sits
-    # with the clear buttons and the copy block below it, and both read the SAME
-    # capped list the panel draws - so what is saved is exactly what is on screen.
-    _kw_trace_now = list(str_lit.session_state.get("kw_trace") or [])
-    _kwc1, _kwc2, _kwc3, _kwc4 = str_lit.columns([0.40, 0.20, 0.20, 0.20])
+    # v13.86 FIX KW-EXPORT-1: THE LOG CAN NOW LEAVE THE PAGE - see the save button
+    # and the copy block above, which no longer depend on this gate.
+    _kwc1, _kwc2 = str_lit.columns([0.62, 0.38])
     with _kwc1:
         str_lit.caption("Every hit stays on this panel and survives a refresh. Hits "
                         "also land in the 🔎 Keyword Hits bucket and the ZIP.")
     with _kwc2:
         str_lit.button("🧽 Clear keyword hits", width="stretch", on_click=_on_kw_clear,
-                       help="Empties the panel, the counts and the trace, and records "
-                            "the cleared file so a reload does not bring it back. The "
-                            "files on disk are untouched.")
-    with _kwc3:
-        str_lit.button("🧽 Clear trace log", width="stretch",
-                       on_click=_on_kw_trace_clear,
-                       help="Empties ONLY the scan log. The hits, the counts and the "
-                            "files on disk are untouched.")
-    with _kwc4:
-        str_lit.download_button(
-            "⬇️ Save trace log",
-            data="\n".join(_kw_trace_now) + ("\n" if _kw_trace_now else ""),
-            file_name=("keyword_trace_"
-                       f"{datetime.now().strftime('%Y%m%d_%H%M%S')}.txt"),
-            mime="text/plain", width="stretch", key="kw_trace_dl",
-            disabled=not _kw_trace_now,
-            help="Saves the whole scan log as a .txt file, newest line last, exactly "
-                 "as the panel draws it. Works while the trace gate is off too.")
-    str_lit.checkbox("📜 Show the live scan trace log", key="bb_kw_trace_show",
-                     on_change=_on_kw_trace_gate,
-                     help="On: the scan's own step log is drawn under the hits. Off: "
-                          "the log is hidden and the hits stay exactly where they are. "
-                          "The setting survives a reload.")
-    # The copy surface: a code block carries a copy icon of its own, and it does not
-    # depend on the trace gate, so the log is retrievable while it is hidden.
-    with str_lit.expander(f"📋 Copy the scan trace log ({len(_kw_trace_now)} line(s))",
-                          expanded=False):
-        str_lit.caption("Hover the block and use its copy icon, or select it by hand. "
-                        "This is the same list the panel draws and the save button "
-                        "writes - the newest 400 lines.")
-        str_lit.code("\n".join(_kw_trace_now) or "(no trace yet)", language="text")
+                       help="Empties the panel, the counts and both trace lists, and "
+                            "records the cleared file so a reload does not bring it "
+                            "back. The files on disk are untouched.")
 
 _kw_live = str_lit.empty()
 # v13.86 FIX KW-PANEL-10: the Re-scan button needs a slot of its OWN. Painting it
@@ -15932,12 +16018,25 @@ def _kw_fmt(level, step, detail=""):
                                 str(step or "")[:9], str(detail or "")[:300])
 
 def _kw_trace(level, step, detail=""):
-    """One keyword-scan trace line into the panel. Script thread. Never raises."""
+    """One keyword-scan trace line into the panel AND the full log. Never raises.
+
+    v13.86 FIX KW-EXPORT-2: kw_trace is the DISPLAY list and stays capped at
+    KW_TRACE_MAX so the panel does not grow without bound; kw_trace_full is the
+    export list and is never capped, so a long run's head is still there when the
+    log is saved or copied. Both are written here, on the one path every trace
+    line already takes - so the two lists cannot drift apart.
+    """
     line = _kw_fmt(level, step, detail)
     try:
         rows = list(str_lit.session_state.get("kw_trace") or [])
         rows.append(line)
         str_lit.session_state["kw_trace"] = rows[-KW_TRACE_MAX:]
+    except Exception:
+        pass
+    try:
+        full = list(str_lit.session_state.get("kw_trace_full") or [])
+        full.append(line)
+        str_lit.session_state["kw_trace_full"] = full
     except Exception:
         pass
     return line
@@ -16557,11 +16656,21 @@ def _kw_apply(item):
     lines = item.get("trace") or []
     entry = item.get("entry")
     state = item.get("state") or KW_STATE_CLEAR
+    # v13.86 FIX KW-EXPORT-2: both lists, same as _kw_trace - the display ring is
+    # capped, the export list is not, and a drained batch writes through here
+    # rather than through _kw_trace, so both have to be touched on this path too.
     try:
         if lines:
             rows = list(str_lit.session_state.get("kw_trace") or [])
             rows.extend(lines)
             str_lit.session_state["kw_trace"] = rows[-KW_TRACE_MAX:]
+    except Exception:
+        pass
+    try:
+        if lines:
+            full = list(str_lit.session_state.get("kw_trace_full") or [])
+            full.extend(lines)
+            str_lit.session_state["kw_trace_full"] = full
     except Exception:
         pass
     _kw_note_outcome(item)
@@ -16580,6 +16689,22 @@ def _kw_apply(item):
                 _head = "\n\nKeyword scan -> 0 hit(s), scanned clean:\n  \u21b3 "
             entry["Under-The-Hood Background Trace"] = (
                 prev + _head + "\n  \u21b3 ".join(lines))
+            # v13.86 FIX KW-EXPORT-2: and verify the field actually carries the
+            # last line. If the inner write dropped the tail, the missing lines
+            # are re-appended from the same full set the log got - so the CSV
+            # field and the trace log cannot disagree about what the scan did.
+            _fld_now = str(entry.get("Under-The-Hood Background Trace") or "")
+            _last_line = str(lines[-1])
+            if _last_line and _last_line not in _fld_now:
+                _missing = []
+                for _ln in reversed(lines):
+                    if str(_ln) in _fld_now:
+                        break
+                    _missing.append(str(_ln))
+                if _missing:
+                    entry["Under-The-Hood Background Trace"] = (
+                        _fld_now.rstrip("\n") + "\n  \u21b3 "
+                        + "\n  \u21b3 ".join(reversed(_missing))).strip("\n")
         except Exception:
             pass
     if not hits:
