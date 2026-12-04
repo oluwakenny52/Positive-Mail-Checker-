@@ -13031,6 +13031,31 @@ def process_accounts(text, previous_valid, progress=None):
 # run-start clear is gated on the ring being empty now, so a re-stamped
 # start_timestamp can no longer wipe the full log on a rerun.
 #
+# v13.86 FIX KW-EXPORT-4: THE COUNT WAS INSIDE THE TRACE GATE, AND THE SECOND
+# DRAW COLLIDED WITH THE FIRST. The "N line(s) in the full log" caption sat in
+# the bb_kw_trace_show branch, so with the gate off the export block above could
+# report a count with no explanation at all, and with the gate on the count line
+# was the only thing tying the block to the log. The caption now lives INSIDE the
+# export slot, drawn unconditionally from the same list the button carries, so
+# the gate can neither hide it nor invert it. And the download button kept one
+# fixed widget key while kw_drain() re-rendered the slot a second time in the
+# same run - Streamlit raises on the duplicate key, the raise lands in the
+# swallow-all except, and the slot is left blank at "0 line(s) / (no trace yet)"
+# because _slot.empty() has already run. The key is per-render now
+# (kw_trace_dl_<seq>), and the caller hands the line list straight in so the
+# count and the payload are read once and can never disagree.
+#
+# v13.86 FIX KW-EXPORT-5: THE FULL LOG NOW OUTLIVES THE TAB. kw_trace_full lived
+# in session_state only, and a browser refresh is a NEW session - so the uncapped
+# list came back empty, the export fell through to the 400-line display ring, and
+# a 1624-line run read as "400 line(s)" with the drawn list matching it. The full
+# list is mirrored to this user's own kw_trace_full.json through user_file() and
+# re-loaded when a fresh session finds both lists empty, rebuilding the display
+# ring from it as the newest KW_TRACE_MAX lines. The mirror is emptied on "Clear
+# trace log", on "Clear keyword hits" and on a genuine new run, so a clear stays
+# cleared and a new unlock never opens onto another user's log. The write is
+# throttled to one every 1.5s during a run and forced on every clear.
+#
 # v13.86 FIX KW-UNSCANNED-1: THE SCAN HAD TWO OUTCOMES AND NEEDED THREE.
 # _kw_scan_pure() ended a never-connected account on a bare `return` - no hits,
 # no reason, nothing - so "the mailbox never opened" and "the keywords are not
@@ -15424,6 +15449,13 @@ KW_BODY_SCAN_CAP = 40
 KW_QUEUE_BODY = 4000
 KW_BUCKET_MAX = 5000
 KW_HIT_LIVE = 60
+# v13.86 FIX KW-EXPORT-5: the list caps live up here now, because the reload
+# restore below rebuilds the display ring from the full log and needs the ring
+# cap before the slots are created. One definition each, unchanged values.
+KW_TRACE_MAX = 400
+KW_COUNT_MAX = 60
+KW_DETAIL_MAX = 120
+KW_DETAIL_BODY = 2000
 
 # v13.86 FIX KW-SKIP-PRESET-1: a starting point for the skip list, not a policy.
 # These are the markers that make a keyword scan usable - the machine and
@@ -15668,6 +15700,52 @@ def _kw_rehydrate_hits():
     log_startup(f"Keyword hits restored from {stamp} ({len(loaded)} line(s)).")
     return len(loaded)
 
+# v13.86 FIX KW-EXPORT-5: THE FULL LOG MIRROR. kw_trace_full used to live in
+# session_state only, so a browser refresh - which is a NEW session - handed the
+# export an empty uncapped list and it fell through to the 400-line display ring.
+# The list is mirrored to this user's own file through user_file(), written at
+# most once every 1.5s during a run and forced on every clear, and re-loaded when
+# a fresh session finds both lists empty. Per user, so nothing crosses over.
+KW_TRACE_FULL_NAME = "kw_trace_full.json"
+_KW_FULL_SAVE_AT = [0.0]
+
+def _kw_trace_full_path():
+    try:
+        return user_file(KW_TRACE_FULL_NAME)
+    except Exception:
+        return KW_TRACE_FULL_NAME
+
+def _kw_trace_full_save(lines, force=False):
+    """Mirror the full log to this user's file. Throttled unless forced. Never raises."""
+    try:
+        _now = time.monotonic()
+        if not force and (_now - float(_KW_FULL_SAVE_AT[0] or 0.0)) < 1.5:
+            return
+        _KW_FULL_SAVE_AT[0] = _now
+        _path = _kw_trace_full_path()
+        _tmp = _path + ".tmp"
+        with file_write_lock:
+            with open(_tmp, "w", encoding="utf-8") as _fh:
+                json.dump({"lines": [str(x) for x in (lines or [])]}, _fh)
+            os.replace(_tmp, _path)
+    except Exception:
+        pass
+
+def _kw_trace_full_load():
+    """This user's mirrored full log, newest last. Never raises, always a list."""
+    try:
+        _path = _kw_trace_full_path()
+        if not os.path.exists(_path):
+            return []
+        with open(_path, encoding="utf-8") as _fh:
+            _data = json.load(_fh)
+        _lines = _data.get("lines") if isinstance(_data, dict) else _data
+        if not isinstance(_lines, list):
+            return []
+        return [str(x) for x in _lines if str(x)]
+    except Exception:
+        return []
+
 def _on_kw_clear():
     """Empty the panel AND record the newest file as cleared, so it stays empty."""
     for _k, _v in (("kw_hits_results", []), ("kw_hits_detail", []),
@@ -15679,6 +15757,9 @@ def _on_kw_clear():
             str_lit.session_state[_k] = _v
         except Exception:
             pass
+    # v13.86 FIX KW-EXPORT-5: the mirror is emptied with the lists, so a reload
+    # cannot bring the cleared log back.
+    _kw_trace_full_save([], force=True)
     try:
         found = sorted(glob.glob(os.path.join(user_file("mail_results"),
                                               "kw_hits_*.txt")), reverse=True)
@@ -15695,12 +15776,16 @@ def _on_kw_trace_clear():
     v13.86 FIX KW-EXPORT-2: both the display ring and the full export list are
     emptied, so a clear really is a clear and the next save cannot hand back the
     lines that were just thrown away.
+
+    v13.86 FIX KW-EXPORT-5: the mirror is emptied too and forced through at once,
+    so a refresh right after a clear stays cleared.
     """
     for _k in ("kw_trace", "kw_trace_full"):
         try:
             str_lit.session_state[_k] = []
         except Exception:
             pass
+    _kw_trace_full_save([], force=True)
     str_lit.session_state["_kw_flash"] = ("success", "Keyword scan trace cleared.")
 
 def _kw_trace_html_local(lines):
@@ -15743,8 +15828,8 @@ def _kw_export_lines():
     except Exception:
         return []
 
-def _render_kw_export_slot():
-    """Draw the save button and the copy block into their own slot. Never raises.
+def _render_kw_export_slot(lines=None):
+    """Draw the save button, the count line and the copy block into their slot.
 
     v13.86 FIX KW-EXPORT-3: these two surfaces used to be drawn once, at their
     position on the page, and never again - so a batch that drained after the
@@ -15752,11 +15837,25 @@ def _render_kw_export_slot():
     "0 line(s)" over a log that was visibly growing. kw_drain() calls this
     whenever it moves a result, so the payload and the count follow the log
     instead of lagging it.
+
+    v13.86 FIX KW-EXPORT-4: the count line lives INSIDE the slot and is drawn
+    unconditionally from the same list the button carries, so the trace gate can
+    neither hide it nor invert it. The caller passes the list in, so the count
+    and the payload are read once. The download key is per-render
+    (kw_trace_dl_<seq>) because kw_drain() draws this slot a second time in the
+    same run - a fixed key raised StreamlitDuplicateElementKey, the raise landed
+    in the swallow-all except after _slot.empty() had already run, and the slot
+    was left blank at "0 line(s) / (no trace yet)".
     """
     _slot = globals().get("_kw_export_slot")
     if _slot is None:
         return
-    _lines = _kw_export_lines()
+    _lines = list(lines) if lines is not None else _kw_export_lines()
+    try:
+        _seq = int(str_lit.session_state.get("_kw_export_seq") or 0) + 1
+    except Exception:
+        _seq = 1
+    str_lit.session_state["_kw_export_seq"] = _seq
     try:
         _slot.empty()
         with _slot.container():
@@ -15765,12 +15864,19 @@ def _render_kw_export_slot():
                 data="\n".join(_lines) + ("\n" if _lines else ""),
                 file_name=("keyword_trace_"
                            f"{datetime.now().strftime('%Y%m%d_%H%M%S')}.txt"),
-                mime="text/plain", width="stretch", key="kw_trace_dl",
+                mime="text/plain", width="stretch", key=f"kw_trace_dl_{_seq}",
                 disabled=not _lines,
                 help="Saves the WHOLE scan log, every line of it, newest line "
                      "last. The block above draws only the newest 400 lines; the "
                      "file carries all of them. Works while the trace gate is off "
                      "too.")
+            if _lines:
+                str_lit.caption(f"{len(_lines)} line(s) in the full log · newest "
+                                f"{min(len(_lines), KW_TRACE_MAX)} drawn above · "
+                                f"the save button carries all {len(_lines)}.")
+            else:
+                str_lit.caption("0 line(s) in the full log - nothing has been "
+                                "scanned yet.")
             # The copy surface: a code block carries a copy icon of its own, and
             # it does not depend on the trace gate, so the log is retrievable
             # while it is hidden.
@@ -15825,8 +15931,21 @@ if str_lit.session_state.get("_kw_run_owner") != _kw_run_owner:
 # last stamp seen clears exactly once per run and never on an idle rerun - the
 # finished run's log stays available until the next one starts. The list is
 # created here so every reader below has something to read.
+#
+# v13.86 FIX KW-EXPORT-5: and a session that opens with BOTH lists empty - which
+# is exactly what a browser refresh is - re-loads this user's mirrored full log
+# and rebuilds the display ring from it as the newest KW_TRACE_MAX lines, so the
+# drawn list and the count agree after a reload instead of both collapsing to
+# the ring cap. A populated ring means a live session, so nothing is reloaded
+# over it.
 if "kw_trace_full" not in str_lit.session_state:
     str_lit.session_state["kw_trace_full"] = []
+if (not str_lit.session_state.get("kw_trace_full")
+        and not str_lit.session_state.get("kw_trace")):
+    _kw_mirrored_lines = _kw_trace_full_load()
+    if _kw_mirrored_lines:
+        str_lit.session_state["kw_trace_full"] = _kw_mirrored_lines
+        str_lit.session_state["kw_trace"] = _kw_mirrored_lines[-KW_TRACE_MAX:]
 _kw_stamp_now = str(str_lit.session_state.get("start_timestamp") or "")
 if _kw_stamp_now and _kw_stamp_now != str(
         str_lit.session_state.get("_kw_full_stamp") or ""):
@@ -15837,6 +15956,8 @@ if _kw_stamp_now and _kw_stamp_now != str(
     # wipe the export between the write and the draw.
     if not str_lit.session_state.get("kw_trace"):
         str_lit.session_state["kw_trace_full"] = []
+        # v13.86 FIX KW-EXPORT-5: the mirror follows the same rule.
+        _kw_trace_full_save([], force=True)
 
 for _k, _v in (("bb_kw_run_on", False), ("bb_kw_run_words", ""),
                ("bb_kw_run_folder", KW_SCOPE_INBOX),
@@ -16029,18 +16150,18 @@ with _kwt2:
 # v13.86 FIX KW-EXPORT-3: the export surfaces get a slot of their own and are
 # re-rendered from kw_drain(), so they can no longer be left behind by a drain
 # that finished after this point in the page.
+#
+# v13.86 FIX KW-EXPORT-4: the list is read ONCE here and handed to the renderer,
+# and the count line is drawn inside the slot unconditionally - so the trace gate
+# below can neither hide the count nor change it.
 _kw_export_slot = str_lit.empty()
 _kw_full_now = _kw_export_lines()
-_render_kw_export_slot()
+_render_kw_export_slot(_kw_full_now)
 
 _kw_trace_slot = str_lit.empty()
 if str_lit.session_state.get("bb_kw_trace_show"):
     _kw_trace_slot.markdown(_kw_trace_html_local(_kw_tail_now),
                             unsafe_allow_html=True)
-    if _kw_full_now:
-        str_lit.caption(f"{len(_kw_full_now)} line(s) in the full log · newest "
-                        f"{len(_kw_tail_now)} drawn above · the save button carries "
-                        f"all {len(_kw_full_now)}.")
 
 if str_lit.session_state.get("bb_kw_panel_show"):
     # v13.86 FIX KW-EXPORT-1: THE LOG CAN NOW LEAVE THE PAGE - see the save button
@@ -16060,11 +16181,6 @@ _kw_live = str_lit.empty()
 # into _kw_live would replace whatever the panel had just drawn there, so it gets
 # a second module slot with the same fallback rule as the head and the trace.
 _kw_live_rescan = str_lit.empty()
-
-KW_TRACE_MAX = 400
-KW_COUNT_MAX = 60
-KW_DETAIL_MAX = 120
-KW_DETAIL_BODY = 2000
 
 _kw_pool = None
 _kw_lock = threading.Lock()
@@ -16086,6 +16202,9 @@ def _kw_trace(level, step, detail=""):
     export list and is never capped, so a long run's head is still there when the
     log is saved or copied. Both are written here, on the one path every trace
     line already takes - so the two lists cannot drift apart.
+
+    v13.86 FIX KW-EXPORT-5: the full list is mirrored to this user's own file
+    here (throttled), so a refresh mid-run cannot lose what the run already wrote.
     """
     line = _kw_fmt(level, step, detail)
     try:
@@ -16098,6 +16217,7 @@ def _kw_trace(level, step, detail=""):
         full = list(str_lit.session_state.get("kw_trace_full") or [])
         full.append(line)
         str_lit.session_state["kw_trace_full"] = full
+        _kw_trace_full_save(full)
     except Exception:
         pass
     return line
@@ -16732,6 +16852,8 @@ def _kw_apply(item):
             full = list(str_lit.session_state.get("kw_trace_full") or [])
             full.extend(lines)
             str_lit.session_state["kw_trace_full"] = full
+            # v13.86 FIX KW-EXPORT-5: mirror the drained lines with the rest.
+            _kw_trace_full_save(full)
     except Exception:
         pass
     _kw_note_outcome(item)
