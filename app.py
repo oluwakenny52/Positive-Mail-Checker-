@@ -4962,9 +4962,9 @@ checker_mode = str_lit.sidebar.selectbox(
 #    had its value set via the Session State API."
 # on every single run. The value is seeded here and the sliders pass only step=
 # and key= - the same shape block 056 already uses for th_radius.
-_bounds = {"Fast Mode": ((1, 100), (10, 300), (3, 40)),
-           "Deep / Aggressive Mode": ((1, 50), (15, 400), (5, 60))}.get(
-    checker_mode, ((1, 100), (10, 300), (3, 40)))
+_bounds = {"Fast Mode": ((1, 100), (10, 900), (3, 40)),
+           "Deep / Aggressive Mode": ((1, 50), (15, 900), (5, 60))}.get(
+    checker_mode, ((1, 100), (10, 900), (3, 40)))
 _defaults = {"Fast Mode": (WORKERS_FAST, int(DEADLINE_FAST), ATTEMPT_TIMEOUT_FAST),
              "Deep / Aggressive Mode": (WORKERS_DEEP, int(DEADLINE_DEEP),
                                         ATTEMPT_TIMEOUT_DEEP)}.get(
@@ -5102,20 +5102,6 @@ max_hosts_per_domain = str_lit.sidebar.slider(
          "host answers or the list runs out. 1..8 is the old short floor for "
          "domains whose sibling hosts never answer. Every extra host adds a "
          "rung, so a fully dead domain takes longer at 0."
-)
-# FIX W-3 (v13.67): the positional default `1` was still here while
-# _seed_widget() had already written the key from this user's settings.json, so
-# EVERY load logged
-#   The widget with key "ui_max_hosts" was created with a default value but also
-#   had its value set via the Session State API.
-# (app.py:3956 in the deployed traceback). The seed carries the mode default, so
-# the positional value was doing nothing but warning.
-max_hosts_per_domain = str_lit.sidebar.slider(
-    "Max Hosts Per Domain", 1, 8, key="ui_max_hosts",
-    help="How many discovered IMAP hosts to try per account. 1 = primary host only. "
-         "Each extra host adds a rung and lengthens the per-account work floor, so LOWER "
-         "is FASTER - raise it only for domains whose sibling hosts actually answer. "
-         "STARTTLS / plain and POP rungs are capped separately."
 )
 _seed_widget("ui_alt_user")
 try_alt_username_ui = str_lit.sidebar.toggle(
