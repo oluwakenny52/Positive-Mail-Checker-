@@ -13119,6 +13119,7 @@ def process_accounts(text, previous_valid, progress=None):
 # now tried on the proxy and then on DIRECT, and the pop/imap openers take the
 # transport list rather than a single proxy. A dead node costs one attempt, not
 # the account.
+# @@SUB 087.P1 GLOBAL_RESOLVER
 try:
     import mailsearch
 except Exception:
@@ -15142,7 +15143,9 @@ def resolve_global_domain(domain: str, rdap_country: Optional[str] = None,
 # === END: GLOBAL_RESOLVER ===
 # v13.95.1: per-domain persistence, evidence trace visibility, reasoning score and human review queue.
 # v13.93: search provider fallbacks, domain-alias evidence, cache fingerprinting and override refresh fixes.
+# @@END 087.P1
 
+# @@SUB 087.P2 ACCOUNTS_INPUT_AND_KEYWORD_HITS
 # ---- single BUCKET table (was RESULT_INSPECT + RESULT_ACTION_MODES duplicated) ----
 PREFILTER_LABELS = [
     "Ready to Check", "Resume Unfinished", "Disposables", "Typos",
@@ -15642,13 +15645,26 @@ def _on_kw_panel_gate():
     except Exception:
         pass
 
+# @@SUB 087.4 KW_TRACE_GATE_CALLBACK
 def _on_kw_trace_gate():
-    """The TRACE gate moved: remember it, independently of the panel gate."""
+    """The TRACE gate moved: remember it, independently of the panel gate.
+
+    v13.86 FIX KW-EXPORT-6: and repaint the export surfaces in BOTH directions.
+    The count was left at whatever the last drain had written, so unchecking read
+    1624 and re-checking read 1624 again over a log that had moved on. The
+    renderer is handed the line list itself, so the repaint is always from the
+    current log and never from a stale read.
+    """
     try:
         _kw_panel_state_save(
             trace=bool(str_lit.session_state.get("bb_kw_trace_show")))
     except Exception:
         pass
+    try:
+        _render_kw_export_slot(_kw_export_lines())
+    except Exception:
+        pass
+# @@END 087.4
 
 def _kw_gate_and_save():
     """The gate keeps its own file AND the shared settings file."""
@@ -15810,24 +15826,45 @@ def _kw_trace_html_local(lines):
         + "</div>"
     )
 
+# @@SUB 087.1 KW_EXPORT_LINES
 def _kw_export_lines():
     """The lines the export surfaces carry. Never raises.
 
     v13.86 FIX KW-EXPORT-3: kw_trace_full is the answer, but a hot reload can
     leave the display ring populated while the export list is still empty - so
     the ring is the fallback rather than a "0 line(s)" box over a visible log.
+
+    v13.86 FIX KW-EXPORT-6: and the mirror is read here as a self-heal, only when
+    BOTH lists are empty, so a session that missed the load-time restore still
+    opens onto the whole log instead of the 400-line ring.
     """
     try:
         _full = list(str_lit.session_state.get("kw_trace_full") or [])
     except Exception:
         _full = []
+    if not _full:
+        try:
+            _ring_now = list(str_lit.session_state.get("kw_trace") or [])
+        except Exception:
+            _ring_now = []
+        if not _ring_now:
+            _mirror = _kw_trace_full_load()
+            if _mirror:
+                try:
+                    str_lit.session_state["kw_trace_full"] = _mirror
+                    str_lit.session_state["kw_trace"] = _mirror[-KW_TRACE_MAX:]
+                except Exception:
+                    pass
+                _full = _mirror
     if _full:
         return _full
     try:
         return list(str_lit.session_state.get("kw_trace") or [])
     except Exception:
         return []
+# @@END 087.1
 
+# @@SUB 087.2 KW_EXPORT_RENDER
 def _render_kw_export_slot(lines=None):
     """Draw the save button, the count line and the copy block into their slot.
 
@@ -15846,8 +15883,18 @@ def _render_kw_export_slot(lines=None):
     same run - a fixed key raised StreamlitDuplicateElementKey, the raise landed
     in the swallow-all except after _slot.empty() had already run, and the slot
     was left blank at "0 line(s) / (no trace yet)".
+
+    v13.86 FIX KW-EXPORT-7: the slot is taken from THIS user's session first and
+    only then from globals(), and a failed render discards both copies - so a
+    placeholder left behind by a previous rerun or by another session can never
+    be written into twice.
     """
-    _slot = globals().get("_kw_export_slot")
+    try:
+        _slot = str_lit.session_state.get("_kw_export_slot_obj")
+    except Exception:
+        _slot = None
+    if _slot is None:
+        _slot = globals().get("_kw_export_slot")
     if _slot is None:
         return
     _lines = list(lines) if lines is not None else _kw_export_lines()
@@ -15855,7 +15902,10 @@ def _render_kw_export_slot(lines=None):
         _seq = int(str_lit.session_state.get("_kw_export_seq") or 0) + 1
     except Exception:
         _seq = 1
-    str_lit.session_state["_kw_export_seq"] = _seq
+    try:
+        str_lit.session_state["_kw_export_seq"] = _seq
+    except Exception:
+        pass
     try:
         _slot.empty()
         with _slot.container():
@@ -15889,7 +15939,15 @@ def _render_kw_export_slot(lines=None):
                                 "copies in full.")
                 str_lit.code("\n".join(_lines) or "(no trace yet)", language="text")
     except Exception:
-        pass
+        try:
+            str_lit.session_state.pop("_kw_export_slot_obj", None)
+        except Exception:
+            pass
+        try:
+            globals().pop("_kw_export_slot", None)
+        except Exception:
+            pass
+# @@END 087.2
 
 # v13.86 FIX KW-MEM-3: THE OWNER GATE USED TO THROW AWAY THIS USER'S OWN
 # SETTINGS. It popped all six bb_kw_run_* keys plus the panel gate on EVERY first
@@ -16154,9 +16212,29 @@ with _kwt2:
 # v13.86 FIX KW-EXPORT-4: the list is read ONCE here and handed to the renderer,
 # and the count line is drawn inside the slot unconditionally - so the trace gate
 # below can neither hide the count nor change it.
+# @@SUB 087.3 KW_EXPORT_SLOT_CREATE
+# v13.86 FIX KW-EXPORT-7: THE SLOT IS DROPPED, RECREATED AND RE-PUBLISHED HERE.
+# A module global survives between reruns AND between sessions in the same
+# process, so a dead placeholder could be picked up by the next render. The old
+# object is removed from globals() first, a fresh one is created, published to
+# both globals() and THIS user's session, and the per-run key counter is reset.
+# The renderer prefers the session copy and discards it on the first failure, so
+# a leftover object can never be reused by mistake - and a second user's run
+# cannot paint into the first user's placeholder.
+try:
+    globals().pop("_kw_export_slot", None)
+except Exception:
+    pass
 _kw_export_slot = str_lit.empty()
+globals()["_kw_export_slot"] = _kw_export_slot
+try:
+    str_lit.session_state["_kw_export_slot_obj"] = _kw_export_slot
+    str_lit.session_state["_kw_export_seq"] = 0
+except Exception:
+    pass
 _kw_full_now = _kw_export_lines()
 _render_kw_export_slot(_kw_full_now)
+# @@END 087.3
 
 _kw_trace_slot = str_lit.empty()
 if str_lit.session_state.get("bb_kw_trace_show"):
@@ -16312,9 +16390,39 @@ def _kw_pool_get(pending=0):
             pass
     return pool
 
+# @@SUB 087.5 KW_SCAN_SETTLE
 def kw_pending(scope=None) -> int:
     with _kw_lock:
         return int((_KW_ST.get(scope or _kw_scope()) or {}).get("inflight", 0))
+
+def kw_scan_settle(scope=None) -> int:
+    """Mark this scope settled and zero its in-flight count. Script thread only.
+
+    v13.86 FIX KW-COUNT-2: called by block 106's finally AFTER kw_drain() has
+    flushed the final results into the buckets. Until now only the settled flag
+    was raised, so kw_pending() - which is the number the panel prints - kept its
+    last non-zero value for ever, and the summary went on reading "1 queued" over
+    a run that had already stopped. The counter is zeroed here instead, and
+    whatever the drain could not reach is kept as kw_scan_left so the panel can
+    still explain it without a live figure.
+
+    Zeroing cannot lose a result: workers decrement with max(0, ...), the done
+    deque is untouched, and a later drain still collects every leftover.
+    """
+    _scope = scope or _kw_scope()
+    with _kw_lock:
+        _st = _KW_ST.get(_scope)
+        if _st is not None:
+            _st["inflight"] = 0
+        _d = _kw_done.get(_scope)
+        _left = len(_d) if _d else 0
+    try:
+        str_lit.session_state["kw_scan_settled"] = True
+        str_lit.session_state["kw_scan_left"] = int(_left)
+    except Exception:
+        pass
+    return 0
+# @@END 087.5
 
 def _kw_scan_window() -> int:
     try:
@@ -16953,7 +17061,9 @@ def kw_drain(wait=0.0):
         except Exception:
             pass
     return moved
+# @@END 087.P2
 
+# @@SUB 087.P3 CREDENTIALS_SORTER
 # ==========================================================================
 # v13.86 - THE CREDENTIALS SORTER
 # ==========================================================================
@@ -17703,6 +17813,9 @@ def _cs_on_mode_change():
 def _cs_on_pick_change():
     str_lit.session_state["cs_sent"] = False
 
+# @@END 087.P3
+
+# @@SUB 087.P4 AUDIT_PATCH_V13955
 # v13.95.5 AUDIT PATCH — top-down initialization, worker attribution, and decision consistency.
 # Fixes: multilingual official address extraction, provider challenge semantics,
 # per-domain durable investigations, review queue, evidence dimension separation,
@@ -19499,6 +19612,9 @@ if _cs_map_on:
                         "domain's own country code decides the group. Website hosting "
                         "location is never treated as a company location.")
 
+# @@END 087.P4
+
+# @@SUB 087.P5 FILTER_AND_RESULT_CATEGORIES_INSPECTOR
 inspect_options = list(PREFILTER_LABELS) + [label for label, _ in BUCKETS]
 if _cs_label():
     inspect_options.append(_cs_label())
@@ -19572,6 +19688,7 @@ if str_lit.checkbox("🔍 Inspect the contents of one category",
         with str_lit.container(height=420):
             str_lit.code("\n".join(_clean_items), language="text")
 
+# @@END 087.P5
 # ============================================================================
 # @@END 087 INPUT_UI
 
@@ -23071,11 +23188,21 @@ def _kw_hits_html(rows, counts):
         _pend_n = int(kw_pending() or 0)
     except Exception:
         _pend_n = 0
+# @@SUB 105.1 KW_HITS_SETTLED_READ
     try:
         _settled = bool(str_lit.session_state.get("kw_scan_settled"))
     except Exception:
         _settled = False
+    # v13.86 FIX KW-COUNT-2: the leftover count is captured at settle time, so the
+    # live figure can leave the line while the explanation can stay.
+    try:
+        _left_n = int(str_lit.session_state.get("kw_scan_left") or 0)
+    except Exception:
+        _left_n = 0
+    if _settled:
+        _pend_n = 0
     out = [
+# @@END 105.1
         "<div style='font-size:13px;margin:0 0 6px 0;opacity:.95'><b>"
         + str(len(rows)) + "</b> hit message(s) &middot; <b>" + str(_occ)
         + "</b> occurrence(s) across <b>" + str(len(_kws)) + "</b> keyword(s)"
@@ -23131,36 +23258,40 @@ def _kw_hits_html(rows, counts):
                    + str(len(_drawn)) + " hit row(s) - all shown, nothing "
                    "truncated. The Keyword Hits bucket and the ZIP carry every "
                    "line.</div>")
-    elif not _unsc_n and not _pend_n:
+# @@SUB 105.2 KW_HITS_NO_ROWS_GUARD
+    elif not _unsc_n and not _pend_n and not _left_n:
+# @@END 105.2
         _n = len(str_lit.session_state.get("kw_hits_results") or [])
         out.append("<div style='font-size:11.5px;opacity:.8'>" + str(_n)
                    + " hit line(s) are stored but none of them could be read as a "
                    "hit - the count table above is what the bucket does say. The "
                    "lines themselves are intact in the bucket and in the ZIP."
                    "</div>")
-    if _pend_n:
-        if _settled:
+# @@SUB 105.3 KW_HITS_PENDING_NOTE
+    if _settled:
+        if _left_n:
             out.append(
                 "<div style='font-size:11.5px;opacity:.85;margin-top:4px;"
                 "border-left:3px solid #22d3ee;padding:5px 9px;border-radius:6px;"
                 "background:rgba(34,211,238,.07)'>"
-                "The run is finished. " + str(_pend_n) + " scan(s) were still "
+                "The run is finished. " + str(_left_n) + " scan(s) were still "
                 "queued when it ended, so the figures above are what had landed by "
                 "then - not a verdict on those accounts. They are not zero hits and "
                 "they are not unscanned: they are still being read. Their hits land "
                 "here on the next page load, which drains them."
                 "</div>")
-        else:
-            out.append(
-                "<div style='font-size:11.5px;opacity:.85;margin-top:4px;"
-                "border-left:3px solid #22d3ee;padding:5px 9px;border-radius:6px;"
-                "background:rgba(34,211,238,.07)'>"
-                + str(_pend_n) + " scan(s) are still running for this run - the figures "
-                "above are what has already landed, not the total. They are not zero "
-                "hits and they are not unscanned: they are queued. Their hits land here "
-                "as they finish, and every page load keeps draining them."
-                "</div>")
+    elif _pend_n:
+        out.append(
+            "<div style='font-size:11.5px;opacity:.85;margin-top:4px;"
+            "border-left:3px solid #22d3ee;padding:5px 9px;border-radius:6px;"
+            "background:rgba(34,211,238,.07)'>"
+            + str(_pend_n) + " scan(s) are still running for this run - the figures "
+            "above are what has already landed, not the total. They are not zero "
+            "hits and they are not unscanned: they are queued. Their hits land here "
+            "as they finish, and every page load keeps draining them."
+            "</div>")
     return "".join(out)
+# @@END 105.3
 
 def _kw_trace_html(trace):
     """The scan log as ONE html block, at full opacity, with its own scroller.
@@ -23878,8 +24009,11 @@ if start_engine_btn:
     str_lit.session_state["kw_scanned_n"] = 0
     str_lit.session_state["kw_cleared_n"] = 0
     str_lit.session_state["kw_skipped_n"] = 0
+# @@SUB 106.1 KW_RUN_RESET_LEFT
     str_lit.session_state["kw_scan_settled"] = False
+    str_lit.session_state["kw_scan_left"] = 0
     str_lit.session_state["kw_proven"] = {}
+# @@END 106.1
     try:
         str_lit.session_state.pop("_kw_rescan_until", None)
     except Exception:
@@ -24749,14 +24883,19 @@ if start_engine_btn:
             # panel then says "queued" for whatever outlived the run, and the
             # completion line below is written after that repaint - which is what
             # stops "3 still scanning" and "Check Complete" appearing together.
+# @@SUB 106.2 KW_SETTLE_AFTER_DRAIN
             try:
                 kw_drain(wait=45.0)
             except Exception:
                 pass
+            # v13.86 FIX KW-COUNT-2: the counter is cleared HERE, after the drain
+            # has flushed everything it could reach into the buckets - not when the
+            # last worker returned, and not when the loop ended.
             try:
-                str_lit.session_state["kw_scan_settled"] = True
+                kw_scan_settle()
             except Exception:
                 pass
+# @@END 106.2
             try:
                 render_kw_panel()
             except Exception:
