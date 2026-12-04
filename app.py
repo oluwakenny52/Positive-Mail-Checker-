@@ -5092,7 +5092,17 @@ dynamic_worker_scaling = str_lit.sidebar.toggle(
          "the run is in progress.\n\n"
          "Either way you must press 💾 Apply Settings - the engine reads the "
          "applied config, not the slider.")
-_seed_widget("ui_max_hosts", lo=1, hi=8, dflt=default_hosts)
+_seed_widget("ui_max_hosts", lo=0, hi=8, dflt=SETTING_DEFAULTS["ui_max_hosts"])
+# FIX W-3 (v13.67): seed carries the value; no positional default on the widget.
+# v13.86 FIX KW-NOCAP-3: 0 = ALL hosts; range is 0..8.
+max_hosts_per_domain = str_lit.sidebar.slider(
+    "Max Hosts Per Domain  (0 = all)", 0, 8, key="ui_max_hosts",
+    help="How many discovered IMAP hosts to try per account. 0 = every host the "
+         "domain advertises, nothing dropped - the ladder keeps going until a "
+         "host answers or the list runs out. 1..8 is the old short floor for "
+         "domains whose sibling hosts never answer. Every extra host adds a "
+         "rung, so a fully dead domain takes longer at 0."
+)
 # FIX W-3 (v13.67): the positional default `1` was still here while
 # _seed_widget() had already written the key from this user's settings.json, so
 # EVERY load logged
@@ -16549,9 +16559,12 @@ def _kw_folders_for(mail, mode):
     found = [f for f in (found or []) if str(f).strip()]
     if not found:
         return [KW_FOLDER_INBOX], (note or "no folder listed") + " - INBOX only"
-    if len(found) > KW_FOLDER_CAP:
-        return found[:KW_FOLDER_CAP], f"capped at {KW_FOLDER_CAP} of {len(found)} folder(s)"
-    return found, ""
+    # v13.86 FIX KW-NOCAP-2: KW_FOLDER_CAP = 12 sliced this list, so a 27-folder
+    # account was scanned 12 deep and the row still read like a clean zero.
+    # dalla-santa's only two hits sat in folder 12 of 12 - one folder later and
+    # they were gone. mailsearch.search() walks the full list, so nothing is
+    # sliced here.
+    return found, (note or "")
 
 def _kw_imap_open(email, password, hosts, proxies, trace, ins):
     """Open one IMAP session. Every host on every transport, DIRECT first.
@@ -16628,6 +16641,10 @@ def _kw_pop_open(email, password, hosts, proxies, trace, ins):
                 if not pop3_ok(mail.pass_(password.strip())):
                     raise RuntimeError("POP3 password rejected")
                 trace("INFO", "pop", "logged in on %s:995 (%s)" % (host, tag))
+                try:
+                    mail._kw_rung = "995 TLS"
+                except Exception:
+                    pass
                 return mail, ""
             except Exception as e:
                 trace("WARN", "pop", "%s:995 %s %s: %s"
@@ -16665,8 +16682,11 @@ def _kw_pop_scan(mail, words, limit, fields, trace):
         if _p and _p[0].isdigit():
             nums.append(int(_p[0]))
     if not nums:
+        _rung = str(getattr(mail, "_kw_rung", "") or "")
         trace("INFO", "folder", "POP3 INBOX is empty")
-        return hits, "the inbox is empty", KW_STATE_EMPTY
+        return (hits,
+                "the inbox is empty" + (" (POP3 %s)" % _rung if _rung else ""),
+                KW_STATE_EMPTY)
     try:
         _n = max(1, min(int(limit or 1), len(nums)))
     except Exception:
@@ -16711,7 +16731,11 @@ def _kw_pop_scan(mail, words, limit, fields, trace):
     if not hits:
         trace("INFO", "search", "zero hits - the keywords are not in the newest "
                                 "%d message(s)" % _n)
-        return hits, "no keyword matched in the scanned window", KW_STATE_CLEAR
+        _rung = str(getattr(mail, "_kw_rung", "") or "")
+        return (hits,
+                "no keyword matched in the scanned window"
+                + (" (POP3 %s)" % _rung if _rung else ""),
+                KW_STATE_CLEAR)
     return hits, "", KW_STATE_HIT
 
 def _kw_scan_pure(combo, cfg, out):
@@ -16824,6 +16848,11 @@ def _kw_scan_pure(combo, cfg, out):
             trace("INFO", "proto", "POP3 session - there are no folders, INBOX only")
             out["hits"], note, out["state"] = _kw_pop_scan(
                 mail, words, scan, fields, trace)
+            # v13.86 FIX KW-POP-NOTE: the rung the session actually won on, so
+            # the zero emitter can say a plaintext POP3 answered 0 instead of
+            # printing a bare clean scan.
+            out["proto"] = "pop"
+            out["pop_rung"] = str(getattr(mail, "_kw_rung", "") or "")
             if note:
                 trace("WARN", "note", note)
         else:
@@ -16870,6 +16899,17 @@ def _kw_scan_pure(combo, cfg, out):
         out["state"] = KW_STATE_CLEAR
         if int(out.get("skipped_n") or 0):
             trace("INFO", "skip", "every hit was skipped - counted as clean")
+        elif out.get("proto") == "pop":
+            # v13.86 FIX KW-POP-NOTE: a POP3 session has no folders, and when
+            # every TLS port is walled off the only rung that answers is 110 in
+            # the clear. A bare "zero" made that indistinguishable from a clean
+            # scan of a real mailbox. telrad.net and mclink.net land here on
+            # every run.
+            _rung = str(out.get("pop_rung") or "")
+            trace("INFO", "zero",
+                  "no hit for %s in INBOX (POP3 only - no folders%s)"
+                  % (email, "; " + _rung if _rung
+                     else "; plaintext 110 if TLS was unavailable"))
         else:
             trace("INFO", "zero", "no hit for %s in %s" % (email, ",".join(folders)))
         return
@@ -21083,24 +21123,40 @@ def _check_account_core(email, password, conf, domain, proxy_pool, thread_state,
                 used_proxies.add(px)
 
         _all_imap = [h for h in (conf.get("imap") or []) if h]
-        # FIX SPEED-5: max(2, ...) meant the slider could not go below 2, so
-        # "Max Hosts Per Domain = 1" was a lie and every account paid a second
-        # host's worth of rungs whether it needed them or not.
-        _imap_cap = max(1, min(4, max_hosts))
+        # v13.86 FIX KW-NOCAP-1: THE HOST CAP LIED TWICE OVER. max(1, min(4,
+        # max_hosts)) meant the eight-position slider could never exceed four,
+        # and the min() cut the candidate list BEFORE imap. and mail. got a
+        # turn - out-mail.net lost imap.out-mail.net at cap 3 and efremails.com
+        # lost mail./imap. outright, so both were marked dead with two answering
+        # hosts still undialled. Nothing is capped now: 0 means ALL, and an
+        # explicit 1..8 is still honoured.
+        try:
+            _want = int(max_hosts)
+        except Exception:
+            _want = 0
+        _imap_cap = len(_all_imap) if _want <= 0 else max(1, _want)
         imap_hosts = _dedupe_hosts_by_ip(_all_imap, cap=_imap_cap)
+        # Every POP3 host is kept for the same reason. The POP rungs are the last
+        # chance on a domain whose IMAP side is walled off, and one host cannot
+        # tell "server down" from "wrong hostname".
         _all_pop = [h for h in (conf.get("pop") or conf.get("pop3") or []) if h]
         _pop_only = [h for h in _all_pop if h not in imap_hosts]
-        pop_hosts = (_pop_only or _all_pop)[:1]
+        pop_hosts = _pop_only or _all_pop
         _smtp_hosts = _smtp_hosts_for(domain) if allow_smtp else []
         if len(_all_imap) > len(imap_hosts):
-            trace_logs.append(
-                f"Host expansion: {len(imap_hosts)}/{len(_all_imap)} IMAP candidate(s) kept "
-                f"(cap {_imap_cap}, duplicate IPs collapsed).")
+            if _imap_cap >= len(_all_imap):
+                trace_logs.append(
+                    f"Host expansion: {len(_all_imap)} IMAP candidate(s), "
+                    f"{len(imap_hosts)} kept after duplicate-IP collapse (no cap).")
+            else:
+                trace_logs.append(
+                    f"Host expansion: {len(imap_hosts)}/{len(_all_imap)} IMAP candidate(s) "
+                    f"kept (cap {_imap_cap}, duplicate IPs collapsed).")
         if allow_smtp and not _smtp_hosts:
             trace_logs.append("SMTP is selected but no SMTP submission host was discovered "
                               "for this domain.")
 
-        if domain and domain not in imap_hosts and len(imap_hosts) < 4 and fast_fail_dns_check(domain):
+        if domain and domain not in imap_hosts and fast_fail_dns_check(domain):
             imap_hosts = imap_hosts + [domain]
             trace_logs.append(f"Fallback host '{domain}' force-included as a final rung "
                               f"(apex resolves).")
@@ -23660,6 +23716,10 @@ def _kw_pop_open_proven(email, password, hosts, proxies, trace, ins, proven=None
                 raise RuntimeError("POP3 password rejected")
             trace("INFO", "pop", "logged in on %s:%d (proven, direct)"
                   % (_host, _port))
+            try:
+                _mail._kw_rung = "%d %s" % (_port, _prov.get("mode") or "TLS")
+            except Exception:
+                pass
             return _mail, ""
         except Exception as e:
             trace("WARN", "pop", "%s:%d proven %s"
@@ -23693,6 +23753,10 @@ def _kw_pop_open_proven(email, password, hosts, proxies, trace, ins, proven=None
                     raise RuntimeError("POP3 password rejected")
                 trace("INFO", "pop", "logged in on %s:110 plaintext (%s)"
                       % (_host, _tag))
+                try:
+                    _mail._kw_rung = "110 plaintext"
+                except Exception:
+                    pass
                 return _mail, ""
             except Exception as e:
                 trace("WARN", "pop", "%s:110 plain %s %s"
