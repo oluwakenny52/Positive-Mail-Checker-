@@ -22683,7 +22683,10 @@ _KW_BTN_PAINTED = set()
 _KW_ROW_CAP = 0           # 0 = no cap; every row is drawn, the scroller holds them
 _KW_TRACE_CAP = 0         # 0 = no cap; every trace line is drawn, the scroller holds it
 _KW_SNIP = 170            # characters of body shown around a hit
-_KW_HEALED = {"stamp": ""}
+# v13.86 FIX KW-LIVE-5: keyed by cache owner, not one shared string. A module dict
+# is process-wide, so a second session in the same process saw the first user's
+# stamp, believed the file had already been healed and skipped the count rebuild.
+_KW_HEALED = {}
 # KW-PLAIN-1: 8 -> 6. Every rung that is left is a genuinely dead one, so a
 # shorter socket timeout costs nothing on a host that answers and saves two
 # seconds each time it does not. KW-PLAIN-1's rungs get their own budget below.
@@ -23000,6 +23003,11 @@ def _kw_rehydrate_here():
     records the file it emptied, but this function refilled straight from that
     same file on the next rerun - so a clear was undone within one paint. The
     cleared file is skipped now, and only a newer one (a new scan) is loaded.
+
+    v13.86 FIX KW-LIVE-5: AND THE STAMP IS PER USER. _KW_HEALED was one module
+    dict holding one string, so a second session in the same process saw the
+    first user's file name, believed it had already healed and skipped the count
+    rebuild - leaving hits with no count table.
     """
     if not str_lit.session_state.get("bb_kw_panel_show"):
         return False
@@ -23012,9 +23020,13 @@ def _kw_rehydrate_here():
         return False
     _newest = _paths[0]
     _stamp = os.path.basename(_newest)
-    if _KW_HEALED.get("stamp") == _stamp:
+    try:
+        _own = _cache_owner()
+    except Exception:
+        _own = "anon"
+    if _KW_HEALED.get(_own) == _stamp:
         return False
-    _KW_HEALED["stamp"] = _stamp
+    _KW_HEALED[_own] = _stamp
     try:
         if _kw_panel_state_load().get("cleared") == _stamp:
             return False
@@ -23202,7 +23214,7 @@ def _kw_hits_html(rows, counts):
     if _settled:
         _pend_n = 0
     out = [
-# @@END 105.1
+# @@ENDSUB 105.1
         "<div style='font-size:13px;margin:0 0 6px 0;opacity:.95'><b>"
         + str(len(rows)) + "</b> hit message(s) &middot; <b>" + str(_occ)
         + "</b> occurrence(s) across <b>" + str(len(_kws)) + "</b> keyword(s)"
@@ -23260,7 +23272,7 @@ def _kw_hits_html(rows, counts):
                    "line.</div>")
 # @@SUB 105.2 KW_HITS_NO_ROWS_GUARD
     elif not _unsc_n and not _pend_n and not _left_n:
-# @@END 105.2
+# @@ENDSUB 105.2
         _n = len(str_lit.session_state.get("kw_hits_results") or [])
         out.append("<div style='font-size:11.5px;opacity:.8'>" + str(_n)
                    + " hit line(s) are stored but none of them could be read as a "
@@ -23291,7 +23303,7 @@ def _kw_hits_html(rows, counts):
             "as they finish, and every page load keeps draining them."
             "</div>")
     return "".join(out)
-# @@END 105.3
+# @@ENDSUB 105.3
 
 def _kw_trace_html(trace):
     """The scan log as ONE html block, at full opacity, with its own scroller.
@@ -23888,8 +23900,20 @@ _autostart = str_lit.session_state.pop("_batch_autostart", None)
 if _autostart:
     start_engine_btn = True
 
-if stop_engine_btn and STATE.get("run_active"):
-    runstate.note("Stopped by user (Stop button)")
+# v13.86 FIX KW-STOP-1: THE REASON IS STAMPED FROM THE RECORD, NOT THE LIVE FLAG.
+# A click on Stop cannot be served while the script sits inside block 106's loop -
+# Streamlit queues the rerun until the loop returns, and by then the finally has
+# already cleared run_active, so `stop_engine_btn and STATE.get("run_active")` was
+# never true and the reason was never recorded. The record is the honest signal:
+# while it still says "running", the click was a stop.
+if stop_engine_btn:
+    _stop_rec = {}
+    try:
+        _stop_rec = runstate.load() or {}
+    except Exception:
+        _stop_rec = {}
+    if _stop_rec.get("state") == "running":
+        runstate.note("Stopped by user (Stop button)")
     str_lit.rerun()
 
 # v13.86 FIX KW-13: A RELOAD REBUILDS THE TABS. A refresh never sets
@@ -23904,7 +23928,9 @@ if stop_engine_btn and STATE.get("run_active"):
 #
 # The guard is the restored panel itself, so a genuinely empty session still gets
 # nothing. The copy under the controls is blanked once the tab exists, because
-# the tab is the target from then on - one copy on the page, never two.
+# the tab is the target from then on - one copy on the page, never two. That
+# includes _kw_trace_slot (KW-SLOT-1): 087 paints it at load, so without the
+# empty here the log appears twice and the under-controls copy stays frozen.
 if not start_engine_btn and (str_lit.session_state.get("kw_hits_results")
                              or str_lit.session_state.get("kw_trace")
                              or str_lit.session_state.get("kw_hits_detail")):
@@ -23976,6 +24002,7 @@ if not start_engine_btn and (str_lit.session_state.get("kw_hits_results")
     try:
         _kw_live.empty()
         _kw_live_rescan.empty()
+        _kw_trace_slot.empty()
     except Exception:
         pass
     render_kw_panel()
@@ -24013,7 +24040,7 @@ if start_engine_btn:
     str_lit.session_state["kw_scan_settled"] = False
     str_lit.session_state["kw_scan_left"] = 0
     str_lit.session_state["kw_proven"] = {}
-# @@END 106.1
+# @@ENDSUB 106.1
     try:
         str_lit.session_state.pop("_kw_rescan_until", None)
     except Exception:
@@ -24285,9 +24312,12 @@ if start_engine_btn:
         # v13.86 FIX KW-PANEL-9: the copy under the controls is blanked now the tab
         # exists - the module-level first paint already drew the whole panel there,
         # so without this the panel would sit on the page twice during a run.
+        # KW-SLOT-1: _kw_trace_slot goes with it, or the log appears under the
+        # controls AND in the tab and the under-controls copy is the frozen one.
         try:
             _kw_live.empty()
             _kw_live_rescan.empty()
+            _kw_trace_slot.empty()
         except Exception:
             pass
         # First paint inside the tab, so it is populated before the first account
@@ -24386,12 +24416,19 @@ if start_engine_btn:
 # @@END 105 RUN_TRIGGER_UI
 
 # @@BLOCK 106 RUN_LOOP deps=009,014,083,105
-        _kw_panel["trace"] = str_lit.empty()
         # v13.86 FIX KW-PANEL-9: the copy under the controls is blanked now the tab
         # exists - the module-level first paint already drew the whole panel there,
         # so without this the panel would sit on the page twice during a run.
+        # KW-SLOT-1: _kw_trace_slot goes with it, or the log appears under the
+        # controls AND in the tab, and the under-controls copy is the frozen one.
+        # v13.86 FIX KW-PANEL-8/Q: the head, trace and rescan slots were created in
+        # the tab above, so the old `_kw_panel["trace"] = str_lit.empty()` here made
+        # a SECOND trace element and orphaned the tab's - the trace then painted
+        # into an element nobody was looking at.
         try:
             _kw_live.empty()
+            _kw_live_rescan.empty()
+            _kw_trace_slot.empty()
         except Exception:
             pass
         # First paint inside the tab, so it is populated before the first account
@@ -24419,6 +24456,12 @@ if start_engine_btn:
         # below it is a separate class that the builtin test would miss - and the
         # miss is silent, it just takes the old path again.
         from concurrent.futures import TimeoutError as _FutTimeout
+        # v13.86 FIX EXEC-1: bound BEFORE the try. The pool is built inside it, and
+        # the inner finally shuts it down - so anything that raised between the
+        # outer try and the constructor (a bad CFG key, live_journal_open, the
+        # metric grid) left `executor` unbound and the finally died with
+        # UnboundLocalError instead of reporting the real fault.
+        executor = None
         try:
             _us_run = _user_state()
             _us_run["runs_active"] = int(_us_run.get("runs_active", 0)) + 1
@@ -24457,7 +24500,12 @@ if start_engine_btn:
             _run_pool_box.extend(active_proxy_pool)
             executor = ThreadPoolExecutor(max_workers=current_workers)
             try:
-                future_to_line = {executor.submit(check_task, line): line
+                # v13.86 FIX RUNBOX-2: the box is passed EXPLICITLY. check_task used
+                # to resolve _run_pool_box as a global at call time, which only
+                # holds while nothing rebinds that name - and the run path does
+                # rebind it on every start.
+                future_to_line = {executor.submit(check_task, line,
+                                                  _box=_run_pool_box): line
                                   for line in all_target_accounts}
 
                 for index, future in enumerate(as_completed(future_to_line), 1):
@@ -24825,7 +24873,13 @@ if start_engine_btn:
                         pass
 
             finally:
-                executor.shutdown(wait=False)
+                # v13.86 FIX EXEC-1: guarded, so the shutdown cannot mask the fault
+                # that stopped the loop.
+                if executor is not None:
+                    try:
+                        executor.shutdown(wait=False)
+                    except Exception:
+                        pass
 
         except MemoryError as me:
             run_interrupted = True
@@ -24883,6 +24937,24 @@ if start_engine_btn:
             # panel then says "queued" for whatever outlived the run, and the
             # completion line below is written after that repaint - which is what
             # stops "3 still scanning" and "Check Complete" appearing together.
+            #
+            # v13.86 FIX KW-COUNT-2/D: AND THE LEFT-OVER FIGURE IS TAKEN BEFORE THE
+            # DRAIN. kw_drain(45.0) empties the queue, so anything read after it is
+            # zero and the "still queued when the run ended" note in block 105 was
+            # dead code. queued - hits - clean - unscanned - in-flight is what is
+            # genuinely outstanding right now; it is written back AFTER the settle
+            # so the panel explains itself instead of lying, and the coverage line
+            # below reports the same number rather than a fresh zero.
+            _kw_left_snap = 0
+            try:
+                _kw_left_snap = max(
+                    0, _kw_queued_n
+                    - int(str_lit.session_state.get("kw_scanned_n") or 0)
+                    - int(str_lit.session_state.get("kw_cleared_n") or 0)
+                    - int(str_lit.session_state.get("kw_unscanned_n") or 0)
+                    - int(kw_pending() or 0))
+            except Exception:
+                _kw_left_snap = 0
 # @@SUB 106.2 KW_SETTLE_AFTER_DRAIN
             try:
                 kw_drain(wait=45.0)
@@ -24895,7 +24967,14 @@ if start_engine_btn:
                 kw_scan_settle()
             except Exception:
                 pass
-# @@END 106.2
+            # D: the pre-drain figure goes back on the session, so block 105's
+            # footer note has something true to explain. Written after the settle,
+            # because kw_scan_settle() zeroes the live count.
+            try:
+                str_lit.session_state["kw_scan_left"] = _kw_left_snap
+            except Exception:
+                pass
+# @@ENDSUB 106.2
             try:
                 render_kw_panel()
             except Exception:
@@ -24904,8 +24983,9 @@ if start_engine_btn:
             # this run meant to scan; done is hits; clean is every finished
             # non-hit (_kw_note_outcome increments kw_cleared_n on those);
             # unscanned is what it tried and could not open. The remainder plus the
-            # live in-flight count is what is left. Read defensively, so a session
-            # that never ran a scan cannot raise here.
+            # live in-flight count is what is left - and it is the figure captured
+            # before the drain, not one read after it. Read defensively, so a
+            # session that never ran a scan cannot raise here.
             _kw_done_n = 0
             _kw_clean_n = 0
             _kw_unsc_n = 0
@@ -24917,8 +24997,7 @@ if start_engine_btn:
                 _kw_pend_n = int(kw_pending() or 0)
             except Exception:
                 pass
-            _kw_left_n = max(
-                0, _kw_queued_n - _kw_done_n - _kw_clean_n - _kw_unsc_n - _kw_pend_n)
+            _kw_left_n = _kw_left_snap
             if _kw_queued_n:
                 log_startup(
                     f"KEYWORD SCAN COVERAGE -> {_kw_queued_n} VALID account(s) queued, "
