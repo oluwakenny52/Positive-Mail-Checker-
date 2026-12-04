@@ -13119,6 +13119,25 @@ def process_accounts(text, previous_valid, progress=None):
 # now tried on the proxy and then on DIRECT, and the pop/imap openers take the
 # transport list rather than a single proxy. A dead node costs one attempt, not
 # the account.
+#
+# v13.86 FIX KW-PROVEN-2: AND THE PROVEN ENDPOINT TRAVELS WITH THE JOB. The
+# openers used to look kw_proven up in session_state on the WORKER thread, which
+# is fine while a run is live and not fine afterwards - a scan that outlives the
+# run can find no ScriptRunContext. kw_scan_submit() and kw_scan_resubmit() now
+# copy the map into the job's cfg on the script thread and _kw_scan_pure() hands
+# it to the opener, so the worker never touches session_state at all. The
+# session read stays only as the fallback for a job built without one.
+#
+# v13.86 FIX KW-FULL-1: THE EXPORT THROTTLE IS PER SESSION. _kw_trace_full_save()
+# gated on a module-level stamp, which is rebuilt at 0.0 on every script run AND
+# shared by every user in the process - so a rerun cleared the gate every time
+# and one user's write throttled another's save. The stamp is per session now,
+# with the module value kept only for a session that refuses the write.
+#
+# v13.86 FIX KW-CLEAR-2: AND A CLEAR TAKES THE SETTLED NOTE WITH IT. Clearing the
+# panel reset the unscanned figure but left kw_scan_settled / kw_scan_left
+# standing, so the "the run is finished, N were queued" strip outlived the hits it
+# described.
 # @@SUB 087.P1 GLOBAL_RESOLVER
 try:
     import mailsearch
@@ -14585,13 +14604,18 @@ def _gr_ddg_html_evidence(query: str, domain: str = ""):
                     if len(rows) >= 10:
                         break
             else:
+                # v13.86 FIX DDG-2: the anchor pattern is kept for the TITLE, but
+                # the snippet is now searched as ANY element carrying
+                # result__snippet, not only an <a> - DDG serves it as a div/td/span
+                # in the Lite layout and in several HTML variants, so the old
+                # anchor-only pattern silently lost every snippet.
                 anchors = re.findall(r"<a\b[^>]*>.*?</a>", body, flags=re.I | re.S)
-                snippets = re.findall(r"<a\b[^>]*>.*?</a>", body, flags=re.I | re.S)
-                _snippet_texts = []
-                for item in snippets:
-                    attrs = item[:item.find(">") + 1].lower()
-                    if "result__snippet" in attrs:
-                        _snippet_texts.append(re.sub(r"\s+", " ", re.sub(r"<[^>]+>", " ", item[item.find(">") + 1:item.rfind("</a>")])).strip())
+                _snippet_texts = [
+                    re.sub(r"\s+", " ", re.sub(r"<[^>]+>", " ", m)).strip()
+                    for m in re.findall(
+                        r"<(\w+)\b[^>]*class=[\"'][^\"']*result__snippet[^\"']*[\"'][^>]*>(.*?)</\1>",
+                        body, flags=re.I | re.S)
+                ]
                 for item in anchors:
                     attrs = item[:item.find(">") + 1]
                     if "result__a" not in attrs.lower():
@@ -15143,7 +15167,7 @@ def resolve_global_domain(domain: str, rdap_country: Optional[str] = None,
 # === END: GLOBAL_RESOLVER ===
 # v13.95.1: per-domain persistence, evidence trace visibility, reasoning score and human review queue.
 # v13.93: search provider fallbacks, domain-alias evidence, cache fingerprinting and override refresh fixes.
-# @@END 087.P1
+# @@ENDSUB 087.P1
 
 # @@SUB 087.P2 ACCOUNTS_INPUT_AND_KEYWORD_HITS
 # ---- single BUCKET table (was RESULT_INSPECT + RESULT_ACTION_MODES duplicated) ----
@@ -15664,7 +15688,7 @@ def _on_kw_trace_gate():
         _render_kw_export_slot(_kw_export_lines())
     except Exception:
         pass
-# @@END 087.4
+# @@ENDSUB 087.4
 
 def _kw_gate_and_save():
     """The gate keeps its own file AND the shared settings file."""
@@ -15732,11 +15756,26 @@ def _kw_trace_full_path():
         return KW_TRACE_FULL_NAME
 
 def _kw_trace_full_save(lines, force=False):
-    """Mirror the full log to this user's file. Throttled unless forced. Never raises."""
+    """Mirror the full log to this user's file. Throttled unless forced. Never raises.
+
+    v13.86 FIX KW-FULL-1: THE THROTTLE STAMP IS PER SESSION. It was a module
+    global, which is rebuilt at 0.0 on every script run AND shared by every user
+    in the process - so a rerun cleared the gate every time and one user's save
+    throttled another user's. The session stamp is authoritative; the module list
+    is kept only as the fallback for a session that refuses the write.
+    """
     try:
         _now = time.monotonic()
-        if not force and (_now - float(_KW_FULL_SAVE_AT[0] or 0.0)) < 1.5:
+        try:
+            _last = float(str_lit.session_state.get("_kw_full_saved_ts") or 0.0)
+        except Exception:
+            _last = float(_KW_FULL_SAVE_AT[0] or 0.0)
+        if not force and (_now - _last) < 1.5:
             return
+        try:
+            str_lit.session_state["_kw_full_saved_ts"] = _now
+        except Exception:
+            pass
         _KW_FULL_SAVE_AT[0] = _now
         _path = _kw_trace_full_path()
         _tmp = _path + ".tmp"
@@ -15768,7 +15807,8 @@ def _on_kw_clear():
                    ("kw_trace", []), ("kw_trace_full", []), ("kw_counts", {}),
                    ("bb_kw_hits", []), ("kw_unscanned", []), ("kw_scanned_n", 0),
                    ("kw_cleared_n", 0), ("kw_unscanned_n", 0),
-                   ("kw_skipped_n", 0)):
+                   ("kw_skipped_n", 0), ("kw_scan_settled", False),
+                   ("kw_scan_left", 0)):
         try:
             str_lit.session_state[_k] = _v
         except Exception:
@@ -15862,7 +15902,7 @@ def _kw_export_lines():
         return list(str_lit.session_state.get("kw_trace") or [])
     except Exception:
         return []
-# @@END 087.1
+# @@ENDSUB 087.1
 
 # @@SUB 087.2 KW_EXPORT_RENDER
 def _render_kw_export_slot(lines=None):
@@ -15947,7 +15987,7 @@ def _render_kw_export_slot(lines=None):
             globals().pop("_kw_export_slot", None)
         except Exception:
             pass
-# @@END 087.2
+# @@ENDSUB 087.2
 
 # v13.86 FIX KW-MEM-3: THE OWNER GATE USED TO THROW AWAY THIS USER'S OWN
 # SETTINGS. It popped all six bb_kw_run_* keys plus the panel gate on EVERY first
@@ -15973,12 +16013,17 @@ def _render_kw_export_slot(lines=None):
 # v13.86 FIX KW-EXPORT-2: kw_trace_full and its run stamp are run-scoped too, so
 # they are dropped here with kw_trace - a new unlock never opens onto the last
 # user's exported log.
+#
+# v13.86 FIX KW-FULL-1: and the save throttle stamp goes with them, so a new
+# unlock is not held back by the previous user's last write.
 _kw_run_owner = _cache_owner()
 if str_lit.session_state.get("_kw_run_owner") != _kw_run_owner:
     for _k in ("bb_kw_trace_show", "_kw_rehydrated_stamp", "_kw_flash",
-               "kw_trace", "kw_trace_full", "_kw_full_stamp", "kw_counts",
+               "kw_trace", "kw_trace_full", "_kw_full_stamp", "_kw_full_saved_ts",
+               "kw_counts",
                "kw_hits_detail", "kw_unscanned",
                "kw_scanned_n", "kw_cleared_n", "kw_unscanned_n", "kw_skipped_n",
+               "kw_scan_settled", "kw_scan_left",
                "bb_kw_skip_words", "bb_kw_worker_mode", "bb_kw_worker_n",
                "_kw_rescan_flash"):
         str_lit.session_state.pop(_k, None)
@@ -16234,7 +16279,7 @@ except Exception:
     pass
 _kw_full_now = _kw_export_lines()
 _render_kw_export_slot(_kw_full_now)
-# @@END 087.3
+# @@ENDSUB 087.3
 
 _kw_trace_slot = str_lit.empty()
 if str_lit.session_state.get("bb_kw_trace_show"):
@@ -16359,13 +16404,20 @@ def _kw_worker_target(pending=0) -> int:
                min(KW_SCAN_WORKERS_MAX, KW_SCAN_WORKERS + pend // 8))
 
 def _kw_pool_get(pending=0):
-    """The scan pool, rebuilt when the target size changes.
+    """The scan pool, rebuilt when the target size changes materially.
 
     v13.86 FIX KW-WORKERS-1: a ThreadPoolExecutor cannot be resized, so the pool
     is replaced and the old one is shut down with wait=False - which stops new
     work but still runs everything already queued in it. The workers append to
     module state, not to the pool, so a swap can never lose a result. Only the
     script thread calls this, so the target is read on the right thread.
+
+    v13.86 FIX KW-POOL-1: AND A ONE-WORKER DIFFERENCE IS NOT A REBUILD. The auto
+    target moves every eight submits, so an exact comparison rebuilt the pool
+    roughly once per eight accounts - and every abandoned pool keeps draining its
+    own queue, so real concurrency climbed past the target and the threads piled
+    up. The pool is only replaced when the target is two or more away, which also
+    lets it settle instead of oscillating.
     """
     global _kw_pool
     target = _kw_worker_target(pending)
@@ -16376,7 +16428,7 @@ def _kw_pool_get(pending=0):
                 cur = int(getattr(_kw_pool, "_max_workers", 0) or 0)
             except Exception:
                 cur = 0
-            if cur == target:
+            if abs(cur - target) < 2:
                 return _kw_pool
             stale = _kw_pool
             _kw_pool = None
@@ -16402,9 +16454,14 @@ def kw_scan_settle(scope=None) -> int:
     flushed the final results into the buckets. Until now only the settled flag
     was raised, so kw_pending() - which is the number the panel prints - kept its
     last non-zero value for ever, and the summary went on reading "1 queued" over
-    a run that had already stopped. The counter is zeroed here instead, and
-    whatever the drain could not reach is kept as kw_scan_left so the panel can
-    still explain it without a live figure.
+    a run that had already stopped. The counter is zeroed here instead.
+
+    v13.86 FIX KW-COUNT-3: AND THE FIGURE IT PUBLISHES IS NOW THE CALLER'S. The
+    old version derived kw_scan_left from len(_kw_done), but the drain that runs
+    immediately before it has already emptied that deque - so the leftover was
+    always 0 and the "still queued" strip was dead code. The caller snapshots the
+    real remainder BEFORE the drain and passes it in; the deque length is only the
+    fallback when no figure is supplied.
 
     Zeroing cannot lose a result: workers decrement with max(0, ...), the done
     deque is untouched, and a later drain still collects every leftover.
@@ -16418,11 +16475,12 @@ def kw_scan_settle(scope=None) -> int:
         _left = len(_d) if _d else 0
     try:
         str_lit.session_state["kw_scan_settled"] = True
-        str_lit.session_state["kw_scan_left"] = int(_left)
+        str_lit.session_state["kw_scan_left"] = int(
+            _left if left_n is None else left_n)
     except Exception:
         pass
     return 0
-# @@END 087.5
+# @@ENDSUB 087.5
 
 def _kw_scan_window() -> int:
     try:
@@ -16642,6 +16700,10 @@ def _kw_scan_pure(combo, cfg, out):
     ins = bool(cfg.get("ins", True))
     results_dir = cfg.get("results_dir") or ""
     skip = cfg.get("skip") or []
+    # v13.86 FIX KW-PROVEN-2: the proven map rides in the job, not in a
+    # session_state read on this worker thread. None means "no map supplied" and
+    # only then is the session consulted.
+    proven = cfg.get("proven")
 
     try:
         email, password = str(combo).split(":", 1)
@@ -16693,7 +16755,7 @@ def _kw_scan_pure(combo, cfg, out):
     try:
         if imap_hosts:
             mail, note = _kw_imap_open(email, password, imap_hosts, proxies,
-                                       trace, ins)
+                                       trace, ins, proven)
         else:
             note = "no IMAP host discovered"
             trace("WARN", "imap", note)
@@ -16701,7 +16763,7 @@ def _kw_scan_pure(combo, cfg, out):
             trace("INFO", "fallback", "IMAP unavailable (%s) -> trying POP3" % note)
             if pop_hosts:
                 mail, note = _kw_pop_open(email, password, pop_hosts, proxies,
-                                          trace, ins)
+                                          trace, ins, proven)
                 proto = "pop"
             else:
                 trace("WARN", "pop", "no POP3 host discovered either")
@@ -16804,6 +16866,29 @@ def _kw_scan_worker(combo, cfg, entry, scope, task_cfg):
             _st = _kw_st(scope)
             _st["inflight"] = max(0, int(_st.get("inflight", 0)) - 1)
 
+def _kw_scan_cfg():
+    """The job config for one scan, built ON THE SCRIPT THREAD.
+
+    v13.86 FIX KW-PROVEN-2: everything the worker needs is copied here, including
+    the proven endpoints, so _kw_scan_pure() never reads session_state from a
+    pool thread - which is fine mid-run and not fine once the run has ended.
+    """
+    scan = _kw_scan_window()
+    return {
+        "words": str_lit.session_state.get("bb_kw_run_words") or "",
+        "mode": str_lit.session_state.get("bb_kw_run_folder") or KW_SCOPE_INBOX,
+        "fields": [str(f).lower() for f in
+                   (str_lit.session_state.get("bb_kw_run_fields")
+                    or list(KW_FIELD_LABELS))],
+        "scan": scan,
+        "body_scan": max(10, min(scan, KW_BODY_SCAN_CAP)),
+        "skip": _kw_skip_words(),
+        "ins": bool(CFG.get("ALLOW_SELF_SIGNED", True)),
+        "use_proxy": bool(use_proxy),
+        "results_dir": user_file("mail_results"),
+        "proven": dict(str_lit.session_state.get("kw_proven") or {}),
+    }
+
 def kw_scan_submit(combo, entry=None):
     if not keyword_hits_wanted():
         return False
@@ -16822,20 +16907,7 @@ def kw_scan_submit(combo, entry=None):
         _kw_trace("WARN", "queue", "%d scan(s) pending - skipped %s"
                   % (pending, str(combo).split(":")[0][:40]))
         return False
-    scan = _kw_scan_window()
-    cfg = {
-        "words": str_lit.session_state.get("bb_kw_run_words") or "",
-        "mode": str_lit.session_state.get("bb_kw_run_folder") or KW_SCOPE_INBOX,
-        "fields": [str(f).lower() for f in
-                   (str_lit.session_state.get("bb_kw_run_fields")
-                    or list(KW_FIELD_LABELS))],
-        "scan": scan,
-        "body_scan": max(10, min(scan, KW_BODY_SCAN_CAP)),
-        "skip": _kw_skip_words(),
-        "ins": bool(CFG.get("ALLOW_SELF_SIGNED", True)),
-        "use_proxy": bool(use_proxy),
-        "results_dir": user_file("mail_results"),
-    }
+    cfg = _kw_scan_cfg()
     _task_cfg = _cfg_snapshot()
     with _kw_lock:
         _kw_st(scope)["inflight"] = int(_kw_st(scope).get("inflight", 0)) + 1
@@ -16866,20 +16938,7 @@ def kw_scan_resubmit(combo, entry=None):
         pending = int(_kw_st(scope).get("inflight", 0))
     if KW_SCAN_QUEUE_MAX and pending >= KW_SCAN_QUEUE_MAX:
         return False
-    scan = _kw_scan_window()
-    cfg = {
-        "words": str_lit.session_state.get("bb_kw_run_words") or "",
-        "mode": str_lit.session_state.get("bb_kw_run_folder") or KW_SCOPE_INBOX,
-        "fields": [str(f).lower() for f in
-                   (str_lit.session_state.get("bb_kw_run_fields")
-                    or list(KW_FIELD_LABELS))],
-        "scan": scan,
-        "body_scan": max(10, min(scan, KW_BODY_SCAN_CAP)),
-        "skip": _kw_skip_words(),
-        "ins": bool(CFG.get("ALLOW_SELF_SIGNED", True)),
-        "use_proxy": bool(use_proxy),
-        "results_dir": user_file("mail_results"),
-    }
+    cfg = _kw_scan_cfg()
     _task_cfg = _cfg_snapshot()
     with _kw_lock:
         _kw_st(scope)["inflight"] = int(_kw_st(scope).get("inflight", 0)) + 1
@@ -17061,7 +17120,7 @@ def kw_drain(wait=0.0):
         except Exception:
             pass
     return moved
-# @@END 087.P2
+# @@ENDSUB 087.P2
 
 # @@SUB 087.P3 CREDENTIALS_SORTER
 # ==========================================================================
@@ -17813,7 +17872,7 @@ def _cs_on_mode_change():
 def _cs_on_pick_change():
     str_lit.session_state["cs_sent"] = False
 
-# @@END 087.P3
+# @@ENDSUB 087.P3
 
 # @@SUB 087.P4 AUDIT_PATCH_V13955
 # v13.95.5 AUDIT PATCH — top-down initialization, worker attribution, and decision consistency.
@@ -19612,7 +19671,7 @@ if _cs_map_on:
                         "domain's own country code decides the group. Website hosting "
                         "location is never treated as a company location.")
 
-# @@END 087.P4
+# @@ENDSUB 087.P4
 
 # @@SUB 087.P5 FILTER_AND_RESULT_CATEGORIES_INSPECTOR
 inspect_options = list(PREFILTER_LABELS) + [label for label, _ in BUCKETS]
@@ -19688,7 +19747,7 @@ if str_lit.checkbox("🔍 Inspect the contents of one category",
         with str_lit.container(height=420):
             str_lit.code("\n".join(_clean_items), language="text")
 
-# @@END 087.P5
+# @@ENDSUB 087.P5
 # ============================================================================
 # @@END 087 INPUT_UI
 
