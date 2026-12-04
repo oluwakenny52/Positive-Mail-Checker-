@@ -15678,6 +15678,10 @@ def _on_kw_trace_gate():
     1624 and re-checking read 1624 again over a log that had moved on. The
     renderer is handed the line list itself, so the repaint is always from the
     current log and never from a stale read.
+
+    v13.86 FIX KW-EXPORT-8: and the repaint carries the BODY too - on when the
+    gate goes on, emptied when it goes off - so the switch is answered at once
+    instead of on the next full page render.
     """
     try:
         _kw_panel_state_save(
@@ -15874,28 +15878,30 @@ def _kw_export_lines():
     leave the display ring populated while the export list is still empty - so
     the ring is the fallback rather than a "0 line(s)" box over a visible log.
 
-    v13.86 FIX KW-EXPORT-6: and the mirror is read here as a self-heal, only when
-    BOTH lists are empty, so a session that missed the load-time restore still
-    opens onto the whole log instead of the 400-line ring.
+    v13.86 FIX KW-EXPORT-6: and the mirror is read here as a self-heal, so a
+    session that missed the load-time restore still opens onto the whole log
+    instead of the 400-line ring.
+
+    v13.86 FIX KW-EXPORT-8: THE MIRROR IS READ BEFORE THE RING, NOT AFTER IT.
+    The old order returned the 400-line ring first and only then looked at the
+    file, so a reload that had restored the ring showed 400 over a mirror
+    holding 1624 - the count disagreed with the save button and the copy block
+    silently dropped the head of the run. The session list still wins when it
+    holds anything, because that is the live run.
     """
     try:
         _full = list(str_lit.session_state.get("kw_trace_full") or [])
     except Exception:
         _full = []
     if not _full:
-        try:
-            _ring_now = list(str_lit.session_state.get("kw_trace") or [])
-        except Exception:
-            _ring_now = []
-        if not _ring_now:
-            _mirror = _kw_trace_full_load()
-            if _mirror:
-                try:
-                    str_lit.session_state["kw_trace_full"] = _mirror
-                    str_lit.session_state["kw_trace"] = _mirror[-KW_TRACE_MAX:]
-                except Exception:
-                    pass
-                _full = _mirror
+        _mirror = _kw_trace_full_load()
+        if _mirror:
+            try:
+                str_lit.session_state["kw_trace_full"] = _mirror
+                str_lit.session_state["kw_trace"] = _mirror[-KW_TRACE_MAX:]
+            except Exception:
+                pass
+            return _mirror
     if _full:
         return _full
     try:
@@ -15905,8 +15911,8 @@ def _kw_export_lines():
 # @@ENDSUB 087.1
 
 # @@SUB 087.2 KW_EXPORT_RENDER
-def _render_kw_export_slot(lines=None):
-    """Draw the save button, the count line and the copy block into their slot.
+def _render_kw_export_slot(lines=None, body=True):
+    """Draw the save button, the count line, the copy block and the log itself.
 
     v13.86 FIX KW-EXPORT-3: these two surfaces used to be drawn once, at their
     position on the page, and never again - so a batch that drained after the
@@ -15920,14 +15926,22 @@ def _render_kw_export_slot(lines=None):
     neither hide it nor invert it. The caller passes the list in, so the count
     and the payload are read once. The download key is per-render
     (kw_trace_dl_<seq>) because kw_drain() draws this slot a second time in the
-    same run - a fixed key raised StreamlitDuplicateElementKey, the raise landed
-    in the swallow-all except after _slot.empty() had already run, and the slot
-    was left blank at "0 line(s) / (no trace yet)".
+    same run - a fixed key raised StreamlitDuplicateElementKey.
 
-    v13.86 FIX KW-EXPORT-7: the slot is taken from THIS user's session first and
-    only then from globals(), and a failed render discards both copies - so a
-    placeholder left behind by a previous rerun or by another session can never
-    be written into twice.
+    v13.86 FIX KW-EXPORT-8: THREE THINGS THAT MADE THIS BOX LIE.
+
+    1. A failed render popped the slot from session AND globals, and every later
+       call returned at the None guard - so one bad frame froze the box at
+       whatever it last said, which is the "0 line(s) / (no trace yet)" that sat
+       over a running log until the page was rendered again. The slot is KEPT
+       now and each widget is guarded on its own, so a bad download button
+       cannot take the count and the copy block down with it.
+    2. The log itself is drawn HERE, into _kw_trace_slot, gated on
+       bb_kw_trace_show - and emptied when the gate is off. The body used to be
+       drawn once at load and then blanked by block 106 at run start with
+       nothing to paint it again, so the gate did nothing while a run was up.
+    3. `body=False` lets the load-time caller skip the body, because that
+       element does not exist yet at that point; the load path draws it itself.
     """
     try:
         _slot = str_lit.session_state.get("_kw_export_slot_obj")
@@ -15946,47 +15960,56 @@ def _render_kw_export_slot(lines=None):
         str_lit.session_state["_kw_export_seq"] = _seq
     except Exception:
         pass
+    _body_el = globals().get("_kw_trace_slot") if body else None
+    try:
+        _show = bool(str_lit.session_state.get("bb_kw_trace_show"))
+    except Exception:
+        _show = False
     try:
         _slot.empty()
         with _slot.container():
-            str_lit.download_button(
-                "⬇️ Save full trace log",
-                data="\n".join(_lines) + ("\n" if _lines else ""),
-                file_name=("keyword_trace_"
-                           f"{datetime.now().strftime('%Y%m%d_%H%M%S')}.txt"),
-                mime="text/plain", width="stretch", key=f"kw_trace_dl_{_seq}",
-                disabled=not _lines,
-                help="Saves the WHOLE scan log, every line of it, newest line "
-                     "last. The block above draws only the newest 400 lines; the "
-                     "file carries all of them. Works while the trace gate is off "
-                     "too.")
+            try:
+                str_lit.download_button(
+                    "⬇️ Save full trace log",
+                    data="\n".join(_lines) + ("\n" if _lines else ""),
+                    file_name=("keyword_trace_"
+                               f"{datetime.now().strftime('%Y%m%d_%H%M%S')}.txt"),
+                    mime="text/plain", width="stretch",
+                    key=f"kw_trace_dl_{_seq}", disabled=not _lines,
+                    help="Saves the WHOLE scan log, every line of it, newest "
+                         "line last. The block below draws only the newest 400 "
+                         "lines; the file carries all of them. Works while the "
+                         "trace gate is off too.")
+            except Exception:
+                pass
             if _lines:
                 str_lit.caption(f"{len(_lines)} line(s) in the full log · newest "
-                                f"{min(len(_lines), KW_TRACE_MAX)} drawn above · "
+                                f"{min(len(_lines), KW_TRACE_MAX)} drawn below · "
                                 f"the save button carries all {len(_lines)}.")
             else:
                 str_lit.caption("0 line(s) in the full log - nothing has been "
                                 "scanned yet.")
-            # The copy surface: a code block carries a copy icon of its own, and
-            # it does not depend on the trace gate, so the log is retrievable
-            # while it is hidden.
             with str_lit.expander(
                     f"📋 Copy the full trace log ({len(_lines)} line(s))",
                     expanded=False):
-                str_lit.caption("Hover the block and use its copy icon, or select "
-                                "it by hand. This is the WHOLE log, not the newest "
-                                "400 lines the block above draws - so a long run "
-                                "copies in full.")
+                str_lit.caption("Hover the block and use its copy icon, or "
+                                "select it by hand. This is the WHOLE log, not "
+                                "the newest 400 lines the block below draws - so "
+                                "a long run copies in full.")
                 str_lit.code("\n".join(_lines) or "(no trace yet)", language="text")
     except Exception:
-        try:
-            str_lit.session_state.pop("_kw_export_slot_obj", None)
-        except Exception:
-            pass
-        try:
-            globals().pop("_kw_export_slot", None)
-        except Exception:
-            pass
+        pass
+    if _body_el is None:
+        return
+    try:
+        if _show:
+            _tail = _lines[-KW_TRACE_MAX:] if _lines else []
+            _body_el.markdown(_kw_trace_html_local(_tail),
+                              unsafe_allow_html=True)
+        else:
+            _body_el.empty()
+    except Exception:
+        pass
 # @@ENDSUB 087.2
 
 # v13.86 FIX KW-MEM-3: THE OWNER GATE USED TO THROW AWAY THIS USER'S OWN
@@ -16263,9 +16286,9 @@ with _kwt2:
 # process, so a dead placeholder could be picked up by the next render. The old
 # object is removed from globals() first, a fresh one is created, published to
 # both globals() and THIS user's session, and the per-run key counter is reset.
-# The renderer prefers the session copy and discards it on the first failure, so
-# a leftover object can never be reused by mistake - and a second user's run
-# cannot paint into the first user's placeholder.
+# The renderer prefers the session copy, so a leftover object can never be
+# reused by mistake - and a second user's run cannot paint into the first
+# user's placeholder.
 try:
     globals().pop("_kw_export_slot", None)
 except Exception:
@@ -16278,7 +16301,12 @@ try:
 except Exception:
     pass
 _kw_full_now = _kw_export_lines()
-_render_kw_export_slot(_kw_full_now)
+# v13.86 FIX KW-EXPORT-8: the body element is created just below this block, so
+# the load call paints only the button, the count and the copy block
+# (body=False) and the tail is refreshed here for the draw that follows - which
+# is what keeps the body on the SAME list as the count after a reload.
+_kw_tail_now = list(_kw_full_now[-KW_TRACE_MAX:])
+_render_kw_export_slot(_kw_full_now, body=False)
 # @@ENDSUB 087.3
 
 _kw_trace_slot = str_lit.empty()
@@ -16447,7 +16475,7 @@ def kw_pending(scope=None) -> int:
     with _kw_lock:
         return int((_KW_ST.get(scope or _kw_scope()) or {}).get("inflight", 0))
 
-def kw_scan_settle(scope=None) -> int:
+def kw_scan_settle(scope=None, left_n=None) -> int:
     """Mark this scope settled and zero its in-flight count. Script thread only.
 
     v13.86 FIX KW-COUNT-2: called by block 106's finally AFTER kw_drain() has
@@ -16459,9 +16487,13 @@ def kw_scan_settle(scope=None) -> int:
     v13.86 FIX KW-COUNT-3: AND THE FIGURE IT PUBLISHES IS NOW THE CALLER'S. The
     old version derived kw_scan_left from len(_kw_done), but the drain that runs
     immediately before it has already emptied that deque - so the leftover was
-    always 0 and the "still queued" strip was dead code. The caller snapshots the
-    real remainder BEFORE the drain and passes it in; the deque length is only the
-    fallback when no figure is supplied.
+    always 0.
+
+    v13.86 FIX KW-COUNT-4: AND `left_n` IS ACTUALLY A PARAMETER. The edit used
+    the name in the body without adding it to the signature, so the write raised
+    NameError, the swallow-all except ate it, and kw_scan_left was never set by
+    this function at all. The deque length stays as the fallback for a caller
+    that passes nothing.
 
     Zeroing cannot lose a result: workers decrement with max(0, ...), the done
     deque is untouched, and a later drain still collects every leftover.
@@ -23272,7 +23304,24 @@ def _kw_hits_html(rows, counts):
         _left_n = 0
     if _settled:
         _pend_n = 0
+    # v13.86 FIX KW-COUNT-4: AND THE WORD FOLLOWS THE SAME FLAG AS THE FIGURE.
+    # `if _pend_n` alone let a counter that had not been zeroed print "1 queued"
+    # under a run the footer had already called finished. Once settled the live
+    # figure is off the line entirely and the footer carries the leftover.
+    _pend_word = "" if _settled else "still scanning"
     out = [
+        "<div style='font-size:13px;margin:0 0 6px 0;opacity:.95'><b>"
+        + str(len(rows)) + "</b> hit message(s) &middot; <b>" + str(_occ)
+        + "</b> occurrence(s) across <b>" + str(len(_kws)) + "</b> keyword(s)"
+        " &middot; <b>" + str(_clear_n) + "</b> scanned clean"
+        + ((" &middot; <b>" + str(_skip_n) + "</b> skipped by list")
+           if _skip_n else "")
+        + ((" &middot; <b style='color:#f59e0b'>" + str(_unsc_n)
+            + "</b> unscanned") if _unsc_n else "")
+        + ((" &middot; <b style='color:#22d3ee'>" + str(_pend_n)
+            + "</b> " + _pend_word) if _pend_n else "")
+        + "</div>"
+    ]
 # @@ENDSUB 105.1
         "<div style='font-size:13px;margin:0 0 6px 0;opacity:.95'><b>"
         + str(len(rows)) + "</b> hit message(s) &middot; <b>" + str(_occ)
@@ -25035,17 +25084,28 @@ if start_engine_btn:
             except Exception:
                 pass
             # v13.86 FIX KW-COUNT-2: the counter is cleared HERE, after the drain
-            # has flushed everything it could reach into the buckets - not when the
-            # last worker returned, and not when the loop ended.
+            # has flushed everything it could reach into the buckets - not when
+            # the last worker returned, and not when the loop ended.
+            # v13.86 FIX KW-COUNT-4: and the pre-drain remainder is handed IN,
+            # because kw_scan_settle() used to reference `left_n` without ever
+            # declaring it - the NameError was swallowed and the figure was
+            # never written by the settle at all.
             try:
-                kw_scan_settle()
+                kw_scan_settle(left_n=_kw_left_snap)
             except Exception:
                 pass
             # D: the pre-drain figure goes back on the session, so block 105's
-            # footer note has something true to explain. Written after the settle,
-            # because kw_scan_settle() zeroes the live count.
+            # footer note has something true to explain. Written after the
+            # settle, because kw_scan_settle() zeroes the live count.
             try:
                 str_lit.session_state["kw_scan_left"] = _kw_left_snap
+            except Exception:
+                pass
+            # v13.86 FIX KW-EXPORT-8: and the mirror is closed with everything
+            # the run wrote, forced, so a refresh right after the run opens onto
+            # the whole log instead of the 400-line ring.
+            try:
+                _kw_trace_full_save(_kw_export_lines(), force=True)
             except Exception:
                 pass
 # @@ENDSUB 106.2
