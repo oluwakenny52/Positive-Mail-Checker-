@@ -23323,19 +23323,6 @@ def _kw_hits_html(rows, counts):
         + "</div>"
     ]
 # @@ENDSUB 105.1
-        "<div style='font-size:13px;margin:0 0 6px 0;opacity:.95'><b>"
-        + str(len(rows)) + "</b> hit message(s) &middot; <b>" + str(_occ)
-        + "</b> occurrence(s) across <b>" + str(len(_kws)) + "</b> keyword(s)"
-        " &middot; <b>" + str(_clear_n) + "</b> scanned clean"
-        + ((" &middot; <b>" + str(_skip_n) + "</b> skipped by list")
-           if _skip_n else "")
-        + ((" &middot; <b style='color:#f59e0b'>" + str(_unsc_n)
-            + "</b> unscanned") if _unsc_n else "")
-        + ((" &middot; <b style='color:#22d3ee'>" + str(_pend_n)
-            + "</b> " + ("queued" if _settled else "still scanning"))
-           if _pend_n else "")
-        + "</div>"
-    ]
     if _unsc_n:
         try:
             _ul = list(str_lit.session_state.get("kw_unscanned") or [])
