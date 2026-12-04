@@ -754,7 +754,9 @@ READ_FLOOR_DEFAULT = 15.0
 ATTEMPT_TIMEOUT_NORMAL = 15
 ATTEMPT_TIMEOUT_FAST = 10
 ATTEMPT_TIMEOUT_DEEP = 20
-DEADLINE_NORMAL = 150.0
+# v13.86 FIX KW-NOCAP-4: no folder cap means long folder trees; 150s cut a
+# 27-folder account mid-scan and still called it clean.
+DEADLINE_NORMAL = 600.0
 DEADLINE_FAST = 60.0
 DEADLINE_DEEP = 240.0
 WORKERS_NORMAL = 12
@@ -1178,14 +1180,16 @@ def render_proxy_audit():
 
 # @@BLOCK 017 POOL_FILTER_CONSTANTS deps=-
 MAX_ROTATIONS_DEFAULT = 2
-CHECK_PASS2_DEFAULT = False
+# v13.86 FIX PASS2-1: the retry pass over network-failed hosts is the default.
+CHECK_PASS2_DEFAULT = True
 DEDUPE_PROXIES_DEFAULT = True
 PROBE_STRICT_DEFAULT = True
 # FIX SCORE-1: compute_real_score() subtracts 5 per fail on top of a decaying
 # base, so 0-success/4-fail lands on 8 - a fresh node was being filtered out of
-# the pool after four bad attempts. 5 matches the "< 5" test the Clean Dead /
-# Low-Score button already uses.
-MIN_PROXY_SCORE_DEFAULT = 5
+# the pool after four bad attempts.
+# v13.86 FIX POOL-1: at 5, a pool of one node was filtered to zero and every
+# dial went direct with nothing to route around a dead host.
+MIN_PROXY_SCORE_DEFAULT = 1
 BLACKLIST_CF_DEFAULT = 15
 CIRCUIT_BREAKER_SECONDS = 30.0
 # v13.58: there is NO per-IP line cap any more. The provider meters SUB-USERS and
@@ -1242,6 +1246,7 @@ SETTING_DEFAULTS = {
     "ui_mode": "Normal Mode",
     "ui_protocols": list(PROTOCOL_SELECTION_DEFAULT),
     "ui_workers": WORKERS_NORMAL,
+    # v13.86 FIX KW-NOCAP-4: follows DEADLINE_NORMAL (600).
     "ui_deadline": int(DEADLINE_NORMAL),
     "ui_timeout": ATTEMPT_TIMEOUT_NORMAL,
     # v13.71: 0 MEANS ALL, and 0 is the default. 5000 silently cut every list
@@ -1249,10 +1254,14 @@ SETTING_DEFAULTS = {
     "ui_max_acc": 0,
     "ui_blacklist_cf": BLACKLIST_CF_DEFAULT,
     "ui_dynamic_scaling": True,
-    "ui_max_hosts": 3,
+    # v13.86 FIX KW-NOCAP-3: 0 = ALL HOSTS. At 3 the ladder was cut before the
+    # working host was reached; out-mail.net and efremails.com both died with
+    # answering hosts still on the list.
+    "ui_max_hosts": 0,
     "ui_alt_user": True,
     "ui_confirm_wrong": True,
     "ui_smtp_precheck": False,
+    # v13.86 FIX POOL-1: follows MIN_PROXY_SCORE_DEFAULT (1).
     "ui_min_proxy_score": MIN_PROXY_SCORE_DEFAULT,
     "ui_probe_precheck_timeout": PROXY_PRECHECK_TIMEOUT_DEFAULT,
     "ui_probe_timeout": int(PROBE_TIMEOUT_DEFAULT),
@@ -1273,6 +1282,7 @@ SETTING_DEFAULTS = {
     "ui_direct_first": True,
     "ui_same_host_retries": SAME_HOST_RETRIES_DEFAULT,
     "ui_max_rot": MAX_ROTATIONS_DEFAULT,
+    # v13.86 FIX PASS2-1: follows CHECK_PASS2_DEFAULT (True).
     "ui_pass2": CHECK_PASS2_DEFAULT,
     "ui_random_rot": True,
     "ui_geo_call": False,
@@ -1281,8 +1291,7 @@ SETTING_DEFAULTS = {
     # v13.86 FIX MODE-1: THE UI VALUE IS THE EXPLICIT NAME NOW.
     # The three modes are proxy_fallback / direct_only / proxy_only, and the
     # fourth (sticky) is kept because it is a real behaviour, not a synonym.
-    # build_cfg() maps every one of them onto the internal word the engine has
-    # always read, so no consumer below learns a new spelling. The default is
+    # build_cfg() maps every one of them. The default is
     # proxy_fallback - the identical behaviour the old "fallback" default had.
     "ui_proxy_mode": "proxy_fallback",
     "chk_use_proxy": True,
@@ -1301,6 +1310,11 @@ SETTING_DEFAULTS = {
     # in block 105, which runs long after this block, so block 105 seeds it.
     "bb_batch_on": False,
     "bb_batch_size": 0,
+    # v13.86 FIX KW-FIELDS-1: the field set was the one setting Reset Defaults
+    # could not restore, so a dropped Body stayed dropped forever. Literal, not
+    # KW_FIELD_LABELS - block 019 runs before that constant exists. The panel
+    # filters the value back through KW_FIELD_LABELS, so a stale entry is safe.
+    "bb_kw_run_fields": ["Subject", "From", "To", "Body"],
 }
 
 
@@ -4596,12 +4610,12 @@ _SETTING_KINDS = {
     "ui_mode": ("choice", 0, 0, ("Normal Mode", "Fast Mode", "Deep / Aggressive Mode")),
     "ui_protocols": ("subset", 0, 0, tuple(PROTOCOL_OPTIONS)),
     "ui_workers": ("int", 1, 100, None),
-    "ui_deadline": ("int", 10, 400, None),
+    "ui_deadline": ("int", 10, 900, None),
     "ui_timeout": ("int", 3, 60, None),
     "ui_max_acc": ("int", 0, 5000, None),
     "ui_blacklist_cf": ("int", 3, 100, None),
     "ui_dynamic_scaling": ("bool", 0, 0, None),
-    "ui_max_hosts": ("int", 1, 8, None),
+    "ui_max_hosts": ("int", 0, 8, None),
     "ui_alt_user": ("bool", 0, 0, None),
     "ui_confirm_wrong": ("bool", 0, 0, None),
     "ui_smtp_precheck": ("bool", 0, 0, None),
@@ -4670,7 +4684,7 @@ _SETTING_KINDS.update({
     "bb_kw_run_on": ("bool", 0, 0, None),
     "bb_kw_run_words": ("text", 0, 0, None),
     "bb_kw_run_folder": ("text", 0, 0, None),
-    "bb_kw_run_fields": ("text", 0, 0, None),
+    "bb_kw_run_fields": ("subset", 0, 0, ("Subject", "From", "To", "Body")),
     "bb_kw_run_scope": ("text", 0, 0, None),
     "bb_kw_run_limit": ("int", 0, 5000, None),
     "bb_kw_panel_show": ("bool", 0, 0, None),
@@ -4968,7 +4982,7 @@ if checker_mode == "Fast Mode":
     engine_config = CheckerConfig(mode_name="Fast", fast_mode=True,
                                   connect_timeout=5.0, failure_cooldown=60.0)
     workers = str_lit.sidebar.slider("Workers Start", 1, 100, step=1, key="ui_workers")
-    deadline = str_lit.sidebar.slider("Deadline (Seconds)", 10, 300, step=5,
+    deadline = str_lit.sidebar.slider("Deadline (Seconds)", 10, 900, step=5,
                                       key="ui_deadline")
     timeout = str_lit.sidebar.slider("Timeout", 3, 40, step=1, key="ui_timeout")
     default_hosts = 2
@@ -4976,7 +4990,7 @@ elif checker_mode == "Deep / Aggressive Mode":
     engine_config = CheckerConfig(mode_name="Deep", fast_mode=False,
                                   connect_timeout=12.0, failure_cooldown=20.0)
     workers = str_lit.sidebar.slider("Workers Start", 1, 50, step=1, key="ui_workers")
-    deadline = str_lit.sidebar.slider("Deadline (Seconds)", 15, 400, step=5,
+    deadline = str_lit.sidebar.slider("Deadline (Seconds)", 15, 900, step=5,
                                       key="ui_deadline")
     timeout = str_lit.sidebar.slider("Timeout", 5, 60, step=1, key="ui_timeout")
     default_hosts = 4
@@ -4985,7 +4999,7 @@ else:
                                   connect_timeout=8.0,
                                   failure_cooldown=FAILURE_COOLDOWN_DEFAULT)
     workers = str_lit.sidebar.slider("Workers Start", 1, 100, step=1, key="ui_workers")
-    deadline = str_lit.sidebar.slider("Deadline (Seconds)", 10, 300, step=5,
+    deadline = str_lit.sidebar.slider("Deadline (Seconds)", 10, 900, step=5,
                                       key="ui_deadline")
     timeout = str_lit.sidebar.slider("Timeout", 3, 40, step=1, key="ui_timeout")
     default_hosts = 3
