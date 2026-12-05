@@ -23858,62 +23858,11 @@ def render_kw_panel():
     gate off nothing is drawn at all; with it on, EVERY row is drawn inside the
     scroller, so the panel can no longer look finished at sixty hits.
 
-    v13.86 FIX KW-PANEL-3: THREE STATES, MUTUALLY EXCLUSIVE.
-
-        counts or rows or unscanned -> summary, unscanned strip, table, rows
-        trace only                  -> an explicit "Scanning" line, then the trace
-        nothing at all              -> the empty caption
-
-    The trace is now only ever the LAST thing and never the only thing.
-
-    v13.86 FIX KW-PANEL-4: THE TRACE HAS ITS OWN GATE. bb_kw_trace_show hides
-    only the log - the hits stay exactly where they are. It is drawn as an HTML
-    block with an explicit colour and full opacity instead of st.code, so it does
-    not read as a disabled grey box while a run is working.
-
-    v13.86 FIX KW-PANEL-6: one html block per group, built by concatenation. See
-    the block comment above for the % / ";" crash this ends.
-
-    v13.86 FIX KW-UNSCANNED-2: an unscanned count alone puts the panel in the
-    summary state, so a run that opened nothing still shows the strip instead of
-    a "no scan yet" caption.
-
-    v13.86 FIX KW-LIVE-1: the panel restores itself after a reload and mirrors
-    itself to disk. Restore runs first, save runs last, so an empty session can
-    never overwrite a good mirror before it has been read.
-
-    v13.86 FIX KW-LIVE-3: the restore is attempted ONCE per fresh session, marked
-    by `_kw_painted`. It is not gated on the panel being empty any more, because
-    block 087's load-time rehydrate fills the rows first and used to hide the
-    counts, the strip and the trace behind that gate.
-
-    v13.86 FIX KW-LIVE-4: the restore now also puts the detail rows back, so the
-    reloaded panel renders From, To and the snippet again instead of three
-    "(not captured by the run path)" cells. The save happens after the repaint,
-    so what is mirrored is always the rows that were just drawn.
-
-    v13.86 FIX KW-SCAN-TAIL-1: a panel holding ONLY still-running scans now counts
-    as content, so it is drawn rather than falling through to the empty caption.
-
-    v13.86 FIX KW-PANEL-10: THE RE-SCAN BUTTON IS PAINTED HERE, and only while
-    something is unscanned. This function is called by block 106 after every
-    drain, so the button exists during the run instead of appearing on the next
-    load. It paints into its own slot and never into the hits.
-
-    v13.86 FIX KW-BTNKEY-1: AND IT IS PAINTED ONCE PER SURFACE PER RUN, WITH A
-    FIXED KEY. Called at module level and again after every drain, this function
-    used to build the button on every call and every build minted a new auto-id -
-    which is the fatal StreamlitDuplicateElementId at the button line. The slot
-    name is the dedupe token, the key is fixed per slot, and a slot is written
-    once, so the container holds exactly one button however often the panel
-    repaints.
-
-    v13.86 FIX KW-RESCAN-2: AND A LIVE RE-SCAN IS THE ONE EXCEPTION TO THAT GUARD.
-    While the poll loop below is running it repaints every half second, so the
-    button has to be rewritten to show the shrinking count - and it is safe to,
-    because it is the SAME slot under the SAME fixed key, which overwrites the
-    element instead of minting a second id. It is disabled while live so a second
-    press cannot stack a second batch on top of the first.
+    v13.86 FIX KW-FILTER-1: ACCOUNT + KEYWORD FILTERS. Two multiselects sit above
+    the hit list so the operator can inspect one account, one keyword, any mix,
+    or everything. Empty selection = ALL (no silent empty panel). Filters only
+    change what is drawn; they do not delete hits, change the ZIP, or change
+    kw_hits_results on disk.
     """
     if not str_lit.session_state.get("bb_kw_panel_show"):
         return
@@ -23938,9 +23887,6 @@ def render_kw_panel():
     except Exception:
         counts, trace, rows, unsc_n = {}, [], [], 0
     if not str_lit.session_state.get("_kw_painted"):
-        # Fresh session: the mirror first, field by field, then this user's newest
-        # bucket file. Both are once-per-session and cleared-aware. The marker is
-        # set either way, so a rerun never reads them again.
         if _kw_live_state_restore() or _kw_rehydrate_here():
             try:
                 counts = dict(str_lit.session_state.get("kw_counts") or {})
@@ -23966,11 +23912,92 @@ def render_kw_panel():
                            "unscanned, never as a zero.")
         return
 
-    if counts or rows or unsc_n or pend_n:
-        row_target.markdown(_kw_hits_html(rows, counts), unsafe_allow_html=True)
-    else:
-        row_target.markdown("**Scanning** - no hit row yet. The trace below is the "
-                            "scan's own log, not a hit list.")
+    # ---- v13.86 FIX KW-FILTER-1: build filter option lists from the live rows ----
+    _acct_opts = sorted({str(r.get("email") or "").strip()
+                         for r in rows if str(r.get("email") or "").strip()})
+    _kw_opts = sorted({str(k).strip()
+                       for k in (counts or {}).keys() if str(k).strip()}
+                      | {str(k).strip()
+                         for r in rows
+                         for k in (r.get("counts") or {}).keys()
+                         if str(k).strip()})
+    # Seed once so a first paint does not fight Streamlit with value= + key=.
+    if "kw_filter_accounts" not in str_lit.session_state:
+        str_lit.session_state["kw_filter_accounts"] = list(_acct_opts)
+    if "kw_filter_keywords" not in str_lit.session_state:
+        str_lit.session_state["kw_filter_keywords"] = list(_kw_opts)
+    # Drop stale selections that are no longer in the option lists (new run).
+    _sel_a = [a for a in (str_lit.session_state.get("kw_filter_accounts") or [])
+              if a in _acct_opts]
+    _sel_k = [k for k in (str_lit.session_state.get("kw_filter_keywords") or [])
+              if k in _kw_opts]
+    # If everything was stale (new keyword set), reset to ALL for that axis.
+    if _acct_opts and not _sel_a:
+        _sel_a = list(_acct_opts)
+    if _kw_opts and not _sel_k:
+        _sel_k = list(_kw_opts)
+    str_lit.session_state["kw_filter_accounts"] = _sel_a
+    str_lit.session_state["kw_filter_keywords"] = _sel_k
+
+    with row_target:
+        _fc1, _fc2 = str_lit.columns(2)
+        with _fc1:
+            str_lit.multiselect(
+                "Accounts to show",
+                options=_acct_opts,
+                key="kw_filter_accounts",
+                help="Empty = show every account that has hits. Pick one or more "
+                     "to inspect only those mailboxes.",
+            )
+        with _fc2:
+            str_lit.multiselect(
+                "Keywords to show",
+                options=_kw_opts,
+                key="kw_filter_keywords",
+                help="Empty = show every keyword. Pick Facebook only, Walmart only, "
+                     "or any mix. Works together with the account filter.",
+            )
+        _sel_a = list(str_lit.session_state.get("kw_filter_accounts") or [])
+        _sel_k = list(str_lit.session_state.get("kw_filter_keywords") or [])
+        # Empty selection = ALL (never a silent blank panel).
+        if not _sel_a:
+            _sel_a = list(_acct_opts)
+        if not _sel_k:
+            _sel_k = list(_kw_opts)
+        _sel_a_set = set(_sel_a)
+        _sel_k_set = set(_sel_k)
+
+        _frows = []
+        for _r in rows:
+            if _acct_opts and str(_r.get("email") or "").strip() not in _sel_a_set:
+                continue
+            _rc = dict(_r.get("counts") or {})
+            if _kw_opts:
+                _rc = {k: v for k, v in _rc.items() if str(k) in _sel_k_set}
+                if not _rc:
+                    continue
+            _nr = dict(_r)
+            _nr["counts"] = _rc
+            _nr["total"] = sum(int(v or 0) for v in _rc.values())
+            _frows.append(_nr)
+        _fcounts = {}
+        for _r in _frows:
+            for _k, _v in (_r.get("counts") or {}).items():
+                _fcounts[_k] = int(_fcounts.get(_k, 0)) + int(_v or 0)
+        if not _fcounts and counts and not _kw_opts:
+            _fcounts = dict(counts)
+
+        if counts or rows or unsc_n or pend_n:
+            str_lit.markdown(_kw_hits_html(_frows, _fcounts or counts),
+                             unsafe_allow_html=True)
+            if rows and not _frows:
+                str_lit.caption(
+                    "No rows match the current account/keyword filters. "
+                    "Clear a filter or select All to see every hit again.")
+        else:
+            str_lit.markdown(
+                "**Scanning** - no hit row yet. The trace below is the "
+                "scan's own log, not a hit list.")
 
     # KW-BTNKEY-1: one button per surface per run, fixed key per surface.
     # KW-RESCAN-2: repainted while a re-scan is live, and disabled then.
