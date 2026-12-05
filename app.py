@@ -23846,12 +23846,10 @@ def _kw_rescan_unscanned():
 def render_kw_panel():
     """The live hit panel. Cheap, module level, repainted by block 106.
 
-    v13.86 FIX KW-FILTER-2: NEVER WRITE widget-bound session_state after the
-    multiselect exists. render_kw_panel() is called many times in one run;
-    assigning kw_filter_accounts after the first paint raised
-    StreamlitWidgetAlreadyInstantiatedError. Seed only when the key is missing;
-    Select all / Clear only in on_click; filter widgets paint once per run via
-    _KW_FILTER_PAINTED; every later call only refreshes the HTML results.
+    v13.86 FIX KW-FILTER-3: results use row_target.markdown (REPLACE, do not
+    append). Filter widgets paint once per run into the same container. Never
+    write or display _KW_FILTER_PAINTED. Never assign widget-bound session_state
+    keys except on first seed and in on_click callbacks.
     """
     if not str_lit.session_state.get("bb_kw_panel_show"):
         return
@@ -23910,7 +23908,7 @@ def render_kw_panel():
                          for k in (r.get("counts") or {}).keys()
                          if str(k).strip()})
 
-    # Seed ONLY when missing — never overwrite a live widget key.
+    # Seed only when missing — never overwrite after the multiselect exists.
     if "kw_filter_accounts" not in str_lit.session_state:
         str_lit.session_state["kw_filter_accounts"] = list(_acct_opts)
     if "kw_filter_keywords" not in str_lit.session_state:
@@ -23928,23 +23926,16 @@ def render_kw_panel():
     def _kw_clr_keywords():
         str_lit.session_state["kw_filter_keywords"] = []
 
-    # Widgets once per run (same pattern as rescan button). Results HTML every call.
-    global _KW_FILTER_PAINTED
-    try:
-        _KW_FILTER_PAINTED
-    except NameError:
-        _KW_FILTER_PAINTED = set()
-
-    with row_target:
-        if "filters" not in _KW_FILTER_PAINTED:
-            _KW_FILTER_PAINTED.add("filters")
-            str_lit.markdown(
-                "<div style='font-size:12px;opacity:.8;margin:0 0 8px 0'>"
-                "Choose accounts and keywords. Results show only messages that match "
-                "<b>both</b> selections. Clear a filter to treat that side as ALL."
-                "</div>",
-                unsafe_allow_html=True,
-            )
+    # Filter controls once per run. Do not display _KW_FILTER_PAINTED.
+    if "filters" not in _KW_FILTER_PAINTED:
+        _KW_FILTER_PAINTED.add("filters")
+        _fc = globals().get("_kw_filter_slot")
+        if _fc is None:
+            _fc = row_target
+        with _fc:
+            str_lit.caption(
+                "Filter hits by account and keyword. Empty selection = show all. "
+                "Both filters apply together.")
             _b1, _b2, _b3, _b4 = str_lit.columns(4)
             with _b1:
                 str_lit.button("Select all accounts", key="kw_btn_acct_all",
@@ -23961,88 +23952,84 @@ def render_kw_panel():
             _c1, _c2 = str_lit.columns(2)
             with _c1:
                 str_lit.multiselect(
-                    "1. Select email accounts",
+                    "Accounts to show",
                     options=_acct_opts,
                     key="kw_filter_accounts",
-                    help="Pick one account, several, or all. Empty = all accounts.",
+                    help="Empty = all accounts with hits.",
                 )
             with _c2:
                 str_lit.multiselect(
-                    "2. Select keywords",
+                    "Keywords to show",
                     options=_kw_opts,
                     key="kw_filter_keywords",
-                    help="Facebook only, Walmart only, any mix, or all. Empty = all.",
+                    help="Empty = all keywords.",
                 )
 
-        # Read only — never assign back into widget keys here.
-        _sel_a = [a for a in (str_lit.session_state.get("kw_filter_accounts") or [])
-                  if (not _acct_opts) or a in _acct_opts]
-        _sel_k = [k for k in (str_lit.session_state.get("kw_filter_keywords") or [])
-                  if (not _kw_opts) or k in _kw_opts]
-        if not _sel_a:
-            _sel_a = list(_acct_opts)
-        if not _sel_k:
-            _sel_k = list(_kw_opts)
-        _sel_a_set = set(_sel_a)
-        _sel_k_set = set(_sel_k)
+    # Read only — never assign widget keys here.
+    _sel_a = [a for a in (str_lit.session_state.get("kw_filter_accounts") or [])
+              if (not _acct_opts) or a in _acct_opts]
+    _sel_k = [k for k in (str_lit.session_state.get("kw_filter_keywords") or [])
+              if (not _kw_opts) or k in _kw_opts]
+    if not _sel_a:
+        _sel_a = list(_acct_opts)
+    if not _sel_k:
+        _sel_k = list(_kw_opts)
+    _sel_a_set = set(_sel_a)
+    _sel_k_set = set(_sel_k)
 
-        _frows = []
-        for _r in rows:
-            if _acct_opts and str(_r.get("email") or "").strip() not in _sel_a_set:
+    _frows = []
+    for _r in rows:
+        if _acct_opts and str(_r.get("email") or "").strip() not in _sel_a_set:
+            continue
+        _rc = dict(_r.get("counts") or {})
+        if _kw_opts:
+            _rc = {k: v for k, v in _rc.items() if str(k) in _sel_k_set}
+            if not _rc:
                 continue
-            _rc = dict(_r.get("counts") or {})
-            if _kw_opts:
-                _rc = {k: v for k, v in _rc.items() if str(k) in _sel_k_set}
-                if not _rc:
-                    continue
-            _nr = dict(_r)
-            _nr["counts"] = _rc
-            _nr["total"] = sum(int(v or 0) for v in _rc.values())
-            _frows.append(_nr)
+        _nr = dict(_r)
+        _nr["counts"] = _rc
+        _nr["total"] = sum(int(v or 0) for v in _rc.values())
+        _frows.append(_nr)
 
-        _fcounts = {}
-        for _r in _frows:
-            for _k, _v in (_r.get("counts") or {}).items():
-                _fcounts[_k] = int(_fcounts.get(_k, 0)) + int(_v or 0)
-        if not _fcounts and counts and not _kw_opts:
-            _fcounts = dict(counts)
+    _fcounts = {}
+    for _r in _frows:
+        for _k, _v in (_r.get("counts") or {}).items():
+            _fcounts[_k] = int(_fcounts.get(_k, 0)) + int(_v or 0)
+    if not _fcounts and counts and not _kw_opts:
+        _fcounts = dict(counts)
 
-        _occ = (sum(int(v or 0) for v in _fcounts.values())
-                or sum(int(r.get("total") or 0) for r in _frows))
+    _occ = (sum(int(v or 0) for v in _fcounts.values())
+            or sum(int(r.get("total") or 0) for r in _frows))
 
-        str_lit.markdown(
-            "<div style='display:flex;gap:10px;margin:10px 0 12px 0;flex-wrap:wrap'>"
+    # REPLACE one HTML block — do not open `with row_target` and append.
+    if counts or rows or unsc_n or pend_n:
+        _html = (
+            "<div style='display:flex;gap:10px;margin:6px 0 10px 0;flex-wrap:wrap'>"
             "<div style='flex:1;min-width:120px;background:rgba(139,92,246,.12);"
-            "border:1px solid rgba(139,92,246,.35);border-radius:12px;padding:14px 16px'>"
-            "<div style='font-size:28px;font-weight:800;line-height:1'>"
+            "border:1px solid rgba(139,92,246,.35);border-radius:12px;padding:12px 14px'>"
+            "<div style='font-size:26px;font-weight:800;line-height:1'>"
             + str(len(_frows)) + "</div>"
             "<div style='font-size:12px;opacity:.75;margin-top:4px'>Messages displayed</div>"
             "</div>"
             "<div style='flex:1;min-width:120px;background:rgba(34,211,238,.10);"
-            "border:1px solid rgba(34,211,238,.35);border-radius:12px;padding:14px 16px'>"
-            "<div style='font-size:28px;font-weight:800;line-height:1'>"
+            "border:1px solid rgba(34,211,238,.35);border-radius:12px;padding:12px 14px'>"
+            "<div style='font-size:26px;font-weight:800;line-height:1'>"
             + str(_occ) + "</div>"
             "<div style='font-size:12px;opacity:.75;margin-top:4px'>Occurrences displayed</div>"
-            "</div>"
-            "</div>"
-            "<div style='font-size:13px;font-weight:700;margin:4px 0 6px 0'>"
-            "3. Filtered email results</div>"
-            "<div style='font-size:12px;opacity:.75;margin:0 0 8px 0'>"
-            "Only messages matching <b>both</b> account and keyword selection.</div>",
-            unsafe_allow_html=True,
+            "</div></div>"
+            + _kw_hits_html(_frows, _fcounts or counts)
         )
-
-        if counts or rows or unsc_n or pend_n:
-            str_lit.markdown(_kw_hits_html(_frows, _fcounts or counts),
-                             unsafe_allow_html=True)
-            if rows and not _frows:
-                str_lit.caption(
-                    "No rows match the current filters. Use Select all, or clear "
-                    "a filter to see every hit again.")
-        else:
-            str_lit.markdown(
-                "**Scanning** - no hit row yet. The trace below is the "
-                "scan's own log, not a hit list.")
+        if rows and not _frows:
+            _html += (
+                "<div style='font-size:12px;opacity:.8;margin-top:6px'>"
+                "No rows match the current filters. Use Select all, or clear a "
+                "filter to see every hit again.</div>"
+            )
+        row_target.markdown(_html, unsafe_allow_html=True)
+    else:
+        row_target.markdown(
+            "**Scanning** - no hit row yet. The trace below is the "
+            "scan's own log, not a hit list.")
 
     if unsc_n and btn_target is not None:
         _btn_slot = "rescan" if _kw_panel.get("rescan") is not None else "live"
@@ -24056,8 +24043,7 @@ def render_kw_panel():
                      else "kw_btn_rescan_live"),
                 disabled=_rescan_live,
                 on_click=_kw_rescan_unscanned,
-                help="Re-queues exactly the accounts that could not be opened, for the "
-                     "scan only. No re-check and no new verdict.")
+                help="Re-queues accounts that could not be opened (scan only).")
 
     if not str_lit.session_state.get("bb_kw_trace_show", True):
         return
