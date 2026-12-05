@@ -1385,7 +1385,7 @@ def default_cfg() -> dict:
         "TRY_STARTTLS": True,
         "TRY_ALT_USERNAME": True,
         "CONFIRM_WRONG_ACROSS_HOSTS": True,
-        "MAX_HOSTS_PER_DOMAIN": 3,
+        "MAX_HOSTS_PER_DOMAIN": 0,
         "PROXY_TEST_FLIGHT": True,
         "SKIP_STRICT_APP_PROVIDERS": False,
         "DEBUG": True,
@@ -6803,7 +6803,7 @@ CFG = str_lit.session_state.applied_cfg
 for _k, _v in (
     ("ALLOW_SELF_SIGNED", True), ("TLS_STRICT", False), ("TRY_STARTTLS", True),
     ("TRY_ALT_USERNAME", True), ("CONFIRM_WRONG_ACROSS_HOSTS", True),
-    ("MAX_HOSTS_PER_DOMAIN", 3), ("TIMEOUT", ATTEMPT_TIMEOUT_NORMAL),
+    ("MAX_HOSTS_PER_DOMAIN", 0), ("TIMEOUT", ATTEMPT_TIMEOUT_NORMAL),
     ("ACCOUNT_DEADLINE", DEADLINE_NORMAL), ("PROXY_CONNECT_TIMEOUT", 8.0),
     ("FAILURE_COOLDOWN", FAILURE_COOLDOWN_DEFAULT),
     ("FAST_MODE", False), ("BLACKLIST_CF", BLACKLIST_CF_DEFAULT), ("DEBUG", False),
@@ -21056,7 +21056,15 @@ def _check_account_core(email, password, conf, domain, proxy_pool, thread_state,
         prefer_insecure = bool(CFG.get("ALLOW_SELF_SIGNED", True))
         try_starttls = bool(CFG.get("TRY_STARTTLS", True))
         try_alt_user = bool(CFG.get("TRY_ALT_USERNAME", True))
-        max_hosts = max(1, int(CFG.get("MAX_HOSTS_PER_DOMAIN", 3)))
+        # v13.86 FIX KW-NOCAP-5: 0 = ALL. max(1, ...) turned the slider's
+        # "0 = all" into 1 before expansion, so every run kept a single IMAP
+        # host. 0 must reach _imap_cap unchanged.
+        try:
+            max_hosts = int(CFG.get("MAX_HOSTS_PER_DOMAIN", 0))
+        except Exception:
+            max_hosts = 0
+        if max_hosts < 0:
+            max_hosts = 0
         configured_to = max(4.0, float(CFG.get("TIMEOUT", ATTEMPT_TIMEOUT_NORMAL)))
         same_host_retries = max(0, int(CFG.get("SAME_HOST_RETRIES", SAME_HOST_RETRIES_DEFAULT)))
 
