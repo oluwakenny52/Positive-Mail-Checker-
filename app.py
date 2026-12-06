@@ -22921,16 +22921,30 @@ if _AI is not None:
 #      (created in block 087), an element nothing else ever writes to.
 #   3. THE OPTIONS CAME ONLY FROM HIT ROWS. Before the first hit both lists were
 #      empty, so even a painted multiselect offered nothing. _kw_filter_options()
-#      builds the real universe instead: the accounts are the queue in
-#      clean_lines, the valids already scanned and the accounts on the rows; the
-#      keywords are the words configured in bb_kw_run_words plus every keyword the
-#      counts and the rows carry. Both are de-duplicated, sorted and bounded.
-# The selections are also PRUNED before the widgets exist, because Streamlit
-# raises "Every Multiselect default value must exist in options" the moment a
-# session value is no longer in the list - which is what a new run does to every
-# old pick. Empty selection still means "show all", and the per-run
-# _KW_FILTER_PAINTED marker keeps the widgets to one construction per script run,
-# so a repaint can never raise StreamlitDuplicateElementId.
+#      builds the real universe instead. (Superseded by KW-FILTER-4 below, which
+#      narrows that universe again - see there.)
+#
+# v13.86 FIX KW-FILTER-4: THE LISTS ARE WHAT HIT, NOT WHAT IS QUEUED.
+# KW-FILTER-3 offered the whole of clean_lines, so a 132-line paste produced
+# "Select email accounts (132 offered)" before the engine had read a single
+# mailbox - 129 of those accounts had no hit and could only ever produce an empty
+# panel. Both lists now come from the hits themselves:
+#   * the ACCOUNTS are the accounts that actually produced a hit row, so the list
+#     is the accounts you can inspect, and picking one or several narrows the
+#     panel to exactly those;
+#   * the KEYWORDS are the words that actually hit, taken from the count table and
+#     from the rows, so you can narrow to one word or a few.
+# The whole block also stays HIDDEN until there is at least one row, so before a
+# run you get the "no keyword scan yet" line rather than two empty selectors.
+#
+# v13.86 FIX KW-FILTER-5: AND THE RUN-START RESET NO LONGER CRASHES THE PAGE.
+# Streamlit 1.66 raises StreamlitWidgetAlreadyInstantiatedError for an assignment
+# to a widget-bound key AFTER that widget has been built in the same script run,
+# and the run-start block wrote kw_filter_accounts / kw_filter_keywords - which
+# the module-level first paint had already built. Both lines are gone: they were
+# redundant, because the prune in the renderer drops any pick that is no longer
+# offered, which is exactly what a new run's row set does to the old picks. The
+# two repaint stamps are NOT widget keys, so those two resets stay.
 _kw_panel = {"head": None, "trace": None, "rescan": None}
 # KW-BTNKEY-1: which surfaces have already been given their Re-scan button this
 # run. Module level, so it resets with every script run - which is exactly the
@@ -23974,47 +23988,23 @@ def _kw_rescan_unscanned():
 def _kw_filter_options(rows):
     """The accounts and keywords the selectors may offer. Never raises.
 
-    v13.86 FIX KW-FILTER-3: THE OPTIONS USED TO COME FROM THE HIT ROWS ALONE, so
-    before the first hit both lists were empty and even a painted multiselect
-    offered nothing - and a keyword that had simply not hit yet could not be
-    picked at all. The universe is the run's own inputs instead:
+    v13.86 FIX KW-FILTER-4: BOTH LISTS COME FROM THE HITS, NOT FROM THE QUEUE.
+    KW-FILTER-3 offered clean_lines, so a 132-line paste produced "132 offered"
+    before the engine had read a mailbox - 129 of them could only ever produce an
+    empty panel. The selectors are for reading hits, so they offer exactly what
+    can be read:
 
-      accounts  the queue in clean_lines (what the run draws from), the valids
-                already scanned, and every account on a row
-      keywords  the words configured in bb_kw_run_words, plus every keyword the
-                count table and the rows carry
+      accounts  every account that produced a hit row
+      keywords  every keyword the count table and the rows carry
 
-    De-duplicated, sorted and bounded, so a 5000-account paste still gives a
-    usable list. Hits that fall outside the cap are still on the panel - the cap
-    only limits what the selector can offer.
+    De-duplicated, sorted, bounded. A run that produced no hits offers nothing,
+    and the block is not drawn at all in that case.
     """
     _a, _k = [], []
-    try:
-        for _ln in (globals().get("clean_lines") or []):
-            _em = str(_ln).split(":", 1)[0].strip()
-            if _em and "@" in _em:
-                _a.append(_em)
-    except Exception:
-        pass
-    try:
-        for _ln in (str_lit.session_state.get("valid_results") or []):
-            _em = str(_ln).split(":", 1)[0].strip()
-            if _em and "@" in _em:
-                _a.append(_em)
-    except Exception:
-        pass
     for _r in rows:
         _em = str(_r.get("email") or "").strip()
         if _em:
             _a.append(_em)
-    try:
-        for _w in re.split(r"[,\n;]+",
-                           str(str_lit.session_state.get("bb_kw_run_words") or "")):
-            _w = _w.strip()
-            if _w:
-                _k.append(_w)
-    except Exception:
-        pass
     try:
         _k.extend(str(_x) for _x in (str_lit.session_state.get("kw_counts") or {}))
     except Exception:
@@ -24029,9 +24019,9 @@ def _kw_filter_prune(key, options):
 
     Streamlit validates a keyed multiselect's session value against its options
     and raises "Every Multiselect default value must exist in options" when one
-    is gone - which a new run does to every previous pick. Assigning here is
-    legal because the widget for this key does not exist yet in this run, and an
-    empty list is meaningful: it means "show all".
+    is gone - which a clear, or a run whose rows moved on, does to every previous
+    pick. Assigning here is legal because the widget for this key does not exist
+    yet in this run, and an empty list is meaningful: it means "show all".
     """
     if key not in str_lit.session_state:
         str_lit.session_state[key] = []
@@ -24048,6 +24038,8 @@ def render_kw_panel():
     v13.86 FIX KW-FILTER-3: the filter widgets live in _kw_filter_slot and are
     constructed ONCE per script run, ABOVE the empty guard - see the long note at
     the head of this block for why each of the three old faults existed.
+    v13.86 FIX KW-FILTER-4: and they are only constructed once there is a row to
+    filter, so nothing is offered that cannot be read.
     """
     if not str_lit.session_state.get("bb_kw_panel_show"):
         return
@@ -24091,23 +24083,27 @@ def render_kw_panel():
     except Exception:
         pend_n = 0
 
-    # ---- the selectors. Painted once per run, into their own slot, before the
-    # ---- empty guard - so they are on the page from the first load and no
-    # ---- markdown written below can ever replace them.
+    # ---- the selectors. Painted once per run, into their own slot, and only
+    # ---- once there is a hit row to filter - so they never offer an account
+    # ---- the scan has not touched, and no markdown below can replace them.
     _acct_opts, _kw_opts = _kw_filter_options(rows)
     _kw_filter_prune("kw_filter_accounts", _acct_opts)
     _kw_filter_prune("kw_filter_keywords", _kw_opts)
-    if "filters" not in _KW_FILTER_PAINTED:
+    if rows and "filters" not in _KW_FILTER_PAINTED:
         _KW_FILTER_PAINTED.add("filters")
         _fslot = globals().get("_kw_filter_slot")
         if _fslot is None:
             _fslot = row_target
+        _picked_a = [a for a in (str_lit.session_state.get("kw_filter_accounts")
+                                 or []) if a in set(_acct_opts)]
+        _picked_k = [k for k in (str_lit.session_state.get("kw_filter_keywords")
+                                 or []) if k in set(_kw_opts)]
         try:
             with _fslot:
                 str_lit.caption(
-                    "Filter the hits by account and by keyword. Nothing selected "
-                    "means show all. Both filters apply together, so pick the "
-                    "accounts first and then the words you want inside them.")
+                    "Choose individual accounts or several accounts together, "
+                    "then the keywords you want to see inside them. Nothing "
+                    "selected means everything.")
                 _fb1, _fb2, _fb3, _fb4 = str_lit.columns(4)
                 with _fb1:
                     str_lit.button(
@@ -24134,21 +24130,22 @@ def render_kw_panel():
                 _fc1, _fc2 = str_lit.columns(2)
                 with _fc1:
                     str_lit.multiselect(
-                        f"Select email accounts ({len(_acct_opts)} offered)",
+                        f"Select email accounts — {len(_picked_a)} of "
+                        f"{len(_acct_opts)} picked",
                         options=_acct_opts, key="kw_filter_accounts",
-                        placeholder="All accounts - pick one or several",
-                        help="Empty = every account with hits. Pick one to read it "
-                             "alone, or several to read them together. The list is "
-                             "the queue being checked plus every account that has "
-                             f"already produced a hit, newest first {KW_FILTER_ACCT_CAP}.")
+                        placeholder="All accounts with hits - pick one or several",
+                        help="Only accounts that produced a hit are listed. Pick "
+                             "one to read it alone, or several to read them "
+                             "together. Empty = all of them.")
                 with _fc2:
                     str_lit.multiselect(
-                        f"Select email keywords ({len(_kw_opts)} offered)",
+                        f"Select email keywords — {len(_picked_k)} of "
+                        f"{len(_kw_opts)} picked",
                         options=_kw_opts, key="kw_filter_keywords",
-                        placeholder="All keywords - pick one or several",
-                        help="Empty = every keyword. Pick the words whose hits you "
-                             "want to read; a row survives only if it carries one "
-                             "of them.")
+                        placeholder="All keywords that hit - pick one or several",
+                        help="Only keywords that actually hit are listed. A row "
+                             "survives only if it carries one of the picked "
+                             "words. Empty = all of them.")
                 if (len(_acct_opts) >= KW_FILTER_ACCT_CAP
                         or len(_kw_opts) >= KW_FILTER_KW_CAP):
                     str_lit.caption(
@@ -24161,8 +24158,9 @@ def render_kw_panel():
     if not counts and not rows and not unsc_n and not trace and not pend_n:
         row_target.caption(
             "No keyword scan yet this run. Hits appear here as they land, with "
-            "the account, folder, date, count and headers. Any account that "
-            "cannot be opened is listed separately as unscanned, never as a zero.")
+            "the account, folder, date, count and headers, and the account and "
+            "keyword selectors appear with them. Any account that cannot be "
+            "opened is listed separately as unscanned, never as a zero.")
         return
 
     # Read only - the widget keys are assigned above, before the widgets exist.
@@ -24487,12 +24485,12 @@ if start_engine_btn:
     # v13.86 FIX KW-PROVEN-1: and the proven endpoints go too - they describe THIS
     # run's verdicts, and a stale host from the last run would be tried first on
     # every account of this one.
-    # v13.86 FIX KW-FILTER-3: and both filter selections go with them, plus the
-    # two repaint stamps. The selections are the last run's accounts; the stamps
-    # are reset so the first hit of the new run paints immediately instead of
-    # waiting out the previous run's window. The widgets themselves were built
-    # earlier in this same run, so the assignment is safe and takes effect on the
-    # next one - which is exactly when a fresh selection is wanted.
+    # v13.86 FIX KW-FILTER-5: THE TWO FILTER KEYS ARE NOT ASSIGNED HERE ANY MORE.
+    # They are widget-bound, the module-level first paint has already built those
+    # widgets, and Streamlit 1.66 raises StreamlitWidgetAlreadyInstantiatedError
+    # for a later assignment. The prune in render_kw_panel() already drops every
+    # pick the new row set does not offer, so the reset was redundant anyway. The
+    # two repaint stamps are plain keys, not widget keys, so they stay.
     str_lit.session_state["kw_counts"] = {}
     str_lit.session_state["kw_trace"] = []
     str_lit.session_state["kw_hits_detail"] = []
@@ -24501,8 +24499,6 @@ if start_engine_btn:
     str_lit.session_state["kw_scanned_n"] = 0
     str_lit.session_state["kw_cleared_n"] = 0
     str_lit.session_state["kw_skipped_n"] = 0
-    str_lit.session_state["kw_filter_accounts"] = []
-    str_lit.session_state["kw_filter_keywords"] = []
     str_lit.session_state["_kw_paint_ts"] = 0.0
     str_lit.session_state["_kw_export_ts"] = 0.0
 # @@SUB 106.1 KW_RUN_RESET_LEFT
