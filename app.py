@@ -21127,10 +21127,11 @@ def read_mailbox_messages(email, password, server, proxy_str=None, limit=10, pag
 # ==========================================================================
 _DEAD_DOMAIN_TTL = 1800.0
 _DEAD_DOMAIN_MAX = 400
-# v13.86 FIX PLAIN-1: how many hosts a plaintext tail rung is built for. Block
-# 100 dials it; two is enough to tell "port closed" from "wrong hostname"
-# without handing the plaintext tail the whole window.
-_PLAIN_TAIL_HOSTS = 2
+# v13.86 FIX PLAIN-1: how many hosts a plaintext tail rung is built for, per
+# protocol. Block 100 dials it; one per side is enough to tell "port closed" from
+# "wrong hostname" without handing the plaintext tail the whole window, and it
+# keeps the work floor where it was.
+_PLAIN_TAIL_HOSTS = 1
 
 
 def _dead_domain_sig(pool):
@@ -21246,6 +21247,23 @@ def _dead_domain_clear():
         STATE.setdefault("dead_domain_cache", {}).pop(_gate_scope(), None)
     except Exception:
         pass
+
+
+def _is_refused(err):
+    """True for a refused TCP connect - the one failure a repeat cannot fix.
+
+    errno 111 (Linux), 61 (macOS) and 10061 (Windows) are all ECONNREFUSED, and
+    imaplib / poplib wrap a refused connect in their own error type often enough
+    that the text test has to exist beside the errno one. A timeout is NOT a
+    refusal - a slow path can flip in half a second, a closed listener cannot.
+    """
+    try:
+        if getattr(err, "errno", None) in (61, 111, 10061):
+            return True
+    except Exception:
+        pass
+    _s = str(err).lower()
+    return "refused" in _s or "actively refused" in _s
 
 
 def check_account_sync(email, password, conf, domain, proxy_pool, thread_state, trace_logs=None):
