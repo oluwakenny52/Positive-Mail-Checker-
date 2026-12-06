@@ -15502,6 +15502,9 @@ KW_DETAIL_BODY = 2000
 # about what is drawn changes.
 KW_PANEL_MIN_INTERVAL = 1.2    # seconds between live panel repaints
 KW_EXPORT_MIN_INTERVAL = 4.0   # seconds between full-log export repaints
+# v13.86 FIX KW-CLEAR-GUARD-1: how long the second press of a clear button stays
+# armed. See the handlers below.
+KW_CLEAR_CONFIRM_SECS = 8.0
 
 # v13.86 FIX KW-SKIP-PRESET-1: a starting point for the skip list, not a policy.
 # These are the markers that make a keyword scan usable - the machine and
@@ -15551,6 +15554,10 @@ section_title("🔎", "Keyword Hits",
 # fields - the skip list, the worker mode and the fixed worker count. Same file,
 # same per-user prefix, same re-seed on load. They are popped in the owner gate
 # below like every other keyword leftover.
+#
+# v13.86 FIX KW-CLEAR-GUARD-1: "guard" is the SEVENTH - the clear safety toggle.
+# It is ON unless it is explicitly turned off, so a fresh user and a fresh reload
+# both start protected.
 # ---------------------------------------------------------------------------
 KW_PANEL_STATE_NAME = "kw_panel_state.json"
 
@@ -15563,7 +15570,7 @@ def _kw_panel_state_path():
 def _kw_panel_state_load():
     """This user's panel gate. Never raises, always a dict."""
     out = {"open": False, "cleared": "", "trace": True,
-           "skip": "", "wmode": "auto", "wn": KW_SCAN_WORKERS}
+           "skip": "", "wmode": "auto", "wn": KW_SCAN_WORKERS, "guard": True}
     path = _kw_panel_state_path()
     try:
         if not os.path.exists(path):
@@ -15578,17 +15585,18 @@ def _kw_panel_state_load():
             out["wmode"] = ("fixed"
                             if str(data.get("wmode") or "auto").strip().lower() == "fixed"
                             else "auto")
+            out["guard"] = bool(data.get("guard", True))
             try:
                 out["wn"] = max(1, min(16, int(data.get("wn") or KW_SCAN_WORKERS)))
             except Exception:
                 out["wn"] = KW_SCAN_WORKERS
     except Exception:
         return {"open": False, "cleared": "", "trace": True,
-                "skip": "", "wmode": "auto", "wn": KW_SCAN_WORKERS}
+                "skip": "", "wmode": "auto", "wn": KW_SCAN_WORKERS, "guard": True}
     return out
 
 def _kw_panel_state_save(open_=None, cleared=None, trace=None,
-                         skip=None, wmode=None, wn=None):
+                         skip=None, wmode=None, wn=None, guard=None):
     """Merge one field into this user's gate file and write it atomically."""
     cur = _kw_panel_state_load()
     if open_ is not None:
@@ -15601,6 +15609,8 @@ def _kw_panel_state_save(open_=None, cleared=None, trace=None,
         cur["skip"] = str(skip or "")
     if wmode is not None:
         cur["wmode"] = ("fixed" if str(wmode).strip().lower() == "fixed" else "auto")
+    if guard is not None:
+        cur["guard"] = bool(guard)
     if wn is not None:
         try:
             cur["wn"] = max(1, min(16, int(wn)))
@@ -15867,6 +15877,68 @@ def _on_kw_trace_clear():
     _kw_trace_full_save([], force=True)
     str_lit.session_state["_kw_flash"] = ("success", "Keyword scan trace cleared.")
 
+# ---------------------------------------------------------------------------
+# v13.86 FIX KW-CLEAR-GUARD-1: THE TWO CLEAR BUTTONS ASK TWICE.
+#
+# Both clear buttons fired on the first touch and sat directly under a scrolling
+# panel on a phone, so a mis-tap lost the hits or the whole log with no undo.
+# "🛡 Confirm clears" is ON unless it is switched off, and while it is on the
+# first press only ARMS the button - the label changes to "click again", the
+# press is remembered for KW_CLEAR_CONFIRM_SECS, and a second press inside that
+# window does the clear. The window expiring, or pressing the other button,
+# disarms it, so a stale arm cannot fire an hour later.
+#
+# The guard is persisted in kw_panel_state.json beside the gates, so it survives
+# a reload, and it is popped in the owner gate like the rest.
+# ---------------------------------------------------------------------------
+def _kw_clear_guard_on():
+    try:
+        return bool(str_lit.session_state.get("bb_kw_clear_guard", True))
+    except Exception:
+        return True
+
+def _kw_clear_armed(which):
+    try:
+        return float(str_lit.session_state.get("_kw_arm_" + which) or 0.0) > time.time()
+    except Exception:
+        return False
+
+def _kw_clear_disarm():
+    for _w in ("hits", "trace"):
+        try:
+            str_lit.session_state["_kw_arm_" + _w] = 0.0
+        except Exception:
+            pass
+
+def _kw_clear_press(which):
+    """One press of a clear button: arm it, or clear if it is already armed."""
+    if (not _kw_clear_guard_on()) or _kw_clear_armed(which):
+        _kw_clear_disarm()
+        if which == "hits":
+            _on_kw_clear()
+        else:
+            _on_kw_trace_clear()
+        return
+    _kw_clear_disarm()
+    try:
+        str_lit.session_state["_kw_arm_" + which] = (
+            time.time() + KW_CLEAR_CONFIRM_SECS)
+    except Exception:
+        pass
+    str_lit.session_state["_kw_flash"] = (
+        "warning",
+        f"Safety is on - press the same clear button again within "
+        f"{int(KW_CLEAR_CONFIRM_SECS)}s to really clear it.")
+
+def _on_kw_clear_guard():
+    """The safety toggle moved: remember it, this user only."""
+    try:
+        _kw_panel_state_save(
+            guard=bool(str_lit.session_state.get("bb_kw_clear_guard", True)))
+    except Exception:
+        pass
+    _kw_clear_disarm()
+
 def _kw_trace_html_local(lines):
     """Render trace lines as a scrolling monospace block. Never raises.
 
@@ -16079,6 +16151,9 @@ def _render_kw_export_slot(lines=None, body=True):
 # the export key counter and BOTH repaint stamps go with them. Without that a
 # new unlock inherited the previous user's account and keyword picks - names
 # that are not in their own option lists - and the prune could not save them.
+#
+# v13.86 FIX KW-CLEAR-GUARD-1: the safety toggle and both arm stamps go with
+# them too, and the toggle is re-seeded from the new user's own state file.
 _kw_run_owner = _cache_owner()
 if str_lit.session_state.get("_kw_run_owner") != _kw_run_owner:
     for _k in ("bb_kw_trace_show", "_kw_rehydrated_stamp", "_kw_flash",
@@ -16090,7 +16165,8 @@ if str_lit.session_state.get("_kw_run_owner") != _kw_run_owner:
                "bb_kw_skip_words", "bb_kw_worker_mode", "bb_kw_worker_n",
                "_kw_rescan_flash",
                "kw_filter_accounts", "kw_filter_keywords",
-               "_kw_painted", "_kw_export_seq", "_kw_paint_ts", "_kw_export_ts"):
+               "_kw_painted", "_kw_export_seq", "_kw_paint_ts", "_kw_export_ts",
+               "bb_kw_clear_guard", "_kw_arm_hits", "_kw_arm_trace"):
         str_lit.session_state.pop(_k, None)
     str_lit.session_state["_kw_run_owner"] = _kw_run_owner
 
@@ -16282,6 +16358,12 @@ if "bb_kw_panel_show" not in str_lit.session_state:
 if "bb_kw_trace_show" not in str_lit.session_state:
     str_lit.session_state["bb_kw_trace_show"] = bool(
         _kw_panel_state_load().get("trace", True))
+# v13.86 FIX KW-CLEAR-GUARD-1: the safety toggle is seeded here, ON unless this
+# user switched it off. Seeded before the widget exists and never passed as a
+# `value=`, so Streamlit takes the session copy without a duplicate-default clash.
+if "bb_kw_clear_guard" not in str_lit.session_state:
+    str_lit.session_state["bb_kw_clear_guard"] = bool(
+        _kw_panel_state_load().get("guard", True))
 
 str_lit.checkbox("👁 Show the Live Keywords Hit panel", key="bb_kw_panel_show",
                  on_change=_kw_gate_and_save,
@@ -16299,9 +16381,14 @@ _kw_rehydrate_hits()
 # panel gate could switch off. The export reads kw_trace_full, which is never
 # capped, so a long run is saved whole; the block below only draws the newest
 # KW_TRACE_MAX lines, exactly like the panel does.
+#
+# v13.86 FIX KW-CLEAR-GUARD-1: and the safety toggle sits in this row, beside the
+# first clear button, so it is visible whether or not the panel gate is on.
 _kw_tail_now = list(str_lit.session_state.get("kw_trace") or [])
+_kw_trace_armed = _kw_clear_armed("trace")
+_kw_hits_armed = _kw_clear_armed("hits")
 
-_kwt1, _kwt2 = str_lit.columns([0.62, 0.38])
+_kwt1, _kwt2, _kwt3 = str_lit.columns([0.46, 0.28, 0.26])
 with _kwt1:
     str_lit.checkbox("📜 Show the live scan trace log", key="bb_kw_trace_show",
                      on_change=_on_kw_trace_gate,
@@ -16309,11 +16396,20 @@ with _kwt1:
                           "the log is hidden and the hits stay exactly where they "
                           "are. The setting survives a reload.")
 with _kwt2:
-    str_lit.button("🧽 Clear trace log", width="stretch",
-                   on_click=_on_kw_trace_clear,
-                   help="Empties ONLY the scan log, display and full export list "
-                        "alike. The hits, the counts and the files on disk are "
-                        "untouched.")
+    str_lit.checkbox("🛡 Confirm clears", key="bb_kw_clear_guard",
+                     on_change=_on_kw_clear_guard,
+                     help="On (default): a clear button only ARMS on the first "
+                          f"press and really clears on a second press within "
+                          f"{int(KW_CLEAR_CONFIRM_SECS)}s - so a mis-tap costs "
+                          f"nothing. Off: one press clears at once. Remembered "
+                          f"across a reload.")
+with _kwt3:
+    str_lit.button(
+        ("🧽 Clear trace log — click again" if _kw_trace_armed
+         else "🧽 Clear trace log"),
+        width="stretch", on_click=lambda: _kw_clear_press("trace"),
+        help="Empties ONLY the scan log, display and full export list alike. The "
+             "hits, the counts and the files on disk are untouched.")
 
 # v13.86 FIX KW-EXPORT-3: the export surfaces get a slot of their own and are
 # re-rendered from kw_drain(), so they can no longer be left behind by a drain
@@ -16364,10 +16460,13 @@ if str_lit.session_state.get("bb_kw_panel_show"):
         str_lit.caption("Every hit stays on this panel and survives a refresh. Hits "
                         "also land in the 🔎 Keyword Hits bucket and the ZIP.")
     with _kwc2:
-        str_lit.button("🧽 Clear keyword hits", width="stretch", on_click=_on_kw_clear,
-                       help="Empties the panel, the counts and both trace lists, and "
-                            "records the cleared file so a reload does not bring it "
-                            "back. The files on disk are untouched.")
+        str_lit.button(
+            ("🧽 Clear keyword hits — click again" if _kw_hits_armed
+             else "🧽 Clear keyword hits"),
+            width="stretch", on_click=lambda: _kw_clear_press("hits"),
+            help="Empties the panel, the counts and both trace lists, and records "
+                 "the cleared file so a reload does not bring it back. The files on "
+                 "disk are untouched.")
 
 # v13.86 FIX KW-FILTER-2: THE FILTER CONTROLS GET A SLOT OF THEIR OWN.
 # They used to be painted into the hit element and the hit element was then
@@ -23062,6 +23161,21 @@ if _AI is not None:
 # on_change=_kw_filter_save, the four buttons go through _kw_filter_set(), and
 # the prune saves whatever it keeps. A pick the current rows no longer offer is
 # pruned AND the pruned result is saved, so the file cannot fill with dead names.
+#
+# v13.86 FIX KW-ACCT-1: EACH ACCOUNT NOW SAYS WHICH ACCOUNT IT IS. A bare email
+# address told you nothing about what was behind it, so the selector listed nine
+# identical-looking addresses and you had to open them one by one to know which
+# was which. Every option is now "address - country - the words that hit it -
+# how many times", e.g. "jim@portlbc.com - 🇺🇸US - shipping, alibaba - 30". The
+# country is the sorter's own resolution (_cs_country_of, so a manual override
+# wins and an unresolved domain reads 🌐GL), the words are the distinct keywords
+# on that account's rows and the figure is their total occurrences. The map is
+# built ONCE per run, when the filter block paints, not on every repaint.
+#
+# v13.86 FIX KW-ACCT-2: AND THE CARD ROW COUNTS ACCOUNTS, NOT MESSAGES.
+# "Messages displayed" and "Occurrences displayed" are both volume figures and
+# neither answers "how many mailboxes is this". A third card does: distinct
+# accounts among the displayed rows, so 100 hits inside one mailbox reads 1.
 _kw_panel = {"head": None, "trace": None, "rescan": None}
 # KW-BTNKEY-1: which surfaces have already been given their Re-scan button this
 # run. Module level, so it resets with every script run - which is exactly the
@@ -23084,6 +23198,8 @@ _KW_TRACE_CAP = 200
 # KW-FILTER-3: how many options each selector may offer.
 KW_FILTER_ACCT_CAP = 400
 KW_FILTER_KW_CAP = 60
+# KW-ACCT-1: how many keywords an account label may show before it elides.
+KW_ACCT_LABEL_KWS = 5
 _KW_SNIP = 170            # characters of body shown around a hit
 # v13.86 FIX KW-LIVE-5: keyed by cache owner, not one shared string. A module dict
 # is process-wide, so a second session in the same process saw the first user's
@@ -24131,6 +24247,48 @@ def _kw_filter_options(rows):
     return (sorted(dict.fromkeys(_x for _x in _a if _x))[:KW_FILTER_ACCT_CAP],
             sorted(dict.fromkeys(_x for _x in _k if _x))[:KW_FILTER_KW_CAP])
 
+def _kw_acct_labels(rows):
+    """Per-account label: "address - country - words that hit - occurrences".
+
+    v13.86 FIX KW-ACCT-1: a bare address says nothing about what is behind it.
+    The country comes from the sorter's own resolution, so a manual override wins
+    and an unresolved domain reads Global; the words are the distinct keywords on
+    that account's rows; the figure is their total. Built once per run, when the
+    filter block paints, never on a repaint.
+    """
+    _cmap = {}
+    try:
+        _cmap = dict(str_lit.session_state.get("cs_map") or {})
+    except Exception:
+        _cmap = {}
+    _agg = {}
+    for _r in rows:
+        _em = str(_r.get("email") or "").strip()
+        if not _em:
+            continue
+        _slot = _agg.setdefault(_em, {"k": [], "n": 0})
+        for _k, _v in (_r.get("counts") or {}).items():
+            _slot["n"] += int(_v or 0)
+            if str(_k) not in _slot["k"]:
+                _slot["k"].append(str(_k))
+    _out = {}
+    for _em, _slot in _agg.items():
+        _dom = _em.split("@")[-1].lower()
+        try:
+            _ctry = _cs_country_of(_dom, _cmap)
+        except Exception:
+            _ctry = _CS_GLOBAL
+        try:
+            _cc = _cs_flag(_ctry) + _cs_code(_ctry)
+        except Exception:
+            _cc = _CS_GLOBAL_FLAG + "GL"
+        _kws = sorted(_slot["k"])[:KW_ACCT_LABEL_KWS]
+        _out[_em] = (_em + " - " + _cc + " - "
+                     + (", ".join(_kws)
+                        + ("…" if len(_slot["k"]) > KW_ACCT_LABEL_KWS else ""))
+                     + " - " + str(_slot["n"]))
+    return _out
+
 def _kw_filter_prune(key, options):
     """Drop selections that no longer exist, BEFORE the widget is constructed.
 
@@ -24223,13 +24381,19 @@ def render_kw_panel():
                                  or []) if a in set(_acct_opts)]
         _picked_k = [k for k in (str_lit.session_state.get("kw_filter_keywords")
                                  or []) if k in set(_kw_opts)]
+        # KW-ACCT-1: the per-account labels, built once here.
+        try:
+            _acct_labels = _kw_acct_labels(rows)
+        except Exception:
+            _acct_labels = {}
         try:
             with _fslot:
                 str_lit.caption(
                     "Choose individual accounts or several accounts together, "
-                    "then the keywords you want to see inside them. Nothing "
-                    "selected means everything. Your picks are remembered after "
-                    "a refresh.")
+                    "then the keywords you want to see inside them. Each account "
+                    "shows its country, the words that hit it and how many times. "
+                    "Nothing selected means everything, and your picks are kept "
+                    "across a refresh.")
                 _fb1, _fb2, _fb3, _fb4 = str_lit.columns(4)
                 with _fb1:
                     str_lit.button(
@@ -24256,11 +24420,13 @@ def render_kw_panel():
                         f"{len(_acct_opts)} picked",
                         options=_acct_opts, key="kw_filter_accounts",
                         on_change=_kw_filter_save,
+                        format_func=lambda _a: _acct_labels.get(_a, _a),
                         placeholder="All accounts with hits - pick one or several",
-                        help="Only accounts that produced a hit are listed. Pick "
-                             "one to read it alone, or several to read them "
-                             "together. Empty = all of them, and the pick is kept "
-                             "across a refresh.")
+                        help="Only accounts that produced a hit are listed, each "
+                             "with its country, the words that hit it and their "
+                             "total. Pick one to read it alone, or several to read "
+                             "them together. Empty = all of them, and the pick is "
+                             "kept across a refresh.")
                 with _fc2:
                     str_lit.multiselect(
                         f"Select email keywords — {len(_picked_k)} of "
@@ -24324,22 +24490,31 @@ def render_kw_panel():
 
     _occ = (sum(int(v or 0) for v in _fcounts.values())
             or sum(int(r.get("total") or 0) for r in _frows))
+    # KW-ACCT-2: distinct mailboxes behind the rows, not messages and not hits.
+    _acct_hit_n = len({str(_r.get("email") or "").strip()
+                       for _r in _frows if str(_r.get("email") or "").strip()})
 
     # REPLACE one HTML block - do not open `with row_target` and append.
     if counts or rows or unsc_n or pend_n:
         _html = (
             "<div style='display:flex;gap:10px;margin:6px 0 10px 0;flex-wrap:wrap'>"
-            "<div style='flex:1;min-width:120px;background:rgba(139,92,246,.12);"
+            "<div style='flex:1;min-width:104px;background:rgba(139,92,246,.12);"
             "border:1px solid rgba(139,92,246,.35);border-radius:12px;padding:12px 14px'>"
             "<div style='font-size:26px;font-weight:800;line-height:1'>"
             + str(len(_frows)) + "</div>"
             "<div style='font-size:12px;opacity:.75;margin-top:4px'>Messages displayed</div>"
             "</div>"
-            "<div style='flex:1;min-width:120px;background:rgba(34,211,238,.10);"
+            "<div style='flex:1;min-width:104px;background:rgba(34,211,238,.10);"
             "border:1px solid rgba(34,211,238,.35);border-radius:12px;padding:12px 14px'>"
             "<div style='font-size:26px;font-weight:800;line-height:1'>"
             + str(_occ) + "</div>"
             "<div style='font-size:12px;opacity:.75;margin-top:4px'>Occurrences displayed</div>"
+            "</div>"
+            "<div style='flex:1;min-width:104px;background:rgba(34,197,94,.10);"
+            "border:1px solid rgba(34,197,94,.35);border-radius:12px;padding:12px 14px'>"
+            "<div style='font-size:26px;font-weight:800;line-height:1'>"
+            + str(_acct_hit_n) + "</div>"
+            "<div style='font-size:12px;opacity:.75;margin-top:4px'>Accounts hit</div>"
             "</div></div>"
             + _kw_hits_html(_frows, _fcounts or counts)
         )
@@ -24617,6 +24792,8 @@ if start_engine_btn:
     # for a later assignment. The prune in render_kw_panel() already drops every
     # pick the new row set does not offer, so the reset was redundant anyway. The
     # two repaint stamps are plain keys, not widget keys, so they stay.
+    # v13.86 FIX KW-CLEAR-GUARD-1: and both clear-arm stamps go too, so a button
+    # armed before the run cannot fire on the first press of the next one.
     str_lit.session_state["kw_counts"] = {}
     str_lit.session_state["kw_trace"] = []
     str_lit.session_state["kw_hits_detail"] = []
@@ -24627,6 +24804,8 @@ if start_engine_btn:
     str_lit.session_state["kw_skipped_n"] = 0
     str_lit.session_state["_kw_paint_ts"] = 0.0
     str_lit.session_state["_kw_export_ts"] = 0.0
+    str_lit.session_state["_kw_arm_hits"] = 0.0
+    str_lit.session_state["_kw_arm_trace"] = 0.0
 # @@SUB 106.1 KW_RUN_RESET_LEFT
     str_lit.session_state["kw_scan_settled"] = False
     str_lit.session_state["kw_scan_left"] = 0
