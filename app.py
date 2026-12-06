@@ -16563,6 +16563,114 @@ def kw_scan_settle(scope=None, left_n=None) -> int:
     except Exception:
         pass
     return 0
+
+# ---------------------------------------------------------------------------
+# v13.86 FIX KW-FILTER-6: THE PICKS SURVIVE A RELOAD.
+#
+# The account and keyword selections were session_state only, and a browser
+# refresh is a NEW session - so the selectors came back empty every time and the
+# narrowing had to be redone by hand after every reload, which is exactly what
+# the panel's own restore already prevents for the hits themselves.
+#
+# They are mirrored into this user's own kw_filter_state.json, on the same
+# per-user prefix as every other keyword leftover, and re-seeded on load. Three
+# properties are deliberate:
+#
+#   * the SEED is here, at the end of this sub, and not beside the other seeds
+#     higher up - the owner gate in this block POPS these two keys when the
+#     unlocked user changes, so a seed placed above it would be thrown away on
+#     exactly the load where it matters. This sub runs after the pop and before
+#     block 105 builds the widgets, which is the only window where assigning the
+#     keys is both legal and durable.
+#   * the WRITE is on the widgets (on_change), on the four Select all / Clear
+#     buttons (on_click) and on the prune, so every path that changes a pick
+#     records it. A pick the new row set no longer offers is pruned and the
+#     pruned result is saved, so the file cannot fill with dead names.
+#   * the READ is guarded and capped. A missing, half-written or hand-edited file
+#     can only cost picks, never raise - and a pick that is not in the current
+#     option list is dropped by the prune before Streamlit validates it.
+#
+# Nothing here can reach another user: the path goes through user_file().
+# ---------------------------------------------------------------------------
+KW_FILTER_STATE_NAME = "kw_filter_state.json"
+KW_FILTER_SAVE_MAX = 400
+
+def _kw_filter_state_path():
+    try:
+        return user_file(KW_FILTER_STATE_NAME)
+    except Exception:
+        return KW_FILTER_STATE_NAME
+
+def _kw_filter_state_load():
+    """This user's saved picks. Never raises, always both lists."""
+    out = {"accounts": [], "keywords": []}
+    path = _kw_filter_state_path()
+    try:
+        if not os.path.exists(path):
+            return out
+        with open(path, encoding="utf-8") as _fh:
+            _data = json.load(_fh)
+        if isinstance(_data, dict):
+            out["accounts"] = [str(_x) for _x in
+                               (_data.get("accounts") or [])][:KW_FILTER_SAVE_MAX]
+            out["keywords"] = [str(_x) for _x in
+                               (_data.get("keywords") or [])][:KW_FILTER_SAVE_MAX]
+    except Exception:
+        return {"accounts": [], "keywords": []}
+    return out
+
+def _kw_filter_state_save(accounts=None, keywords=None):
+    """Merge one or both lists into this user's file and write it atomically."""
+    cur = _kw_filter_state_load()
+    if accounts is not None:
+        cur["accounts"] = [str(_x) for _x in accounts][:KW_FILTER_SAVE_MAX]
+    if keywords is not None:
+        cur["keywords"] = [str(_x) for _x in keywords][:KW_FILTER_SAVE_MAX]
+    path = _kw_filter_state_path()
+    tmp = path + ".tmp"
+    try:
+        with file_write_lock:
+            with open(tmp, "w", encoding="utf-8") as _fh:
+                json.dump(cur, _fh, indent=1)
+            os.replace(tmp, path)
+    except Exception as _e:
+        warnings.warn(f"could not save {KW_FILTER_STATE_NAME}: {_e}")
+    return cur
+
+def _kw_filter_save():
+    """The two multiselects moved: remember BOTH picks for this user."""
+    try:
+        _kw_filter_state_save(
+            accounts=list(str_lit.session_state.get("kw_filter_accounts") or []),
+            keywords=list(str_lit.session_state.get("kw_filter_keywords") or []))
+    except Exception:
+        pass
+
+def _kw_filter_set(which, values):
+    """A Select all / Clear button: assign the key AND persist it.
+
+    The callback runs before the widgets are instantiated on the rerun, so the
+    assignment is legal; the save is what makes it survive the reload that
+    follows. `which` is "accounts" or "keywords" and matches the keyword
+    argument of _kw_filter_state_save().
+    """
+    key = ("kw_filter_accounts" if which == "accounts"
+           else "kw_filter_keywords")
+    vals = [str(_x) for _x in (values or [])]
+    try:
+        str_lit.session_state[key] = vals
+    except Exception:
+        pass
+    _kw_filter_state_save(**{which: vals})
+
+# The seed. Below the owner gate (which pops these keys) and above block 105
+# (which builds the widgets), never passed as a `value=` so Streamlit takes the
+# session copy without a duplicate-default warning.
+_kw_filter_saved = _kw_filter_state_load()
+if "kw_filter_accounts" not in str_lit.session_state:
+    str_lit.session_state["kw_filter_accounts"] = list(_kw_filter_saved["accounts"])
+if "kw_filter_keywords" not in str_lit.session_state:
+    str_lit.session_state["kw_filter_keywords"] = list(_kw_filter_saved["keywords"])
 # @@ENDSUB 087.5
 
 def _kw_scan_window() -> int:
@@ -22945,6 +23053,15 @@ if _AI is not None:
 # redundant, because the prune in the renderer drops any pick that is no longer
 # offered, which is exactly what a new run's row set does to the old picks. The
 # two repaint stamps are NOT widget keys, so those two resets stay.
+#
+# v13.86 FIX KW-FILTER-6: AND THE PICKS ARE REMEMBERED. They were session_state
+# only, and a refresh is a new session, so every reload came back at "0 picked"
+# and the narrowing had to be redone by hand. They are mirrored into this user's
+# own kw_filter_state.json (block 087 sub 087.5 holds the store and the seed) and
+# every path that changes a pick records it: both multiselects carry
+# on_change=_kw_filter_save, the four buttons go through _kw_filter_set(), and
+# the prune saves whatever it keeps. A pick the current rows no longer offer is
+# pruned AND the pruned result is saved, so the file cannot fill with dead names.
 _kw_panel = {"head": None, "trace": None, "rescan": None}
 # KW-BTNKEY-1: which surfaces have already been given their Re-scan button this
 # run. Module level, so it resets with every script run - which is exactly the
@@ -24022,6 +24139,10 @@ def _kw_filter_prune(key, options):
     is gone - which a clear, or a run whose rows moved on, does to every previous
     pick. Assigning here is legal because the widget for this key does not exist
     yet in this run, and an empty list is meaningful: it means "show all".
+
+    v13.86 FIX KW-FILTER-6: AND THE PRUNED RESULT IS SAVED. The mirror would
+    otherwise keep handing back names the rows no longer carry, and every reload
+    would prune them again for nothing.
     """
     if key not in str_lit.session_state:
         str_lit.session_state[key] = []
@@ -24031,6 +24152,10 @@ def _kw_filter_prune(key, options):
     _kept = [x for x in _cur if x in _pool]
     if _kept != _cur:
         str_lit.session_state[key] = _kept
+        try:
+            _kw_filter_save()
+        except Exception:
+            pass
 
 def render_kw_panel():
     """The live hit panel. Cheap, module level, repainted by block 106.
@@ -24103,49 +24228,50 @@ def render_kw_panel():
                 str_lit.caption(
                     "Choose individual accounts or several accounts together, "
                     "then the keywords you want to see inside them. Nothing "
-                    "selected means everything.")
+                    "selected means everything. Your picks are remembered after "
+                    "a refresh.")
                 _fb1, _fb2, _fb3, _fb4 = str_lit.columns(4)
                 with _fb1:
                     str_lit.button(
                         "Select all accounts", key="kw_btn_acct_all",
                         width="stretch",
-                        on_click=lambda: str_lit.session_state.__setitem__(
-                            "kw_filter_accounts", list(_acct_opts)))
+                        on_click=lambda: _kw_filter_set("accounts", _acct_opts))
                 with _fb2:
                     str_lit.button(
                         "Clear accounts", key="kw_btn_acct_clr", width="stretch",
-                        on_click=lambda: str_lit.session_state.__setitem__(
-                            "kw_filter_accounts", []))
+                        on_click=lambda: _kw_filter_set("accounts", []))
                 with _fb3:
                     str_lit.button(
                         "Select all keywords", key="kw_btn_kw_all",
                         width="stretch",
-                        on_click=lambda: str_lit.session_state.__setitem__(
-                            "kw_filter_keywords", list(_kw_opts)))
+                        on_click=lambda: _kw_filter_set("keywords", _kw_opts))
                 with _fb4:
                     str_lit.button(
                         "Clear keywords", key="kw_btn_kw_clr", width="stretch",
-                        on_click=lambda: str_lit.session_state.__setitem__(
-                            "kw_filter_keywords", []))
+                        on_click=lambda: _kw_filter_set("keywords", []))
                 _fc1, _fc2 = str_lit.columns(2)
                 with _fc1:
                     str_lit.multiselect(
                         f"Select email accounts — {len(_picked_a)} of "
                         f"{len(_acct_opts)} picked",
                         options=_acct_opts, key="kw_filter_accounts",
+                        on_change=_kw_filter_save,
                         placeholder="All accounts with hits - pick one or several",
                         help="Only accounts that produced a hit are listed. Pick "
                              "one to read it alone, or several to read them "
-                             "together. Empty = all of them.")
+                             "together. Empty = all of them, and the pick is kept "
+                             "across a refresh.")
                 with _fc2:
                     str_lit.multiselect(
                         f"Select email keywords — {len(_picked_k)} of "
                         f"{len(_kw_opts)} picked",
                         options=_kw_opts, key="kw_filter_keywords",
+                        on_change=_kw_filter_save,
                         placeholder="All keywords that hit - pick one or several",
                         help="Only keywords that actually hit are listed. A row "
                              "survives only if it carries one of the picked "
-                             "words. Empty = all of them.")
+                             "words. Empty = all of them, and the pick is kept "
+                             "across a refresh.")
                 if (len(_acct_opts) >= KW_FILTER_ACCT_CAP
                         or len(_kw_opts) >= KW_FILTER_KW_CAP):
                     str_lit.caption(
