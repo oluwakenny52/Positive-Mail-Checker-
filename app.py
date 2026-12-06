@@ -22829,15 +22829,53 @@ if _AI is not None:
 # was dispatched, which reads as "the check is slow" before it has begun. The
 # foreign-probe wait is 5s and the refresh budget 20s, and the run starts anyway
 # on whatever the pool holds (accounts fall through to DIRECT on their own).
+#
+# v13.86 FIX KW-FILTER-3: THE ACCOUNT AND KEYWORD SELECTORS ARE REAL CONTROLS NOW.
+# Three things kept them off the page and all three are fixed here:
+#   1. THE EMPTY GUARD RETURNED ABOVE THEM. `if not counts and not rows and not
+#      unsc_n and not trace and not pend_n: caption(); return` sat BEFORE the
+#      filter block, so on a fresh load - no hits, no counts, no trace - the
+#      function returned before a single selector was constructed. The guard now
+#      sits BELOW the filters: the selectors always paint, and only the hit
+#      content is guarded.
+#   2. THE CONTROLS WERE PAINTED INTO THE HIT ELEMENT AND THEN WIPED. They went
+#      into row_target, and row_target.markdown(_html) on the next line REPLACES
+#      an st.empty()'s contents - so every widget written there was destroyed by
+#      the very next line, on every paint. They live in _kw_filter_slot now
+#      (created in block 087), an element nothing else ever writes to.
+#   3. THE OPTIONS CAME ONLY FROM HIT ROWS. Before the first hit both lists were
+#      empty, so even a painted multiselect offered nothing. _kw_filter_options()
+#      builds the real universe instead: the accounts are the queue in
+#      clean_lines, the valids already scanned and the accounts on the rows; the
+#      keywords are the words configured in bb_kw_run_words plus every keyword the
+#      counts and the rows carry. Both are de-duplicated, sorted and bounded.
+# The selections are also PRUNED before the widgets exist, because Streamlit
+# raises "Every Multiselect default value must exist in options" the moment a
+# session value is no longer in the list - which is what a new run does to every
+# old pick. Empty selection still means "show all", and the per-run
+# _KW_FILTER_PAINTED marker keeps the widgets to one construction per script run,
+# so a repaint can never raise StreamlitDuplicateElementId.
 _kw_panel = {"head": None, "trace": None, "rescan": None}
 # KW-BTNKEY-1: which surfaces have already been given their Re-scan button this
 # run. Module level, so it resets with every script run - which is exactly the
 # lifetime a duplicate widget id has.
 _KW_BTN_PAINTED = set()
+# KW-FILTER-3: the filter widgets are constructed ONCE per script run, in their
+# own slot. The set is module level for that reason and nothing displays it.
 _KW_FILTER_PAINTED = set()
 
-_KW_ROW_CAP = 0           # 0 = no cap; every row is drawn, the scroller holds them
-_KW_TRACE_CAP = 0         # 0 = no cap; every trace line is drawn, the scroller holds it
+# KW-PAINT-1: 200, not 0. The scroller still holds everything the bucket has, but
+# a 900-hit run no longer pushes 900 html blocks at the browser on every paint.
+_KW_ROW_CAP = 200
+# KW-PAINT-1: the same for the trace block. 0 was "draw every line"; the export
+# still carries the whole log, and 200 lines is more than a phone can read.
+_KW_TRACE_CAP = 200
+# KW-PAINT-2: the copy block in the export slot. The save button carries the whole
+# log; the copy block carries the newest KW_COPY_MAX lines.
+KW_COPY_MAX = 600
+# KW-FILTER-3: how many options each selector may offer.
+KW_FILTER_ACCT_CAP = 400
+KW_FILTER_KW_CAP = 60
 _KW_SNIP = 170            # characters of body shown around a hit
 # v13.86 FIX KW-LIVE-5: keyed by cache owner, not one shared string. A module dict
 # is process-wide, so a second session in the same process saw the first user's
@@ -23336,6 +23374,11 @@ def _kw_hits_html(rows, counts):
     returns; while it is unset the figure reads "still scanning", once it is set
     it reads "queued" and the footer note says the run is finished and the rest
     lands on the next load.
+
+    v13.86 FIX KW-PAINT-1: AND THE ROW BLOCK IS BOUNDED. Every row used to be
+    emitted, so a large run put thousands of html blocks into one delta on every
+    paint. _KW_ROW_CAP (200) is applied to the drawn list only; the footer says
+    how many of how many, and the bucket and the ZIP still carry every line.
     """
     _occ = (sum(int(v or 0) for v in counts.values())
             or sum(int(r.get("total") or 0) for r in rows))
@@ -23422,14 +23465,17 @@ def _kw_hits_html(rows, counts):
             "<th align='left' style='padding:2px 0;opacity:.72'>Mails hit</th>"
             "</tr>" + _cells + "</table>")
     if rows:
-        _drawn = rows if not _KW_ROW_CAP else rows[-_KW_ROW_CAP:]
+        _drawn = rows[-_KW_ROW_CAP:] if _KW_ROW_CAP else rows
         out.append("<div style='max-height:520px;overflow-y:auto;"
                    "overflow-x:hidden;max-width:100%'>"
                    + "".join(_kw_hit_html(r) for r in _drawn) + "</div>")
         out.append("<div style='font-size:11px;opacity:.72;margin-top:4px'>"
-                   + str(len(_drawn)) + " hit row(s) - all shown, nothing "
-                   "truncated. The Keyword Hits bucket and the ZIP carry every "
-                   "line.</div>")
+                   + str(len(_drawn)) + " hit row(s)"
+                   + ("" if len(_drawn) >= len(rows)
+                      else " - the newest " + str(len(_drawn)) + " of "
+                           + str(len(rows)))
+                   + ", the box scrolls. The Keyword Hits bucket and the ZIP "
+                   "carry every line.</div>")
 # @@SUB 105.2 KW_HITS_NO_ROWS_GUARD
     elif not _unsc_n and not _pend_n and not _left_n:
 # @@ENDSUB 105.2
@@ -23474,8 +23520,12 @@ def _kw_trace_html(trace):
     max-width:100%; and a % format on it reads the % as a spec and the ; as the
     rejected character. It is also drawn as HTML rather than st.code, so it does
     not read as a disabled grey box while a run is working.
+
+    v13.86 FIX KW-PAINT-1: and it draws the newest _KW_TRACE_CAP (200) lines
+    instead of every line. The export slot and the save button still carry the
+    whole log; 200 lines is more than the scroller can show at once anyway.
     """
-    _tr = trace if not _KW_TRACE_CAP else trace[-_KW_TRACE_CAP:]
+    _tr = trace[-_KW_TRACE_CAP:] if _KW_TRACE_CAP else trace
     return ("<div style='max-height:300px;overflow-y:auto;"
             "overflow-x:hidden;max-width:100%;"
             "font-family:ui-monospace,SFMono-Regular,Menlo,monospace;"
@@ -23486,7 +23536,8 @@ def _kw_trace_html(trace):
             + html.escape("\n".join(_tr))
             + "</div>"
             "<div style='font-size:11px;opacity:.72;margin-top:4px'>"
-            "scan trace &middot; " + str(len(_tr)) + " line(s) - all shown</div>")
+            "scan trace &middot; " + str(len(_tr)) + " line(s) - the newest "
+            + str(len(_tr)) + " of " + str(len(trace)) + "</div>")
 
 # ---- v13.86 FIX KW-PLAIN-1 / KW-PROVEN-1: THE TRANSPORT LADDER ---------------
 # Block 087's openers are kept as the BASE and called by name, so nothing in 087
@@ -23843,13 +23894,83 @@ def _kw_rescan_unscanned():
             "warning", "Nothing could be queued - the scan pool refused them. Try "
                        "again in a moment.")
 
+def _kw_filter_options(rows):
+    """The accounts and keywords the selectors may offer. Never raises.
+
+    v13.86 FIX KW-FILTER-3: THE OPTIONS USED TO COME FROM THE HIT ROWS ALONE, so
+    before the first hit both lists were empty and even a painted multiselect
+    offered nothing - and a keyword that had simply not hit yet could not be
+    picked at all. The universe is the run's own inputs instead:
+
+      accounts  the queue in clean_lines (what the run draws from), the valids
+                already scanned, and every account on a row
+      keywords  the words configured in bb_kw_run_words, plus every keyword the
+                count table and the rows carry
+
+    De-duplicated, sorted and bounded, so a 5000-account paste still gives a
+    usable list. Hits that fall outside the cap are still on the panel - the cap
+    only limits what the selector can offer.
+    """
+    _a, _k = [], []
+    try:
+        for _ln in (globals().get("clean_lines") or []):
+            _em = str(_ln).split(":", 1)[0].strip()
+            if _em and "@" in _em:
+                _a.append(_em)
+    except Exception:
+        pass
+    try:
+        for _ln in (str_lit.session_state.get("valid_results") or []):
+            _em = str(_ln).split(":", 1)[0].strip()
+            if _em and "@" in _em:
+                _a.append(_em)
+    except Exception:
+        pass
+    for _r in rows:
+        _em = str(_r.get("email") or "").strip()
+        if _em:
+            _a.append(_em)
+    try:
+        for _w in re.split(r"[,\n;]+",
+                           str(str_lit.session_state.get("bb_kw_run_words") or "")):
+            _w = _w.strip()
+            if _w:
+                _k.append(_w)
+    except Exception:
+        pass
+    try:
+        _k.extend(str(_x) for _x in (str_lit.session_state.get("kw_counts") or {}))
+    except Exception:
+        pass
+    for _r in rows:
+        _k.extend(str(_x) for _x in (_r.get("counts") or {}))
+    return (sorted(dict.fromkeys(_x for _x in _a if _x))[:KW_FILTER_ACCT_CAP],
+            sorted(dict.fromkeys(_x for _x in _k if _x))[:KW_FILTER_KW_CAP])
+
+def _kw_filter_prune(key, options):
+    """Drop selections that no longer exist, BEFORE the widget is constructed.
+
+    Streamlit validates a keyed multiselect's session value against its options
+    and raises "Every Multiselect default value must exist in options" when one
+    is gone - which a new run does to every previous pick. Assigning here is
+    legal because the widget for this key does not exist yet in this run, and an
+    empty list is meaningful: it means "show all".
+    """
+    if key not in str_lit.session_state:
+        str_lit.session_state[key] = []
+        return
+    _cur = list(str_lit.session_state.get(key) or [])
+    _pool = set(options)
+    _kept = [x for x in _cur if x in _pool]
+    if _kept != _cur:
+        str_lit.session_state[key] = _kept
+
 def render_kw_panel():
     """The live hit panel. Cheap, module level, repainted by block 106.
 
-    v13.86 FIX KW-FILTER-3: results use row_target.markdown (REPLACE, do not
-    append). Filter widgets paint once per run into the same container. Never
-    write or display _KW_FILTER_PAINTED. Never assign widget-bound session_state
-    keys except on first seed and in on_click callbacks.
+    v13.86 FIX KW-FILTER-3: the filter widgets live in _kw_filter_slot and are
+    constructed ONCE per script run, ABOVE the empty guard - see the long note at
+    the head of this block for why each of the three old faults existed.
     """
     if not str_lit.session_state.get("bb_kw_panel_show"):
         return
@@ -23892,6 +24013,74 @@ def render_kw_panel():
         pend_n = int(kw_pending() or 0)
     except Exception:
         pend_n = 0
+
+    # ---- the selectors. Painted once per run, into their own slot, before the
+    # ---- empty guard - so they are on the page from the first load and no
+    # ---- markdown written below can ever replace them.
+    _acct_opts, _kw_opts = _kw_filter_options(rows)
+    _kw_filter_prune("kw_filter_accounts", _acct_opts)
+    _kw_filter_prune("kw_filter_keywords", _kw_opts)
+    if "filters" not in _KW_FILTER_PAINTED:
+        _KW_FILTER_PAINTED.add("filters")
+        _fslot = globals().get("_kw_filter_slot")
+        if _fslot is None:
+            _fslot = row_target
+        try:
+            with _fslot:
+                str_lit.caption(
+                    "Filter the hits by account and by keyword. Nothing selected "
+                    "means show all. Both filters apply together, so pick the "
+                    "accounts first and then the words you want inside them.")
+                _fb1, _fb2, _fb3, _fb4 = str_lit.columns(4)
+                with _fb1:
+                    str_lit.button(
+                        "Select all accounts", key="kw_btn_acct_all",
+                        width="stretch",
+                        on_click=lambda: str_lit.session_state.__setitem__(
+                            "kw_filter_accounts", list(_acct_opts)))
+                with _fb2:
+                    str_lit.button(
+                        "Clear accounts", key="kw_btn_acct_clr", width="stretch",
+                        on_click=lambda: str_lit.session_state.__setitem__(
+                            "kw_filter_accounts", []))
+                with _fb3:
+                    str_lit.button(
+                        "Select all keywords", key="kw_btn_kw_all",
+                        width="stretch",
+                        on_click=lambda: str_lit.session_state.__setitem__(
+                            "kw_filter_keywords", list(_kw_opts)))
+                with _fb4:
+                    str_lit.button(
+                        "Clear keywords", key="kw_btn_kw_clr", width="stretch",
+                        on_click=lambda: str_lit.session_state.__setitem__(
+                            "kw_filter_keywords", []))
+                _fc1, _fc2 = str_lit.columns(2)
+                with _fc1:
+                    str_lit.multiselect(
+                        f"Select email accounts ({len(_acct_opts)} offered)",
+                        options=_acct_opts, key="kw_filter_accounts",
+                        placeholder="All accounts - pick one or several",
+                        help="Empty = every account with hits. Pick one to read it "
+                             "alone, or several to read them together. The list is "
+                             "the queue being checked plus every account that has "
+                             f"already produced a hit, newest first {KW_FILTER_ACCT_CAP}.")
+                with _fc2:
+                    str_lit.multiselect(
+                        f"Select email keywords ({len(_kw_opts)} offered)",
+                        options=_kw_opts, key="kw_filter_keywords",
+                        placeholder="All keywords - pick one or several",
+                        help="Empty = every keyword. Pick the words whose hits you "
+                             "want to read; a row survives only if it carries one "
+                             "of them.")
+                if (len(_acct_opts) >= KW_FILTER_ACCT_CAP
+                        or len(_kw_opts) >= KW_FILTER_KW_CAP):
+                    str_lit.caption(
+                        f"The selector lists are capped at {KW_FILTER_ACCT_CAP} "
+                        f"accounts and {KW_FILTER_KW_CAP} keywords. Every hit is "
+                        f"still drawn, counted and in the bucket.")
+        except Exception:
+            pass
+
     if not counts and not rows and not unsc_n and not trace and not pend_n:
         row_target.caption(
             "No keyword scan yet this run. Hits appear here as they land, with "
@@ -23899,73 +24088,7 @@ def render_kw_panel():
             "cannot be opened is listed separately as unscanned, never as a zero.")
         return
 
-    _acct_opts = sorted({str(r.get("email") or "").strip()
-                         for r in rows if str(r.get("email") or "").strip()})
-    _kw_opts = sorted({str(k).strip()
-                       for k in (counts or {}).keys() if str(k).strip()}
-                      | {str(k).strip()
-                         for r in rows
-                         for k in (r.get("counts") or {}).keys()
-                         if str(k).strip()})
-
-    # Seed only when missing — never overwrite after the multiselect exists.
-    if "kw_filter_accounts" not in str_lit.session_state:
-        str_lit.session_state["kw_filter_accounts"] = list(_acct_opts)
-    if "kw_filter_keywords" not in str_lit.session_state:
-        str_lit.session_state["kw_filter_keywords"] = list(_kw_opts)
-
-    def _kw_sel_all_accounts():
-        str_lit.session_state["kw_filter_accounts"] = list(_acct_opts)
-
-    def _kw_clr_accounts():
-        str_lit.session_state["kw_filter_accounts"] = []
-
-    def _kw_sel_all_keywords():
-        str_lit.session_state["kw_filter_keywords"] = list(_kw_opts)
-
-    def _kw_clr_keywords():
-        str_lit.session_state["kw_filter_keywords"] = []
-
-    # Filter controls once per run. Do not display _KW_FILTER_PAINTED.
-    if "filters" not in _KW_FILTER_PAINTED:
-        _KW_FILTER_PAINTED.add("filters")
-        _fc = globals().get("_kw_filter_slot")
-        if _fc is None:
-            _fc = row_target
-        with _fc:
-            str_lit.caption(
-                "Filter hits by account and keyword. Empty selection = show all. "
-                "Both filters apply together.")
-            _b1, _b2, _b3, _b4 = str_lit.columns(4)
-            with _b1:
-                str_lit.button("Select all accounts", key="kw_btn_acct_all",
-                               on_click=_kw_sel_all_accounts, width="stretch")
-            with _b2:
-                str_lit.button("Clear accounts", key="kw_btn_acct_clr",
-                               on_click=_kw_clr_accounts, width="stretch")
-            with _b3:
-                str_lit.button("Select all keywords", key="kw_btn_kw_all",
-                               on_click=_kw_sel_all_keywords, width="stretch")
-            with _b4:
-                str_lit.button("Clear keywords", key="kw_btn_kw_clr",
-                               on_click=_kw_clr_keywords, width="stretch")
-            _c1, _c2 = str_lit.columns(2)
-            with _c1:
-                str_lit.multiselect(
-                    "Accounts to show",
-                    options=_acct_opts,
-                    key="kw_filter_accounts",
-                    help="Empty = all accounts with hits.",
-                )
-            with _c2:
-                str_lit.multiselect(
-                    "Keywords to show",
-                    options=_kw_opts,
-                    key="kw_filter_keywords",
-                    help="Empty = all keywords.",
-                )
-
-    # Read only — never assign widget keys here.
+    # Read only - the widget keys are assigned above, before the widgets exist.
     _sel_a = [a for a in (str_lit.session_state.get("kw_filter_accounts") or [])
               if (not _acct_opts) or a in _acct_opts]
     _sel_k = [k for k in (str_lit.session_state.get("kw_filter_keywords") or [])
@@ -24001,7 +24124,7 @@ def render_kw_panel():
     _occ = (sum(int(v or 0) for v in _fcounts.values())
             or sum(int(r.get("total") or 0) for r in _frows))
 
-    # REPLACE one HTML block — do not open `with row_target` and append.
+    # REPLACE one HTML block - do not open `with row_target` and append.
     if counts or rows or unsc_n or pend_n:
         _html = (
             "<div style='display:flex;gap:10px;margin:6px 0 10px 0;flex-wrap:wrap'>"
@@ -24186,6 +24309,10 @@ if stop_engine_btn:
 # the tab is the target from then on - one copy on the page, never two. That
 # includes _kw_trace_slot (KW-SLOT-1): 087 paints it at load, so without the
 # empty here the log appears twice and the under-controls copy stays frozen.
+#
+# KW-FILTER-3: _kw_filter_slot is NOT emptied here. The selectors belong under
+# the controls, where the keyword settings they filter are, and they must survive
+# the handover or the tab would take them away.
 if not start_engine_btn and (str_lit.session_state.get("kw_hits_results")
                              or str_lit.session_state.get("kw_trace")
                              or str_lit.session_state.get("kw_hits_detail")):
@@ -24247,10 +24374,10 @@ if not start_engine_btn and (str_lit.session_state.get("kw_hits_results")
         str_lit.caption(
             "Every keyword hit as it lands: the account, the folder, the email "
             "date, how many times the keyword hit, the headers and a window of "
-            "the body around it. Nothing is capped - the box scrolls. The Keyword "
-            "Hits bucket and the ZIP carry the full set, and the bodies are on "
-            "disk under mail_results/kw_hits_*. Accounts that never opened are "
-            "listed as UNSCANNED above the rows - they are not zero hits.")
+            "the body around it. The box scrolls. The Keyword Hits bucket and the "
+            "ZIP carry the full set, and the bodies are on disk under "
+            "mail_results/kw_hits_*. Accounts that never opened are listed as "
+            "UNSCANNED above the rows - they are not zero hits.")
         _kw_panel["head"] = str_lit.empty()
         _kw_panel["trace"] = str_lit.empty()
         _kw_panel["rescan"] = str_lit.empty()
@@ -24283,6 +24410,12 @@ if start_engine_btn:
     # v13.86 FIX KW-PROVEN-1: and the proven endpoints go too - they describe THIS
     # run's verdicts, and a stale host from the last run would be tried first on
     # every account of this one.
+    # v13.86 FIX KW-FILTER-3: and both filter selections go with them, plus the
+    # two repaint stamps. The selections are the last run's accounts; the stamps
+    # are reset so the first hit of the new run paints immediately instead of
+    # waiting out the previous run's window. The widgets themselves were built
+    # earlier in this same run, so the assignment is safe and takes effect on the
+    # next one - which is exactly when a fresh selection is wanted.
     str_lit.session_state["kw_counts"] = {}
     str_lit.session_state["kw_trace"] = []
     str_lit.session_state["kw_hits_detail"] = []
@@ -24291,6 +24424,10 @@ if start_engine_btn:
     str_lit.session_state["kw_scanned_n"] = 0
     str_lit.session_state["kw_cleared_n"] = 0
     str_lit.session_state["kw_skipped_n"] = 0
+    str_lit.session_state["kw_filter_accounts"] = []
+    str_lit.session_state["kw_filter_keywords"] = []
+    str_lit.session_state["_kw_paint_ts"] = 0.0
+    str_lit.session_state["_kw_export_ts"] = 0.0
 # @@SUB 106.1 KW_RUN_RESET_LEFT
     str_lit.session_state["kw_scan_settled"] = False
     str_lit.session_state["kw_scan_left"] = 0
@@ -24557,10 +24694,10 @@ if start_engine_btn:
             str_lit.caption(
                 "Every keyword hit as it lands: the account, the folder, the email "
                 "date, how many times the keyword hit, the headers and a window of "
-                "the body around it. Nothing is capped - the box scrolls. The Keyword "
-                "Hits bucket and the ZIP carry the full set, and the bodies are on "
-                "disk under mail_results/kw_hits_*. Accounts that never opened are "
-                "listed as UNSCANNED above the rows - they are not zero hits.")
+                "the body around it. The box scrolls. The Keyword Hits bucket and the "
+                "ZIP carry the full set, and the bodies are on disk under "
+                "mail_results/kw_hits_*. Accounts that never opened are listed as "
+                "UNSCANNED above the rows - they are not zero hits.")
             _kw_panel["head"] = str_lit.empty()
             _kw_panel["trace"] = str_lit.empty()
             _kw_panel["rescan"] = str_lit.empty()
@@ -24569,6 +24706,8 @@ if start_engine_btn:
         # so without this the panel would sit on the page twice during a run.
         # KW-SLOT-1: _kw_trace_slot goes with it, or the log appears under the
         # controls AND in the tab and the under-controls copy is the frozen one.
+        # KW-FILTER-3: the filter slot stays - the selectors are used from the
+        # controls, not from the tab.
         try:
             _kw_live.empty()
             _kw_live_rescan.empty()
@@ -25253,6 +25392,16 @@ if start_engine_btn:
             # the whole log instead of the 400-line ring.
             try:
                 _kw_trace_full_save(_kw_export_lines(), force=True)
+            except Exception:
+                pass
+            # v13.86 FIX KW-PAINT-1: AND THE EXPORT SLOT IS FORCED SHUT HERE. The
+            # drain above was handed a wait, so it painted the panel and the export
+            # once on its way out - but a run that ended inside a throttle window
+            # would otherwise leave the export showing a count from before the last
+            # burst. One forced render costs one frame and the run is over.
+            try:
+                str_lit.session_state["_kw_export_ts"] = 0.0
+                _render_kw_export_slot()
             except Exception:
                 pass
 # @@ENDSUB 106.2
