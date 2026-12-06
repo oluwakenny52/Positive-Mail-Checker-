@@ -21110,9 +21110,27 @@ def read_mailbox_messages(email, password, server, proxy_str=None, limit=10, pag
 # fetch, an import, a restore, a source switch, a re-probe prune or a quarantine
 # collapse all invalidate the marks for that scope only. Block 053's mode
 # on_change calls _dead_domain_clear() for the same reason.
+#
+# v13.86 FIX DEAD-DOMAIN-3: THE MARK WAS WRITTEN, THEN WIPED ON THE FIRST READ.
+# _dead_domain_trip() wrote through _dead_domain_table() with NO pool, so the
+# entry was created with no "sig" at all. The very next account read through the
+# pool, compared None against the real fingerprint, decided the route had
+# changed and emptied the table - which is why every row printed "marked dead for
+# the rest of this run" and every next row walked the identical ladder. The trip
+# stamps the pool it earned the mark on now, and the gate reads with the same
+# pool, so the two fingerprints agree instead of annihilating each other.
+#
+# v13.86 FIX DEAD-DOMAIN-4: THE GATE ALSO SITS IN BLOCK 100.
+# The runner does not always arrive through check_account_sync(), and a gate on
+# only one path is a gate that can be walked around. Both entry points call
+# _dead_domain_gate() now, so no caller reaches the ladder with a dead domain.
 # ==========================================================================
 _DEAD_DOMAIN_TTL = 1800.0
 _DEAD_DOMAIN_MAX = 400
+# v13.86 FIX PLAIN-1: how many hosts a plaintext tail rung is built for. Block
+# 100 dials it; two is enough to tell "port closed" from "wrong hostname"
+# without handing the plaintext tail the whole window.
+_PLAIN_TAIL_HOSTS = 2
 
 
 def _dead_domain_sig(pool):
@@ -21128,9 +21146,11 @@ def _dead_domain_sig(pool):
 def _dead_domain_table(pool=None):
     """THIS scope's dead-domain dict. Pruned on read, never shared.
 
-    Passing pool=None keeps whatever signature is already stored, which is what
-    the trip path in block 104 wants: it must not clear the very table it is
-    writing into.
+    Passing pool=None keeps whatever signature is already stored. That used to
+    be the write path's licence to skip the fingerprint - and skipping it meant
+    the entry was born with no "sig", so the first read through a real pool
+    wiped it (FIX DEAD-DOMAIN-3). The write passes the pool too now; pool=None
+    is only for callers that genuinely have no pool in hand.
     """
     try:
         who = _gate_scope()
@@ -21174,8 +21194,13 @@ def _dead_domain_age(domain, pool=None):
     return age if age <= _DEAD_DOMAIN_TTL else None
 
 
-def _dead_domain_trip(domain, hosts_failed=0, flags=None):
-    """Remember `domain` after BOTH egresses failed with no auth answer."""
+def _dead_domain_trip(domain, hosts_failed=0, flags=None, pool=None):
+    """Remember `domain` after BOTH egresses failed with no auth answer.
+
+    FIX DEAD-DOMAIN-3: the pool is passed through to _dead_domain_table(), so
+    the write stamps the same fingerprint the read will compare against. Writing
+    without it created an entry the next read always judged stale.
+    """
     if not domain:
         return False
     f = flags or {}
@@ -21186,8 +21211,33 @@ def _dead_domain_trip(domain, hosts_failed=0, flags=None):
             return False
     except Exception:
         return False
-    _dead_domain_table()[domain] = time.time()
+    _dead_domain_table(pool)[domain] = time.time()
     return True
+
+
+def _dead_domain_gate(domain, pool, trace_logs):
+    """The fail-fast answer for an already-dead domain, or None.
+
+    Called from BOTH entry points - this wrapper and the top of block 100 - so
+    a caller that skips the wrapper still cannot reach the ladder with a domain
+    the run has already proved dead. The entry is touched on the way past so a
+    long queue keeps it alive instead of letting it expire mid-run.
+    """
+    _dead_age = _dead_domain_age(domain, pool)
+    if _dead_age is None:
+        return None
+    _dead_domain_table(pool)[domain] = time.time()
+    trace_logs.append(
+        f"Dead-domain cache: '{domain}' already failed at the transport level "
+        f"{int(_dead_age)}s ago on this run and this pool - failing fast instead of "
+        f"paying the proxy ladder again. Same detail as the first account; the "
+        f"passwords are UNTESTED, not wrong.")
+    return (None, FAILED,
+            f"dead domain (cached this run {int(_dead_age)}s ago): no host on this "
+            f"domain answered on the proxy OR the direct egress, so the password is "
+            f"untested rather than wrong. Skipped without re-dialling - retry the "
+            f"domain later, or from another egress, once the host answers again.",
+            None, trace_logs)
 
 
 def _dead_domain_clear():
@@ -21231,21 +21281,11 @@ def check_account_sync(email, password, conf, domain, proxy_pool, thread_state, 
     # ---- v13.86 FIX DEAD-DOMAIN-1: the fail-fast gate ---------------------
     # Read BEFORE the FAST_MODE test, because a dead domain is dead whether or
     # not FAST_MODE is on, and it is a much stronger statement than a cooldown.
-    # The entry is touched on the way past so a long queue keeps it alive.
-    _dead_age = _dead_domain_age(domain, proxy_pool)
-    if _dead_age is not None:
-        _dead_domain_table(proxy_pool)[domain] = time.time()
-        trace_logs.append(
-            f"Dead-domain cache: '{domain}' already failed at the transport level "
-            f"{int(_dead_age)}s ago on this run and this pool - failing fast instead of "
-            f"paying the proxy ladder again. Same detail as the first account; the "
-            f"passwords are UNTESTED, not wrong.")
-        return (None, FAILED,
-                f"dead domain (cached this run {int(_dead_age)}s ago): no host on this "
-                f"domain answered on the proxy OR the direct egress, so the password is "
-                f"untested rather than wrong. Skipped without re-dialling - retry the "
-                f"domain later, or from another egress, once the host answers again.",
-                None, trace_logs)
+    # FIX DEAD-DOMAIN-4: the body moved into _dead_domain_gate() so block 100
+    # can run the identical gate without a second copy of the wording.
+    _dead = _dead_domain_gate(domain, proxy_pool, trace_logs)
+    if _dead is not None:
+        return _dead
 
     if not _cfg.get("FAST_MODE", True):
         return _check_account_core(email, password, conf, domain, proxy_pool,
@@ -21294,6 +21334,15 @@ def _check_account_core(email, password, conf, domain, proxy_pool, thread_state,
                 return True
         return False
 
+    # ---- v13.86 FIX DEAD-DOMAIN-4: the gate on the CORE entry point -------
+    # check_account_sync() runs this too, so on that path it has already been
+    # answered and this is a second, cheap lookup that returns None. It matters
+    # for every caller that comes straight here: without it the dead-domain memo
+    # was written by the last rung of block 104 and then never consulted again.
+    _dead = _dead_domain_gate(domain, proxy_pool, trace_logs)
+    if _dead is not None:
+        return _dead
+
     t_start = time.time()
     retryable = False
     net_fail = False
@@ -21323,6 +21372,14 @@ def _check_account_core(email, password, conf, domain, proxy_pool, thread_state,
     force_direct = {"flag": False}
     host_407 = {}
     net_failed_hosts = set()
+    # v13.86 FIX ATTEMPT-COUNT-1: what was DIALED, as opposed to what the ladder
+    # was BUILT from. net_failed_hosts alone counted a host the moment a transport
+    # exception named it - including a 403 from the proxy hop, where the mail host
+    # was never contacted - so block 104's "N host(s) timed out or refused" figure
+    # reported ladder length (4, 8) against 2 hosts actually attempted.
+    # dialled_hosts is stamped inside _do_attempt_raw, one line above the socket,
+    # and block 104 reports the intersection of the two.
+    dialled_hosts = set()
     retries_by_host = {}
     conn_rotated = {}
     used_proxies = set()
@@ -21530,6 +21587,31 @@ def _check_account_core(email, password, conf, domain, proxy_pool, thread_state,
                 fallback_plan += [(RUNG_POP, h, 110, "starttls")]
                 fallback_plan += [(RUNG_POP, h, 110, "plain")]
 
+        # ---- v13.86 FIX PLAIN-1: A PLAINTEXT RUNG INSIDE THE PRIMARY PLAN ---
+        # 143/110 PLAIN only ever existed in fallback_plan, and fallback_plan is
+        # reached by a SECOND run_phase that needs more than 4s of window left.
+        # On exactly the domains that need plaintext - walled-off, refusing, or
+        # POP3-only - the TLS ladder spends the whole budget, so the second
+        # run_phase never happens and 110 never gets a turn. A POP3-only host on
+        # 110 was therefore unreachable, which is the same class of gap KW-PLAIN-1
+        # closed in the keyword scan.
+        #
+        # It is closed the same way here: the rung goes at the END of the primary
+        # plan (every TLS rung still gets its turn first), it is built for at most
+        # _PLAIN_TAIL_HOSTS hosts so it cannot swamp the window, and 143/110 are
+        # LEGACY_PORTS so do_attempt() clamps them to LEGACY_RUNG_TIMEOUT.
+        _plain_tail = []
+        if try_starttls and allow_pop:
+            _plain_tail += [(RUNG_POP, h, 110, "plain") for h in pop_hosts[:_PLAIN_TAIL_HOSTS]]
+        if try_starttls and allow_imap:
+            _plain_tail += [(RUNG_IMAP, h, 143, "plain") for h in imap_hosts[:_PLAIN_TAIL_HOSTS]]
+        if _plain_tail:
+            primary_plan.extend(_plain_tail)
+            trace_logs.append(
+                f"Plaintext tail rung appended to the primary plan "
+                f"({len(_plain_tail)} rung(s), last resort, "
+                f"{LEGACY_RUNG_TIMEOUT:.0f}s clamp): {_plain_tail}")
+
         if not primary_plan:
             trace_logs.append("No candidate hosts for this domain under the selected protocols.")
             return None, FAILED, "no candidate hosts for the selected protocols", None, trace_logs
@@ -21565,6 +21647,11 @@ def _check_account_core(email, password, conf, domain, proxy_pool, thread_state,
             return "timed out" in s or "timeout" in s
 
         def _do_attempt_raw(proto, server, port, tls_mode, user, px_used, attempt_to):
+            # FIX ATTEMPT-COUNT-1: stamped HERE, immediately above the socket, so
+            # the set means "a connection was actually attempted" and nothing
+            # else. A 403 from the proxy hop, or a rung cut by the deadline,
+            # never lands in it.
+            dialled_hosts.add(server)
             if proto == RUNG_IMAP:
                 if tls_mode == "ssl":
                     imap_once(user, password, server, px_used, insecure=prefer_insecure,
@@ -21852,8 +21939,18 @@ def _check_account_core(email, password, conf, domain, proxy_pool, thread_state,
             nonlocal acct_407_total, err_text
             had_net = False
             saw_retry = False
+            # v13.86 FIX PASS2-1: what KIND of transport failure this pass met.
+            # A Connection refused is a property of the listener, and the half
+            # second between pass 1 and pass 2 cannot change it - so repeating
+            # pass 1 against the identical host and egress is pure duplication
+            # and doubles the direct phase on every dead domain. A TIMEOUT can
+            # still flip (slow path, cold listener), so one timeout anywhere in
+            # the pass keeps pass 2 alive. The two are tracked separately and the
+            # pass reports "every failure was refused" as its fourth element.
+            saw_refused = False
+            saw_timeout = False
             if not rungs:
-                return None, had_net, saw_retry
+                return None, had_net, saw_retry, False
 
             left = deadline_ts - time.time()
             if left <= 1.5:
@@ -21862,7 +21959,7 @@ def _check_account_core(email, password, conf, domain, proxy_pool, thread_state,
                 # went backwards. Clamped at zero; `left` itself is left alone
                 # because the per-rung share below is computed from it.
                 trace_logs.append(f"{label}: no window left ({max(0.0, left):.1f}s).")
-                return None, had_net, saw_retry
+                return None, had_net, saw_retry, False
 
             # FIX RUNG-1 (v13.75): THE 3.0s FLOOR WAS EATING THE WINDOW.
             # The share was max(3.0, min(configured_to, left / len(rungs))) - so a
@@ -21936,7 +22033,7 @@ def _check_account_core(email, password, conf, domain, proxy_pool, thread_state,
                             return (server, VALID,
                                     f"{px_tag(px_used)} {proto} | Host: {server} | "
                                     f"Port: {port}{note}",
-                                    px_used, trace_logs), had_net, saw_retry
+                                    px_used, trace_logs), had_net, saw_retry, False
 
                         except ProxyAuthError as pae:
                             err_text = str(pae)
@@ -22095,6 +22192,7 @@ def _check_account_core(email, password, conf, domain, proxy_pool, thread_state,
                             # FIX TO-1: this is the only handler that feeds the
                             # consecutive-timeout breaker below.
                             _was_timeout = True
+                            saw_timeout = True
                             record_proxy_attempt(px_used, success=False, is_network_error=True)
                             trace_logs.append(f"{px_tag(px_used)} -> TIMEOUT {proto} "
                                               f"{server}:{port}: {err_text[:140]} "
@@ -22125,6 +22223,11 @@ def _check_account_core(email, password, conf, domain, proxy_pool, thread_state,
                             flags["saw_nonproxy"] = True
                             had_net = True
                             net_failed_hosts.add(server)
+                            # FIX PASS2-1: a refusal is the one failure that pass
+                            # 2 cannot improve on - same egress, same host, half a
+                            # second later.
+                            if _is_refused(sock_err):
+                                saw_refused = True
                             record_proxy_attempt(px_used, success=False, is_network_error=True)
                             trace_logs.append(f"{px_tag(px_used)} -> SOCKET FAILED {proto} "
                                               f"{server}:{port}: {err_text[:140]} "
@@ -22167,7 +22270,7 @@ def _check_account_core(email, password, conf, domain, proxy_pool, thread_state,
                                 res, act = _handle_app_or_wrong(
                                     st_val, proto, server, port, user, u_idx, px_used, seen_px)
                                 if res is not None:
-                                    return res, had_net, saw_retry
+                                    return res, had_net, saw_retry, False
                                 if act == "retry_user":
                                     continue
                                 server_level_fail = True
@@ -22220,6 +22323,7 @@ def _check_account_core(email, password, conf, domain, proxy_pool, thread_state,
                             # _is_timeout() is the same test the tail uses.
                             if _is_timeout(e):
                                 _was_timeout = True
+                                saw_timeout = True
                             if proxy_level:
                                 flags["saw_407"] = True
                                 record_proxy_attempt(px_used, success=False,
@@ -22241,6 +22345,11 @@ def _check_account_core(email, password, conf, domain, proxy_pool, thread_state,
                             if st_val == CONNECTION_FAILED:
                                 had_net = True
                                 net_failed_hosts.add(server)
+                                # FIX PASS2-1: same rule as the socket handler -
+                                # imaplib and poplib both wrap a refused connect in
+                                # their own error type often enough to matter.
+                                if _is_refused(e):
+                                    saw_refused = True
                             record_proxy_attempt(px_used, success=False,
                                                  is_network_error=(st_val == CONNECTION_FAILED))
                             trace_logs.append(f"{px_tag(px_used)} -> FAILED {proto} "
@@ -22259,7 +22368,7 @@ def _check_account_core(email, password, conf, domain, proxy_pool, thread_state,
                                 res, act = _handle_app_or_wrong(
                                     st_val, proto, server, port, user, u_idx, px_used, seen_px)
                                 if res is not None:
-                                    return res, had_net, saw_retry
+                                    return res, had_net, saw_retry, False
                                 if act == "retry_user":
                                     continue
                                 server_level_fail = True
@@ -22325,7 +22434,7 @@ def _check_account_core(email, password, conf, domain, proxy_pool, thread_state,
                                 f"path is not answering; abandoning this pass and handing "
                                 f"the account to DIRECT.")
                             force_direct["flag"] = True
-                            return None, had_net, saw_retry
+                            return None, had_net, saw_retry, False
                     else:
                         _to_streak = 0
 
@@ -22368,11 +22477,11 @@ def _check_account_core(email, password, conf, domain, proxy_pool, thread_state,
                             f"407 storm breaker: {acct_407} proxy-auth failure(s) in this rung "
                             f"-> bypassing the remaining hosts and going DIRECT.")
                         force_direct["flag"] = True
-                        return None, had_net, saw_retry
+                        return None, had_net, saw_retry, False
 
                     break
 
-            return None, had_net, saw_retry
+            return None, had_net, saw_retry, (saw_refused and not saw_timeout)
 # @@END 102 CORE_SWEEP
 
 # @@BLOCK 103 CORE_PHASES deps=010,016,025,100,102
@@ -22699,21 +22808,36 @@ def _check_account_core(email, password, conf, domain, proxy_pool, thread_state,
     # a fact about the domain, so the domain is marked and every later account on
     # it fails fast in block 099. The mark is skipped when an auth answer was seen
     # anywhere, so a slow-but-alive host is never cached.
-    _nf_n = len(net_failed_hosts)
+    #
+    # v13.86 FIX ATTEMPT-COUNT-1: THE FIGURE WAS LADDER LENGTH, NOT ATTEMPTS.
+    # net_failed_hosts gained a host on any transport exception - including a 403
+    # from the proxy hop, where the mail host was never contacted - so row 0 said
+    # "4 host(s)" against 2 hosts actually dialled, and row 1 said 8 against 2.
+    # The figure is now the intersection with dialled_hosts, and the dialled
+    # count is printed beside it so the two can never drift apart again.
+    #
+    # v13.86 FIX DEAD-DOMAIN-3: the trip carries the pool now, so the mark it
+    # writes is stamped with the same fingerprint the next account will read.
+    _nf_n = len(net_failed_hosts & dialled_hosts) if dialled_hosts \
+        else len(net_failed_hosts)
+    _dialled_n = len(dialled_hosts)
+    trace_logs.append(
+        f"Transport-level failures: {_nf_n} host(s) of {_dialled_n} actually dialled "
+        f"(ladder held {len(primary_plan) + len(fallback_plan)} rung(s)).")
     if flags.get("ran_direct"):
         trace_logs.append(
             f"{_nf_n} host(s) failed at the transport level on BOTH the proxy and the "
             f"direct egress -> the host list is the problem, not the password.")
-        if _dead_domain_trip(domain, _nf_n, flags):
+        if _dead_domain_trip(domain, _nf_n, flags, proxy_pool):
             trace_logs.append(
                 f"Domain '{domain}' marked dead for the rest of this run - the remaining "
                 f"accounts on it will fail fast instead of paying this ladder again "
                 f"(re-tested automatically after {_DEAD_DOMAIN_TTL / 60:.0f} min).")
         return None, FAILED, (
-            f"no host answered - {_nf_n} host(s) timed out or refused, and the DIRECT sweep "
-            f"had already run, so the same hosts were dialled from a second egress and "
-            f"failed there too. The password could not be tested. Check the discovered host "
-            f"names for this domain, or retry later."
+            f"no host answered - {_nf_n} host(s) timed out or refused out of {_dialled_n} "
+            f"dialled, and the DIRECT sweep had already run, so the same hosts were dialled "
+            f"from a second egress and failed there too. The password could not be tested. "
+            f"Check the discovered host names for this domain, or retry later."
         ), None, trace_logs
     trace_logs.append(
         f"{_nf_n} host(s) failed at the transport level and DIRECT was never dialled -> "
@@ -22737,24 +22861,25 @@ def _check_account_core(email, password, conf, domain, proxy_pool, thread_state,
             _smtp_ok = None
     if _smtp_ok is True:
         return None, FAILED, (
-            f"all hosts unreachable ({_nf_n} host(s) timed out or refused) and the DIRECT "
-            f"sweep never ran - but the SAME node DOES reach this domain's SMTP submission "
-            f"port, so the node's egress is fine and the IMAP/POP host ladder is what "
-            f"failed. Check the discovered host names for this domain, or retry from "
-            f"another egress, before discarding the combo."
+            f"all hosts unreachable ({_nf_n} host(s) timed out or refused of {_dialled_n} "
+            f"dialled) and the DIRECT sweep never ran - but the SAME node DOES reach this "
+            f"domain's SMTP submission port, so the node's egress is fine and the IMAP/POP "
+            f"host ladder is what failed. Check the discovered host names for this domain, "
+            f"or retry from another egress, before discarding the combo."
         ), None, trace_logs
     if _smtp_ok is False:
         return None, FAILED, (
-            f"all hosts unreachable ({_nf_n} host(s) timed out or refused) and the DIRECT "
-            f"sweep never ran. The SAME node also failed this domain's SMTP submission "
-            f"ports, so the proxy's egress cannot reach this domain's mail at all - retry "
-            f"from another egress (or with Proxy Mode Engine = off) before discarding the "
-            f"combo."
+            f"all hosts unreachable ({_nf_n} host(s) timed out or refused of {_dialled_n} "
+            f"dialled) and the DIRECT sweep never ran. The SAME node also failed this "
+            f"domain's SMTP submission ports, so the proxy's egress cannot reach this "
+            f"domain's mail at all - retry from another egress (or with Proxy Mode Engine = "
+            f"off) before discarding the combo."
         ), None, trace_logs
     return None, FAILED, (
-        f"all hosts unreachable ({_nf_n} host(s) timed out or refused) and the DIRECT "
-        f"sweep never ran, so this is the path rather than the mailbox. Retry from another "
-        f"egress (or with Proxy Mode Engine = off) before discarding the combo."
+        f"all hosts unreachable ({_nf_n} host(s) timed out or refused of {_dialled_n} "
+        f"dialled) and the DIRECT sweep never ran, so this is the path rather than the "
+        f"mailbox. Retry from another egress (or with Proxy Mode Engine = off) before "
+        f"discarding the combo."
     ), None, trace_logs
 # @@END 104 CORE_TAIL
 
