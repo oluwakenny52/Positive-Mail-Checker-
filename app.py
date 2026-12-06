@@ -15493,6 +15493,15 @@ KW_TRACE_MAX = 400
 KW_COUNT_MAX = 60
 KW_DETAIL_MAX = 120
 KW_DETAIL_BODY = 2000
+# v13.86 FIX KW-PAINT-1: THE PANEL IS NOW TIME-GATED, NOT EVENT-GATED. kw_drain()
+# used to repaint the whole panel and the whole export slot for EVERY result it
+# moved, and block 106 drains after every single account - so a 300-account run
+# rebuilt every hit row, the keyword table, the whole trace and a full-log code
+# block hundreds of times, on the script thread, and the page could not be
+# scrolled while it ran. These two intervals are the only new cadence; nothing
+# about what is drawn changes.
+KW_PANEL_MIN_INTERVAL = 1.2    # seconds between live panel repaints
+KW_EXPORT_MIN_INTERVAL = 4.0   # seconds between full-log export repaints
 
 # v13.86 FIX KW-SKIP-PRESET-1: a starting point for the skip list, not a policy.
 # These are the markers that make a keyword scan usable - the machine and
@@ -15952,6 +15961,12 @@ def _render_kw_export_slot(lines=None, body=True):
        nothing to paint it again, so the gate did nothing while a run was up.
     3. `body=False` lets the load-time caller skip the body, because that
        element does not exist yet at that point; the load path draws it itself.
+
+    v13.86 FIX KW-PAINT-2: AND THE COPY BLOCK IS BOUNDED NOW. It used to carry
+    the whole uncapped log through st.code on every render, so a 1600-line run
+    pushed ~120 KB of text into the page every time the slot was drawn - and the
+    slot is drawn from the drain. It carries the newest KW_COPY_MAX lines with
+    the true total in the caption; the save button still carries every line.
     """
     try:
         _slot = str_lit.session_state.get("_kw_export_slot_obj")
@@ -15975,6 +15990,7 @@ def _render_kw_export_slot(lines=None, body=True):
         _show = bool(str_lit.session_state.get("bb_kw_trace_show"))
     except Exception:
         _show = False
+    _copy = _lines[-KW_COPY_MAX:] if _lines else []
     try:
         _slot.empty()
         with _slot.container():
@@ -16006,7 +16022,7 @@ def _render_kw_export_slot(lines=None, body=True):
                                 "select it by hand. This is the WHOLE log, not "
                                 "the newest 400 lines the block below draws - so "
                                 "a long run copies in full.")
-                str_lit.code("\n".join(_lines) or "(no trace yet)", language="text")
+                str_lit.code("\n".join(_copy) or "(no trace yet)", language="text")
     except Exception:
         pass
     if _body_el is None:
@@ -16049,6 +16065,11 @@ def _render_kw_export_slot(lines=None, body=True):
 #
 # v13.86 FIX KW-FULL-1: and the save throttle stamp goes with them, so a new
 # unlock is not held back by the previous user's last write.
+#
+# v13.86 FIX KW-FILTER-1: and the two filter selections, the first-paint marker,
+# the export key counter and BOTH repaint stamps go with them. Without that a
+# new unlock inherited the previous user's account and keyword picks - names
+# that are not in their own option lists - and the prune could not save them.
 _kw_run_owner = _cache_owner()
 if str_lit.session_state.get("_kw_run_owner") != _kw_run_owner:
     for _k in ("bb_kw_trace_show", "_kw_rehydrated_stamp", "_kw_flash",
@@ -16058,7 +16079,9 @@ if str_lit.session_state.get("_kw_run_owner") != _kw_run_owner:
                "kw_scanned_n", "kw_cleared_n", "kw_unscanned_n", "kw_skipped_n",
                "kw_scan_settled", "kw_scan_left",
                "bb_kw_skip_words", "bb_kw_worker_mode", "bb_kw_worker_n",
-               "_kw_rescan_flash"):
+               "_kw_rescan_flash",
+               "kw_filter_accounts", "kw_filter_keywords",
+               "_kw_painted", "_kw_export_seq", "_kw_paint_ts", "_kw_export_ts"):
         str_lit.session_state.pop(_k, None)
     str_lit.session_state["_kw_run_owner"] = _kw_run_owner
 
@@ -16336,6 +16359,15 @@ if str_lit.session_state.get("bb_kw_panel_show"):
                        help="Empties the panel, the counts and both trace lists, and "
                             "records the cleared file so a reload does not bring it "
                             "back. The files on disk are untouched.")
+
+# v13.86 FIX KW-FILTER-2: THE FILTER CONTROLS GET A SLOT OF THEIR OWN.
+# They used to be painted into the hit element and the hit element was then
+# REPLACED by row_target.markdown(), which destroys widgets written into the same
+# st.empty() - so the account and keyword selectors were wiped out on every
+# single paint and never survived one. This placeholder is created here, under
+# the controls, and is NEVER emptied by the tab handover or by any render, so the
+# controls stay exactly where they are while the hits repaint beneath them.
+_kw_filter_slot = str_lit.empty()
 
 _kw_live = str_lit.empty()
 # v13.86 FIX KW-PANEL-10: the Re-scan button needs a slot of its OWN. Painting it
@@ -17166,6 +17198,22 @@ def _kw_apply(item):
         pass
 
 def kw_drain(wait=0.0):
+    """Apply every finished scan, then repaint on a TIME gate.
+
+    v13.86 FIX KW-PAINT-1: THIS WAS THE LAG. The repaint used to run on every
+    drain that moved anything, and block 106 drains after every single account -
+    so a run rebuilt every hit row, the keyword table and the whole trace
+    hundreds of times, plus the export slot with the full log joined into a code
+    block, all on the script thread. The page could not be scrolled while it ran.
+    Both repaints are now behind their own stamp: the panel at most once every
+    KW_PANEL_MIN_INTERVAL and the export at most once every KW_EXPORT_MIN_INTERVAL.
+
+    `wait` is the forced path. Block 106's finally drains with wait=45.0, and a
+    drain that was asked to wait always paints once at the end regardless of the
+    stamps - so the settled state is drawn even if the last throttle window had
+    not elapsed. Nothing about what is applied changes: every item still goes
+    through _kw_apply, in order, before any gate is consulted.
+    """
     scope = _kw_scope()
     deadline = time.time() + float(wait or 0)
     moved = 0
@@ -17180,17 +17228,36 @@ def kw_drain(wait=0.0):
             break
         _kw_apply(item)
         moved += 1
-    if moved:
+    if not moved and not wait:
+        return moved
+    _now = time.monotonic()
+    _force = bool(wait)
+    try:
+        _last_paint = float(str_lit.session_state.get("_kw_paint_ts") or 0.0)
+    except Exception:
+        _last_paint = 0.0
+    if _force or (_now - _last_paint) >= KW_PANEL_MIN_INTERVAL:
+        try:
+            str_lit.session_state["_kw_paint_ts"] = _now
+        except Exception:
+            pass
         try:
             render_kw_panel()
         except Exception:
             pass
-        # v13.86 FIX KW-EXPORT-3: the export surfaces were drawn before this
-        # drain ran, so they are re-rendered now that the lists have changed.
         try:
-            _render_kw_export_slot()
+            _last_exp = float(str_lit.session_state.get("_kw_export_ts") or 0.0)
         except Exception:
-            pass
+            _last_exp = 0.0
+        if _force or (_now - _last_exp) >= KW_EXPORT_MIN_INTERVAL:
+            try:
+                str_lit.session_state["_kw_export_ts"] = _now
+            except Exception:
+                pass
+            try:
+                _render_kw_export_slot()
+            except Exception:
+                pass
     return moved
 # @@ENDSUB 087.P2
 
