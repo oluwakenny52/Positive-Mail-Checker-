@@ -22507,18 +22507,34 @@ def _check_account_core(email, password, conf, domain, proxy_pool, thread_state,
             if not plan_used:
                 return None, False, False
 
-            res, net, ret = sweep(px_used, plan_used, deadline_ts, f"{tag} · pass 1",
-                                  allow_rotate=True)
+            res, net, ret, _all_refused = sweep(px_used, plan_used, deadline_ts,
+                                                f"{tag} · pass 1",
+                                                allow_rotate=True)
             if res or force_direct["flag"]:
                 return res, net, ret
+
+            # ---- v13.86 FIX PASS2-1: DO NOT REPEAT A PASS THAT CANNOT CHANGE --
+            # Pass 2 re-dials the SAME hosts through the SAME egress. For a
+            # Connection refused that is byte-for-byte duplication: the listener
+            # did not come up in the half second since pass 1, so the answer is
+            # already known. On a dead domain this saved nothing and doubled the
+            # direct phase, which is exactly where the window was needed for the
+            # plaintext tail. Any timeout in the pass keeps pass 2 alive - a slow
+            # path can flip, a closed port cannot.
+            if _all_refused:
+                trace_logs.append(
+                    f"{tag} · pass 2 skipped: every transport failure in pass 1 was "
+                    f"'Connection refused', which cannot change against the same host on "
+                    f"the same egress - repeating it would only spend the window twice.")
+                return None, net, ret
 
             if CFG.get("CHECK_PASS2", CHECK_PASS2_DEFAULT) and net \
                     and (deadline_ts - time.time()) > 3.0:
                 retry_rungs = [r for r in plan_used if r[1] in net_failed_hosts]
                 if retry_rungs:
-                    res2, net2, ret2 = sweep(px_used, retry_rungs, deadline_ts,
-                                             f"{tag} · pass 2 (fresh proxy per failed host)",
-                                             allow_rotate=True)
+                    res2, net2, ret2, _ref2 = sweep(px_used, retry_rungs, deadline_ts,
+                                                    f"{tag} · pass 2 (fresh proxy per failed host)",
+                                                    allow_rotate=True)
                     return res2, (net or net2), (ret or ret2)
             return None, net, ret
 
