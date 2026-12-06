@@ -21952,7 +21952,7 @@ def _check_account_core(email, password, conf, domain, proxy_pool, thread_state,
             return None, True
 # @@END 101 CORE_VERDICT_HELPERS
 
-# @@BLOCK 102 CORE_SWEEP deps=016,022,100,101
+# @@BLOCK 102 CORE_SWEEP deps=016,022,099,100,101
         def sweep(px_used, rungs, deadline_ts, label, allow_rotate=True):
             nonlocal acct_407_total, err_text
             had_net = False
