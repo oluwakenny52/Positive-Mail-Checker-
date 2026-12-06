@@ -15930,6 +15930,15 @@ def _kw_export_lines():
 # @@ENDSUB 087.1
 
 # @@SUB 087.2 KW_EXPORT_RENDER
+# v13.86 FIX KW-PAINT-3: THE COPY CAP LIVES HERE, NOT IN BLOCK 105. This sub is
+# called at 087.3 - the load-time export draw - and block 105 has not run yet at
+# that point, so a constant defined there raised NameError: name 'KW_COPY_MAX' is
+# not defined at the very first line that used it and took the whole page down on
+# every load. It is defined above the renderer now, in the block that reads it.
+# KW_TRACE_MAX, which the same function uses, was already in 087 for the same
+# reason.
+KW_COPY_MAX = 600   # newest lines the copy block carries; the save button has all
+
 def _render_kw_export_slot(lines=None, body=True):
     """Draw the save button, the count line, the copy block and the log itself.
 
@@ -22937,9 +22946,10 @@ _KW_ROW_CAP = 200
 # KW-PAINT-1: the same for the trace block. 0 was "draw every line"; the export
 # still carries the whole log, and 200 lines is more than a phone can read.
 _KW_TRACE_CAP = 200
-# KW-PAINT-2: the copy block in the export slot. The save button carries the whole
-# log; the copy block carries the newest KW_COPY_MAX lines.
-KW_COPY_MAX = 600
+# KW-PAINT-2/3: KW_COPY_MAX is NOT defined here. The export renderer that reads
+# it is called from block 087 sub 087.2, which runs before this block, so the
+# constant lives there. A definition here would be a second assignment of a name
+# this block never reads.
 # KW-FILTER-3: how many options each selector may offer.
 KW_FILTER_ACCT_CAP = 400
 KW_FILTER_KW_CAP = 60
