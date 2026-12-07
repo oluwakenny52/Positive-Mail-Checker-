@@ -26664,18 +26664,16 @@ if str_lit.session_state.engine_has_run or _persisted_valid:
                 str_lit.caption(f"{len(items)} line(s) - download above, or turn on "
                                 f"'Show full bucket contents inline'.")
 
-    exec_tab1_p, exec_tab2_p = str_lit.tabs(["⚡ Live Execution Stream",
+        exec_tab1_p, exec_tab2_p = str_lit.tabs(["⚡ Live Execution Stream",
                                              "📊 Live Report Log & Analytics"])
     with exec_tab1_p:
         if log_lines_copy:
             render_logs(log_lines_copy)
         else:
             str_lit.info("No logs available from previous run.")
-        with exec_tab2_p:
+    with exec_tab2_p:
         # v13.86 FIX CSV-FULL-2: full CSV FIRST, above the capped table.
-        # The dataframe toolbar download (eye/download icons) only exports the
-        # rows on screen (_DF_TAIL / 250 live). Operators kept using that icon
-        # and thought the full export was broken.
+        # The dataframe toolbar download only exports on-screen rows.
         try:
             _all_rep = list(str_lit.session_state.report_entries)
         except Exception:
@@ -26711,7 +26709,6 @@ if str_lit.session_state.engine_has_run or _persisted_valid:
                     "Use this button for every traced account. The small download "
                     "icon on the table only saves the on-screen slice "
                     f"(newest {_DF_TAIL}).")
-
         if report_entries_copy:
             if _report_total > _DF_TAIL:
                 str_lit.caption(
@@ -26722,7 +26719,7 @@ if str_lit.session_state.engine_has_run or _persisted_valid:
         else:
             str_lit.info("No report logs available.")
 
-    # Full CSV again next to ZIP so it is visible without opening the tab.
+    # Full CSV next to ZIP — visible without opening the tab.
     try:
         _all_rep2 = list(str_lit.session_state.report_entries)
     except Exception:
