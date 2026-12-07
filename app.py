@@ -26664,7 +26664,9 @@ if str_lit.session_state.engine_has_run or _persisted_valid:
                 str_lit.caption(f"{len(items)} line(s) - download above, or turn on "
                                 f"'Show full bucket contents inline'.")
 
-        exec_tab1_p, exec_tab2_p = str_lit.tabs(["⚡ Live Execution Stream",
+    # v13.86 FIX TAB-DUP-1: tabs MUST sit AFTER the bucket for-loop.
+    # Inside the loop they painted once per expander (duplicate tab rows).
+    exec_tab1_p, exec_tab2_p = str_lit.tabs(["⚡ Live Execution Stream",
                                              "📊 Live Report Log & Analytics"])
     with exec_tab1_p:
         if log_lines_copy:
