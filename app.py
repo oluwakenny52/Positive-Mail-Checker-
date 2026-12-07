@@ -3873,6 +3873,19 @@ _STARTUP_BUFFER = STATE.setdefault("startup_buffer", [])
 _STARTUP_BUFFER_LOCK = STATE.setdefault("startup_buffer_lock", threading.Lock())
 _STARTUP_SEEN = STATE.setdefault("startup_seen", set())
 _STARTUP_MAX = 400
+# v13.86 FIX SEEN-LEAK-1: _STARTUP_SEEN WAS UNBOUNDED. It is a PROCESS set of
+# distinct message strings, added to on every non-quiet log and never trimmed -
+# so a long-lived process accumulated one string per unique line it had ever
+# written, for the life of the container, and the boot ledger, the probe notices
+# and every "keyword scan: N hit(s)" all landed in it. The buffer beside it was
+# capped at 400 from the start; the set was not, and it is the one that grows.
+#
+# The cap is 1200 - three times the buffer, so a full buffer's worth of distinct
+# lines is never deduped against a set that has forgotten them. Past it the set
+# is CLEARED rather than pruned: it holds no order to prune by, and the cost of
+# a clear is exactly one re-logged duplicate line per session, which is the same
+# trade the "Clear Startup Logs" path already makes on purpose.
+_STARTUP_SEEN_MAX = 1200
 
 
 def _startup_who() -> str:
@@ -3925,6 +3938,11 @@ def log_startup(msg, quiet: bool = False):
     # logged - their ledger came up short through no fault of their own, and the
     # Full Log page showed the gap. The SESSION now dedupes against its OWN list;
     # _STARTUP_SEEN still guards the shared buffer path below.
+    #
+    # v13.86 FIX SEEN-LEAK-1: and the set is capped now. It used to grow without
+    # limit for the life of the process - one string per distinct message ever
+    # logged. Past _STARTUP_SEEN_MAX it is cleared outright, which costs at most
+    # one duplicate line per session and cannot cost a lost one.
     try:
         own = str_lit.session_state.startup_entries
         if any(msg in str(e) for e in own):
@@ -3934,9 +3952,14 @@ def log_startup(msg, quiet: bool = False):
             del own[:-_STARTUP_MAX]
         with _STARTUP_BUFFER_LOCK:
             _STARTUP_SEEN.add(msg)
+            if len(_STARTUP_SEEN) > _STARTUP_SEEN_MAX:
+                _STARTUP_SEEN.clear()
+                _STARTUP_SEEN.add(msg)
     except Exception:
         with _STARTUP_BUFFER_LOCK:
             _STARTUP_BUFFER.append([_startup_who(), entry])
+            if len(_STARTUP_BUFFER) > _STARTUP_MAX:
+                del _STARTUP_BUFFER[:-_STARTUP_MAX]
 
 
 def startup_panel_lines():
@@ -20593,6 +20616,31 @@ if str_lit.checkbox("🔍 Inspect the contents of one category",
         with str_lit.container(height=420):
             str_lit.code("\n".join(_clean_items), language="text")
 
+# ============================================================================
+# v13.86 FIX RAM-CAPS-1: TWO CEILINGS LOWERED FROM HERE, NOT FROM P1/P2.
+#
+# Both names are module globals that P1 and P2 DEFINE but only ever READ later,
+# at call time - _GR_MAX_SESSIONS in _gr_get_cffi_session() and
+# KW_SCAN_WORKERS_MAX in _kw_worker_target(). Rebinding them at the END of the
+# block therefore wins over the earlier assignment on every run, without
+# re-issuing two thousand lines to change two integers.
+#
+# _GR_MAX_SESSIONS 96 -> 24. Every live entry is a curl_cffi Session holding its
+# own TLS state, cookie jar and connection pool, and the eviction path only
+# fires when the 97th proxy is used - so a pool of a few hundred nodes could
+# hold 96 of them for the life of the process. 24 is more than a 10-20 worker
+# run rotates through, and the eviction closes the socket on the way out.
+#
+# KW_SCAN_WORKERS_MAX 12 -> 8. This is the auto ceiling, not the floor: auto
+# still starts at KW_SCAN_WORKERS (3) and grows one worker per eight waiting
+# scans. Eight concurrent mailboxes is a real backlog drain without stacking
+# eight thread stacks and eight open IMAP sessions on top of a process that is
+# already near its floor. A "fixed" count is unaffected and still goes to 16.
+#
+# A rebind is idempotent, so re-running it on every script pass costs nothing.
+# ============================================================================
+_GR_MAX_SESSIONS = 24
+KW_SCAN_WORKERS_MAX = 8
 # @@ENDSUB 087.P5
 # ============================================================================
 # @@END 087 INPUT_UI
