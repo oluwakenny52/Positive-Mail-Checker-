@@ -16397,7 +16397,7 @@ def _on_kw_clear():
     for _k, _v in (("kw_hits_results", []), ("kw_hits_detail", []),
                    ("kw_trace", []), ("kw_trace_full", []), ("kw_counts", {}),
                    ("bb_kw_hits", []), ("kw_unscanned", []), ("kw_scanned_n", 0),
-                   ("kw_cleared_n", 0), ("kw_unscanned_n", 0),
+                   ("kw_cleared_n", 0), ("kw_empty_n", 0), ("kw_unscanned_n", 0),
                    ("kw_skipped_n", 0), ("kw_scan_settled", False),
                    ("kw_scan_left", 0)):
         try:
@@ -16718,7 +16718,8 @@ if str_lit.session_state.get("_kw_run_owner") != _kw_run_owner:
                "kw_trace", "kw_trace_full", "_kw_full_stamp", "_kw_full_saved_ts",
                "kw_counts",
                "kw_hits_detail", "kw_unscanned",
-               "kw_scanned_n", "kw_cleared_n", "kw_unscanned_n", "kw_skipped_n",
+               "kw_scanned_n", "kw_cleared_n", "kw_empty_n", "kw_unscanned_n",
+               "kw_skipped_n",
                "kw_scan_settled", "kw_scan_left",
                "bb_kw_skip_words", "bb_kw_worker_mode", "bb_kw_worker_n",
                "_kw_rescan_flash",
@@ -17953,6 +17954,21 @@ def _kw_note_outcome(item):
     v13.86 FIX KW-SKIP-1: the mails the skip list dropped are counted here, per
     run, from the worker's own tally - so the panel can say how much noise the
     list is removing without a second pass over anything.
+
+    v13.86 FIX KW-EMPTY-1: AND AN EMPTY MAILBOX IS NO LONGER A CLEAN SCAN. The
+    bare `else` caught KW_STATE_EMPTY, so a mailbox that opened and held nothing
+    to read was counted as "scanned clean" - mirandasullivan, every folder empty,
+    and three netzero POP3 inboxes all read as clean zeros in one run. It has its
+    own counter now (kw_empty_n) and its own branch.
+
+    kw_cleared_n is STILL incremented for an empty mailbox, deliberately. The
+    coverage arithmetic in block 106.2 is
+        queued - hits - clean - unscanned - pending
+    and an empty mailbox is a finished account: leaving it out of kw_cleared_n
+    would push it into the leftover figure and the footer would claim scans were
+    still outstanding when none were. The panel subtracts kw_empty_n from
+    kw_cleared_n before printing "scanned clean", so the split is on the display
+    and the arithmetic stays whole.
     """
     state = item.get("state") or KW_STATE_CLEAR
     combo = str(item.get("combo") or "")
@@ -17978,6 +17994,18 @@ def _kw_note_outcome(item):
             str_lit.session_state["kw_unscanned"] = _lst[-KW_BUCKET_MAX:]
             str_lit.session_state["kw_unscanned_n"] = len(
                 str_lit.session_state.get("kw_unscanned") or [])
+        elif state == KW_STATE_EMPTY:
+            # v13.86 FIX KW-EMPTY-1: counted twice on purpose - once as its own
+            # figure, once as a finished non-hit so the coverage sum in 106.2
+            # still balances. The display subtracts the first from the second.
+            n = int(str_lit.session_state.get("kw_empty_n") or 0)
+            str_lit.session_state["kw_empty_n"] = n + 1
+            n = int(str_lit.session_state.get("kw_cleared_n") or 0)
+            str_lit.session_state["kw_cleared_n"] = n + 1
+            _lst = [c for c in (str_lit.session_state.get("kw_unscanned") or [])
+                    if c != combo]
+            str_lit.session_state["kw_unscanned"] = _lst
+            str_lit.session_state["kw_unscanned_n"] = len(_lst)
         else:
             n = int(str_lit.session_state.get("kw_cleared_n") or 0)
             str_lit.session_state["kw_cleared_n"] = n + 1
@@ -24087,6 +24115,20 @@ if _AI is not None:
 # The repaint intervals are also rebound at the bottom of this block (3s panel,
 # 8s export) instead of the 1.2s / 4s set in 087. Nothing about what is CAPTURED
 # changes: the bucket, the ZIP and the files on disk still carry every line.
+#
+# v13.86 FIX KW-EMPTY-1: AND AN EMPTY MAILBOX IS ITS OWN FIGURE, BESIDE THE OTHER
+# THREE. "Scanned clean" was a lie for a mailbox that opened and held nothing to
+# read - four accounts in one run were reported as clean zeros when nothing had
+# been in them to match. _kw_note_outcome() (block 087) now counts those into
+# kw_empty_n, this block mirrors and restores that counter like the rest, draws
+# it in the summary line and gives it a FOURTH CARD beside Messages displayed /
+# Occurrences displayed / Accounts hit. "Scanned clean" on the line is
+# kw_cleared_n MINUS kw_empty_n, because an empty mailbox is still incremented
+# into kw_cleared_n - that is what keeps block 106.2's coverage subtraction
+# correct instead of pushing every empty mailbox into the leftover figure.
+# The card row's paint gate carries the counter too, so a run whose only outcome
+# is empty mailboxes still paints its cards instead of falling through to the
+# "no keyword scan yet" caption.
 _kw_panel = {"head": None, "trace": None, "rescan": None}
 # KW-BTNKEY-1: which surfaces have already been given their Re-scan button this
 # run. Module level, so it resets with every script run - which is exactly the
@@ -24153,10 +24195,13 @@ def _kw_live_state_load():
     the headers and the snippet, no body. Anything that is not a dict is skipped
     and every value is coerced, so a half-written or hand-edited file can only
     cost rows, never raise.
+
+    v13.86 FIX KW-EMPTY-1: `empty_n` is read with the other counters, so the
+    empty-mailbox figure survives the reload it belongs to.
     """
     out = {"lines": [], "rows": [], "counts": {}, "trace": [], "unscanned": [],
            "unscanned_n": 0, "cleared_n": 0, "scanned_n": 0, "skipped_n": 0,
-           "saved_at": ""}
+           "empty_n": 0, "saved_at": ""}
     path = _kw_live_state_path()
     try:
         if not os.path.exists(path):
@@ -24188,7 +24233,8 @@ def _kw_live_state_load():
                                if isinstance(_rc, dict) else {}),
                 })
             out["rows"] = out["rows"][-_KW_LIVE_SAVE_ROWS:]
-            for _k in ("unscanned_n", "cleared_n", "scanned_n", "skipped_n"):
+            for _k in ("unscanned_n", "cleared_n", "scanned_n", "skipped_n",
+                       "empty_n"):
                 try:
                     out[_k] = int(_data.get(_k) or 0)
                 except Exception:
@@ -24197,7 +24243,7 @@ def _kw_live_state_load():
     except Exception:
         return {"lines": [], "rows": [], "counts": {}, "trace": [], "unscanned": [],
                 "unscanned_n": 0, "cleared_n": 0, "scanned_n": 0, "skipped_n": 0,
-                "saved_at": ""}
+                "empty_n": 0, "saved_at": ""}
     return out
 
 def _kw_live_state_save(force=False):
@@ -24223,6 +24269,9 @@ def _kw_live_state_save(force=False):
 
     v13.86 FIX KW-SKIP-1: kw_skipped_n is carried beside the other three, so the
     skipped figure survives a reload with the hits it belongs to.
+
+    v13.86 FIX KW-EMPTY-1: and kw_empty_n is carried beside it for the same
+    reason - the empty-mailbox figure belongs to the same run as the hits.
     """
     now = time.time()
     try:
@@ -24234,6 +24283,7 @@ def _kw_live_state_save(force=False):
         _cleared_n = int(str_lit.session_state.get("kw_cleared_n") or 0)
         _scanned_n = int(str_lit.session_state.get("kw_scanned_n") or 0)
         _skipped_n = int(str_lit.session_state.get("kw_skipped_n") or 0)
+        _empty_n = int(str_lit.session_state.get("kw_empty_n") or 0)
         _detail = list(str_lit.session_state.get("kw_hits_detail") or [])
     except Exception:
         return
@@ -24277,7 +24327,8 @@ def _kw_live_state_save(force=False):
                "unscanned_n": _unsc_n,
                "cleared_n": _cleared_n,
                "scanned_n": _scanned_n,
-               "skipped_n": _skipped_n}
+               "skipped_n": _skipped_n,
+               "empty_n": _empty_n}
     path = _kw_live_state_path()
     tmp = path + ".tmp"
     try:
@@ -24302,6 +24353,8 @@ def _kw_live_state_restore():
     are what carries From, To and the snippet; the bucket lines restored below are
     only a fallback and _kw_rows() dedupes them against these. A restored detail
     row has no body, which is why the snippet is stored in the mirror instead.
+
+    v13.86 FIX KW-EMPTY-1: kw_empty_n is restored with the other three counters.
 
     The caller decides WHEN (see _kw_painted): once per fresh session, never on a
     rerun, so live data is never overwritten and a clear is never undone.
@@ -24328,7 +24381,8 @@ def _kw_live_state_restore():
             str_lit.session_state["kw_unscanned"] = \
                 list(_state["unscanned"])[-_KW_LIVE_UNSC_MAX:]
             _got += 1
-        for _k in ("kw_unscanned_n", "kw_cleared_n", "kw_scanned_n", "kw_skipped_n"):
+        for _k in ("kw_unscanned_n", "kw_cleared_n", "kw_scanned_n", "kw_skipped_n",
+                   "kw_empty_n"):
             if not int(str_lit.session_state.get(_k) or 0):
                 _v = int(_state.get(_k[3:]) or 0)
                 if _v:
@@ -24343,7 +24397,8 @@ def _kw_live_state_restore():
                         f"{len(_state.get('lines') or [])} hit line(s), "
                         f"{len(_state.get('trace') or [])} trace line(s), "
                         f"{int(_state.get('unscanned_n') or 0)} unscanned, "
-                        f"{int(_state.get('skipped_n') or 0)} skipped).")
+                        f"{int(_state.get('skipped_n') or 0)} skipped, "
+                        f"{int(_state.get('empty_n') or 0)} empty mailbox(es)).")
         except Exception:
             pass
     return _got
@@ -24628,6 +24683,11 @@ def _kw_hits_html(rows, counts):
     emitted, so a large run put thousands of html blocks into one delta on every
     paint. _KW_ROW_CAP is applied to the drawn list only; the footer says
     how many of how many, and the bucket and the ZIP still carry every line.
+
+    v13.86 FIX KW-EMPTY-1: AND AN EMPTY MAILBOX IS ITS OWN FIGURE ON THE LINE.
+    kw_cleared_n counts it as a finished non-hit, so the clean figure printed
+    here is kw_cleared_n MINUS kw_empty_n - the empty accounts are shown once, as
+    what they are, instead of being double-counted as clean zeros.
     """
     _occ = (sum(int(v or 0) for v in counts.values())
             or sum(int(r.get("total") or 0) for r in rows))
@@ -24636,6 +24696,13 @@ def _kw_hits_html(rows, counts):
         _clear_n = int(str_lit.session_state.get("kw_cleared_n") or 0)
     except Exception:
         _clear_n = 0
+    try:
+        _empty_n = int(str_lit.session_state.get("kw_empty_n") or 0)
+    except Exception:
+        _empty_n = 0
+    # v13.86 FIX KW-EMPTY-1: an empty mailbox is already inside kw_cleared_n, so
+    # the clean figure subtracts it rather than counting it twice.
+    _clean_n = max(0, _clear_n - _empty_n)
     try:
         _unsc_n = int(str_lit.session_state.get("kw_unscanned_n") or 0)
     except Exception:
@@ -24673,7 +24740,9 @@ def _kw_hits_html(rows, counts):
         "<div style='font-size:13px;margin:0 0 6px 0;opacity:.95'><b>"
         + str(len(rows)) + "</b> hit message(s) &middot; <b>" + str(_occ)
         + "</b> occurrence(s) across <b>" + str(len(_kws)) + "</b> keyword(s)"
-        " &middot; <b>" + str(_clear_n) + "</b> scanned clean"
+        " &middot; <b>" + str(_clean_n) + "</b> scanned clean"
+        + ((" &middot; <b style='color:#38bdf8'>" + str(_empty_n)
+            + "</b> empty mailbox") if _empty_n else "")
         + ((" &middot; <b>" + str(_skip_n) + "</b> skipped by list")
            if _skip_n else "")
         + ((" &middot; <b style='color:#f59e0b'>" + str(_unsc_n)
@@ -24729,7 +24798,7 @@ def _kw_hits_html(rows, counts):
                    + ", the box scrolls. The Keyword Hits bucket and the ZIP "
                    "carry every line.</div>")
 # @@SUB 105.2 KW_HITS_NO_ROWS_GUARD
-    elif not _unsc_n and not _pend_n and not _left_n:
+    elif not _unsc_n and not _pend_n and not _left_n and not _empty_n:
 # @@ENDSUB 105.2
         _n = len(str_lit.session_state.get("kw_hits_results") or [])
         out.append("<div style='font-size:11.5px;opacity:.8'>" + str(_n)
@@ -25287,6 +25356,9 @@ def render_kw_panel():
     the head of this block for why each of the three old faults existed.
     v13.86 FIX KW-FILTER-4: and they are only constructed once there is a row to
     filter, so nothing is offered that cannot be read.
+    v13.86 FIX KW-EMPTY-1: and an empty-mailbox figure counts as content - both
+    guards carry it, so a run whose only outcome was empty mailboxes paints the
+    card row instead of the "no keyword scan yet" caption.
     """
     if not str_lit.session_state.get("bb_kw_panel_show"):
         return
@@ -25308,8 +25380,9 @@ def render_kw_panel():
         trace = list(str_lit.session_state.get("kw_trace") or [])
         rows = _kw_rows()
         unsc_n = int(str_lit.session_state.get("kw_unscanned_n") or 0)
+        empty_n = int(str_lit.session_state.get("kw_empty_n") or 0)
     except Exception:
-        counts, trace, rows, unsc_n = {}, [], [], 0
+        counts, trace, rows, unsc_n, empty_n = {}, [], [], 0, 0
     if not str_lit.session_state.get("_kw_painted"):
         if _kw_live_state_restore() or _kw_rehydrate_here():
             try:
@@ -25317,8 +25390,9 @@ def render_kw_panel():
                 trace = list(str_lit.session_state.get("kw_trace") or [])
                 rows = _kw_rows()
                 unsc_n = int(str_lit.session_state.get("kw_unscanned_n") or 0)
+                empty_n = int(str_lit.session_state.get("kw_empty_n") or 0)
             except Exception:
-                counts, trace, rows, unsc_n = {}, [], [], 0
+                counts, trace, rows, unsc_n, empty_n = {}, [], [], 0, 0
         try:
             str_lit.session_state["_kw_painted"] = True
         except Exception:
@@ -25411,7 +25485,8 @@ def render_kw_panel():
         except Exception:
             pass
 
-    if not counts and not rows and not unsc_n and not trace and not pend_n:
+    if (not counts and not rows and not unsc_n and not trace and not pend_n
+            and not empty_n):
         row_target.caption(
             "No keyword scan yet this run. Hits appear here as they land, with "
             "the account, folder, date, count and headers, and the account and "
@@ -25459,7 +25534,7 @@ def render_kw_panel():
                        for _r in _frows if str(_r.get("email") or "").strip()})
 
     # REPLACE one HTML block - do not open `with row_target` and append.
-    if counts or rows or unsc_n or pend_n:
+    if counts or rows or unsc_n or pend_n or empty_n:
         _html = (
             "<div style='display:flex;gap:10px;margin:6px 0 10px 0;flex-wrap:wrap'>"
             "<div style='flex:1;min-width:104px;background:rgba(139,92,246,.12);"
@@ -25479,6 +25554,16 @@ def render_kw_panel():
             "<div style='font-size:26px;font-weight:800;line-height:1'>"
             + str(_acct_hit_n) + "</div>"
             "<div style='font-size:12px;opacity:.75;margin-top:4px'>Accounts hit</div>"
+            "</div>"
+            # v13.86 FIX KW-EMPTY-1: the fourth card. An empty mailbox is a
+            # finished account, so it is counted, but it is not a verdict about
+            # the keywords - it sits beside the three volume figures, not inside
+            # the clean figure.
+            "<div style='flex:1;min-width:104px;background:rgba(56,189,248,.10);"
+            "border:1px solid rgba(56,189,248,.35);border-radius:12px;padding:12px 14px'>"
+            "<div style='font-size:26px;font-weight:800;line-height:1'>"
+            + str(empty_n) + "</div>"
+            "<div style='font-size:12px;opacity:.75;margin-top:4px'>Scanned, empty mailbox</div>"
             "</div></div>"
             + _kw_hits_html(_frows, _fcounts or counts)
         )
@@ -25758,6 +25843,8 @@ if start_engine_btn:
     # two repaint stamps are plain keys, not widget keys, so they stay.
     # v13.86 FIX KW-CLEAR-GUARD-1: and both clear-arm stamps go too, so a button
     # armed before the run cannot fire on the first press of the next one.
+    # v13.86 FIX KW-EMPTY-1: and the empty-mailbox figure resets with the rest -
+    # it belongs to one run, exactly like the clean and skipped figures beside it.
     str_lit.session_state["kw_counts"] = {}
     str_lit.session_state["kw_trace"] = []
     str_lit.session_state["kw_hits_detail"] = []
@@ -25765,6 +25852,7 @@ if start_engine_btn:
     str_lit.session_state["kw_unscanned_n"] = 0
     str_lit.session_state["kw_scanned_n"] = 0
     str_lit.session_state["kw_cleared_n"] = 0
+    str_lit.session_state["kw_empty_n"] = 0
     str_lit.session_state["kw_skipped_n"] = 0
     str_lit.session_state["_kw_paint_ts"] = 0.0
     str_lit.session_state["_kw_export_ts"] = 0.0
@@ -26142,7 +26230,7 @@ if start_engine_btn:
             finally:
                 if hasattr(thread_local, "state"):
                     try:
-                        _keep = thread_local.state.get("sticky_proxy")
+                        _keep = thread_state_keep(thread_local.state)
                         thread_local.state.clear()
                         if _keep:
                             thread_local.state["sticky_proxy"] = _keep
