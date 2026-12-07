@@ -9913,8 +9913,7 @@ def _write_clean_valid(header, valids):
 #     what "My session payload" counts and what "Free my RAM" trims, and it
 #     carried neither kw_hits_detail (full message bodies, up to 120 of them)
 #     nor kw_counts. The one number the user is told to watch therefore
-#     under-reported exactly the part that grows largest - the same fault
-#     PAYLOAD-1 already fixed for bb_kw_hits, left half-done.
+#     under-reported exactly the part that grows largest.
 # 12. "Delete my RESULT files" EMPTIED THE BUCKETS AND LEFT THE PANEL FULL.
 #     kw_hits_detail, kw_counts and kw_trace were not in the clear list, so the
 #     keyword panel went on showing hits whose files had just been deleted - and
@@ -9926,9 +9925,7 @@ def _write_clean_valid(header, valids):
 # 14. kw_panel_state.json WAS NOT ON THE KEEP LIST. It is the keyword panel's own
 #     gate ("open") and the name of the file the clear button last emptied
 #     ("cleared"). A cache sweep took it, so the panel shut itself and a cleared
-#     hit list came straight back on the next load, because the rehydrate had no
-#     stamp to compare against. It is a preference like theme.json and is on the
-#     keep list now.
+#     hit list came straight back on the next load. A preference, so it is kept.
 #
 # v13.86 - THE PANEL CRASHED THE BROWSER, AND THREE SECTIONS WERE THE REASON
 # -------------------------------------------------------------------------
@@ -9939,11 +9936,9 @@ def _write_clean_valid(header, valids):
 #     preview read for every file in it), a full read and JSON parse of
 #     mem_history.jsonl to redraw the chart, and two file opens plus a line
 #     count over the breach ledger. The file browser, the breach ledger and the
-#     stored history each have their own keyed checkbox now, so a closed section
-#     costs nothing at all and only the metrics row is always drawn.
+#     stored history each have their own keyed checkbox now.
 # 16. THE PANEL COULD NOT GIVE CONTAINER RAM BACK. "Container RAM used" was
-#     visible but there was no action against it - the only RAM button trimmed
-#     the payload and said nothing about the figure it had moved. There is a
+#     visible but there was no action against it. There is a
 #     "Clear my Container RAM used" button beside it now.
 # 17. THE TICK MAP WAS REBUILT FROM A LIST NOTHING KEPT. _res_uids was filled
 #     from a fresh _res_own_files() walk in the body, so the download and delete
@@ -9951,8 +9946,7 @@ def _write_clean_valid(header, valids):
 #     The map is now built only while the browser is open, and the three tick
 #     buttons live in that same gate.
 # 18. A CLOSED BROWSER MUST NOT STRAND TICKS. Opening the browser re-derives
-#     the map from disk, so a file ticked in a previous visit is still selected
-#     after a reload - and a tick whose file has since gone is dropped by
+#     the map from disk, and a tick whose file has since gone is dropped by
 #     _res_selected_paths(), which intersects with the live list every time.
 #
 # v13.86 - THE CLEAR BUTTON REPORTED NOTHING, AND THE PANEL NEVER SAID WHY
@@ -9960,29 +9954,50 @@ def _write_clean_valid(header, valids):
 # 19. ONE FLASH SLOT FOR EVERY BUTTON. _res_flash was a single key that each
 #     callback OVERWROTE. Press "Clear my Container RAM used" and then "Delete my
 #     RESULT files" and the delete message replaced the RAM report before it was
-#     ever painted - so the user pressed clear, saw "Removed 1546 result file(s)"
-#     and concluded the clear had done nothing. It is a QUEUE now: every action
-#     appends, the body paints all of them in order, then drops the queue. No
-#     action can eat another action's report.
+#     ever painted - so the user pressed clear, read "Removed 1546 result
+#     file(s)", and concluded the clear had done nothing. It is a QUEUE now.
 # 20. THE REPORT NOW CARRIES THE NUMBERS. Bytes released, payload before and
-#     after, container figure before and after, and the headroom left. When the
-#     container does not move, it says so AND says why instead of leaving the
-#     user to guess.
+#     after, container figure before and after, headroom left.
 # 21. THE PANEL NOW SAYS THE PAYLOAD IS NOT THE DRIVER. A real reading: payload
 #     16-35 KB against a 3.00 GB container at 89%. Clearing 20 KB cannot move a
 #     2.67 GB bar, so the button looked broken when it was working perfectly.
-#     The composition is printed under the bar - process RSS, everything else
-#     (page cache plus other sessions), and the payload - with the payload's
-#     share of the container as a percentage, and the real levers named.
+#     The composition is printed under the bar with the payload's share.
 # 22. THE PAYLOAD BREAKDOWN WAS BY ENTRY COUNT ONLY, which cannot show a few
 #     huge strings. _res_payload_scan() sizes each key and returns the heaviest
-#     first, so the panel names what is actually resident rather than counting
-#     list items. _res_session_bytes() is a thin wrapper over it and keeps its
-#     signature.
+#     first.
 # 23. THE LOW-RAM WARNING IS MEASURED ON THE CONTAINER, so it fires at 79-94%
 #     whatever the payload is, and its advice ("press Free my RAM") is useless
-#     at 16 KB. A caption says so, and names what does move the figure: a
-#     restart, lower concurrency, and a shorter paste.
+#     at 16 KB. A caption names what does move the figure instead.
+#
+# v13.86 - THE ADMIN VIEW: WHAT IS ACTUALLY IN THERE
+# --------------------------------------------------
+# 24. THE PANEL COULD SAY "RSS 1.21 GB" AND NOTHING ELSE. The user was the only
+#     session on the box, the payload was 2 KB, and there was no way to find out
+#     what the other 1.21 GB was - so the only lever left was guesswork. There
+#     is an admin section now, behind its own gate, with four labelled tables:
+#     SESSIONS (every live session in the process, labelled by its unlocked
+#     prefix, sized, with "you" marked), PROCESS STRUCTURES (the module-level
+#     suspects, sized, each marked safe or not to clear, with the cost of
+#     clearing it), an OBJECT CENSUS (gc counts by type, the table that catches
+#     "400,000 dicts" when no named structure explains a number), and DISK BY
+#     CATEGORY (your files grouped by what they are, with byte totals and what
+#     deleting each group removes).
+# 25. SESSION ENUMERATION IS PRIVATE STREAMLIT API and is therefore guarded
+#     three ways: the runtime import, the manager, and each session's state
+#     attribute. A Streamlit version that renames any of them degrades to an
+#     empty table and a caption saying so - never to a broken page.
+# 26. NOTHING IS CLEARED WITHOUT SAYING WHAT IT COSTS. Every clear button names
+#     its consequence beside it ("one probe re-dials", "cooldowns reset",
+#     "sockets closed"). The two structures that are NOT safe to clear -
+#     alive_pool and _proxy_407 - say so and have no button.
+# 27. SIZES IN THE ADMIN TABLES ARE SHALLOW (sys.getsizeof), deliberately. A
+#     deep repr walk over proxy_meta with a thousand nodes would cost more than
+#     the page it is describing. The census is the deep view; the tables are the
+#     index. Both say which they are.
+# 28. THE RESIDUAL IS NAMED. Whatever the tables do not account for is the
+#     interpreter, the compiled blocks, pandas, the Streamlit element tree and
+#     thread stacks. A verdict line prints that remainder as a number so it can
+#     never be mistaken for something a button would return.
 #
 # WHAT IS AND IS NOT PER USER - stated here because the numbers are easy to
 # misread:
@@ -9991,12 +10006,11 @@ def _write_clean_valid(header, valids):
 #     and ONE container, so VmRSS and the cgroup figure belong to everybody.
 #     The part that IS attributable to one user is their SESSION PAYLOAD - their
 #     result lists, report entries, logs, paste buffer, cached prefilter - and
-#     that is the part that actually drives the OOM kills. It is the only part
-#     the release buttons touch, and neither touches anything on disk.
+#     that is the part that actually drives the OOM kills.
 #   * memory.current INCLUDES PAGE CACHE, which the kernel reclaims before it
-#     kills anything. So the true danger line is further out than the bar looks:
-#     the gap between "Container RAM used" and "This process RSS" is cache plus
-#     other sessions, and most of it can be handed back by the kernel on demand.
+#     kills anything. The gap between "Container RAM used" and "This process
+#     RSS" is cache plus other sessions, and most of it can be handed back by
+#     the kernel on demand.
 #   * "ROM" is disk, and on Streamlit Cloud it is EPHEMERAL. Free space is
 #     container-wide; the FILES are per user because they carry the unlocked
 #     prefix, so yours are viewable and deletable and nobody else's are.
@@ -10004,20 +10018,13 @@ def _write_clean_valid(header, valids):
 # ISOLATION CONTRACT FOR EVERY DELETE AND EVERY DOWNLOAD:
 #   _res_own_files() is the ONLY source of paths. It is a listdir filtered on
 #   os.path.basename(user_file("")) - the unlocked prefix. The selection
-#   callbacks then INTERSECT that list again before acting, so even a stale
-#   widget-key map cannot reach a file outside this user's prefix.
+#   callbacks then INTERSECT that list again before acting.
 #
 # THE HISTORY IS STORED, one JSON object per line, in this user's own file.
-# Streamlit has no background scheduler, so a sample is taken when the script
-# runs - throttled to one per minute, forced by the button, capped at
-# _MEM_MAX_LINES. It grows only while the tab is in use and says so on screen.
+# Throttled to one sample a minute, capped at _MEM_MAX_LINES.
 #
 # Everything degrades to "?" rather than raising: /proc and the cgroup files do
 # not exist off Linux, and a monitor must never be the reason a page dies.
-#
-# Readings are cached for 3s. The metrics row runs on EVERY rerun, and a listdir
-# plus a walk per keystroke is exactly the kind of per-rerun cost this file has
-# already been bitten by.
 # ==========================================================================
 _RES_SESSION_KEYS = (
     "valid_results", "wrong_results", "need_app_results", "login_drop_results",
@@ -10026,39 +10033,15 @@ _RES_SESSION_KEYS = (
     # v13.79 WAVE 6: keyword hits are a session list like any other bucket, so
     # they are counted in "my payload" and trimmed by "Free my RAM".
     "kw_hits_results",
-    # v13.86 FIX PAYLOAD-1: bb_kw_hits is the READER's copy of the same hits -
-    # a second full email:password list, trimmed by "Free my RAM" and counted by
-    # nothing, so the one figure the user is told to watch omitted one of the two
-    # lists that grow largest.
+    # v13.86 FIX PAYLOAD-1: bb_kw_hits is the READER's copy of the same hits.
     "bb_kw_hits",
-    # v13.86 FIX PAYLOAD-2: and the same omission twice more, on the heavier
-    # pair. kw_hits_detail holds up to KW_DETAIL_MAX message BODIES (2000
-    # characters each) and kw_counts a per-keyword tally; neither was counted
-    # and neither was trimmed, so a keyword-heavy run's biggest resident cost was
-    # invisible in the figure and untouched by the button that exists to release
-    # it. Both are counted and trimmed now.
+    # v13.86 FIX PAYLOAD-2: the detail ring carries the bodies themselves.
     "kw_hits_detail", "kw_counts",
     "log_lines", "report_entries", "startup_entries", "pre_dns_failed",
     "pre_smtp_failed", "bb_reader_msgs", "_dbg_log", "_res_dl",
 )
-# Never deleted by the cache sweep: the working pool, the stored history, and
-# everything that is a preference rather than a rebuildable artefact.
-# FIX KEEP-LIST (v13.69): reader_state.json and disposable_domains.txt were
-# missing, so "Delete my cache files" wiped the Mailbox Reader's remembered
-# account (the picker fell back to the first valid combo) and deleted the
-# fetched disposable blocklist, which then had to be re-downloaded from GitHub.
-# reader_state is a preference like theme.json; the disposable list is
-# REBUILDABLE but only over the network, so it belongs on the keep side too.
-# v13.70: notifications.jsonl and notify_seen.json were the same story - the
-# sweep took the entire alert history and the seen marker with it, so the badge
-# reset to zero and every past RAM/disk warning vanished on the next load.
-# v13.86: breach_history.jsonl and breach_state.json are the breach ledger and
-# its saved results - history, not cache. A sweep used to take both.
-# v13.86 FIX KW-KEEP-1: kw_panel_state.json is the keyword panel's gate and the
-# stamp of the file it was last cleared from. Deleting it closed the panel and
-# let a cleared hit list rehydrate itself back on the next load. A preference,
-# so it is kept.
-# NOTE: this stays a TUPLE - block 080 rebuilds it as tuple(...) + (proxy srcs).
+# Never deleted by the cache sweep. NOTE: this stays a TUPLE - block 080
+# rebuilds it as tuple(...) + (proxy srcs).
 _RES_KEEP_SUFFIX = (
     "clean_valid_accounts.txt", "settings.json", "paste_accounts.txt",
     "inspect_cat.txt", "theme.json", "download_presets.json", "proxies.txt",
@@ -10072,29 +10055,16 @@ _MEM_MAX_LINES = 1500
 _MEM_SAMPLE_SECONDS = 60.0
 _MEM_CHART_POINTS = 120
 _PREVIEW_BYTES = 200000
-# FIX PREVIEW-CAP (v13.69): _res_prev is trimmed to the newest N entries AND to
-# a byte budget. The entry cap alone allowed 300 x 200 KB, i.e. tens of MB of
-# strings living in session_state - which is the payload that causes the OOM
-# kills, not the entry count.
-# v13.70: 300 entries / 8 MB was still a 8 MB ceiling held in a 1 GB container
-# for a preview nobody scrolls back to. 80 / 3 MB.
 _PREVIEW_CACHE_ENTRIES = 80
 _PREVIEW_CACHE_BYTES = 3000000
-# v13.63: the results directory is <hash>_mail_results, NOT mail_results - the
-# basename is prefixed like every other per-user path. Testing for the bare name
-# meant "Delete my cache files" skipped nothing and took the results with it,
-# while "Delete my RESULT files" only ever matched clean_valid.
 _RES_DIR_NAME = os.path.basename(user_file("mail_results"))
 
-# v13.63: OWNER GATE. After Forget passkey and a second unlock in this tab,
-# session_state still holds the previous user's snapshot, throttle stamp, ticks
-# and staged download - so the new user saw the previous user's FILENAMES and
-# could have downloaded the previous user's bytes. Cleared before any widget.
+# v13.63: OWNER GATE. Cleared before any widget.
 _RES_OWNER_KEY = "_res_owner"
 _res_owner = _cache_owner()
 if str_lit.session_state.get(_RES_OWNER_KEY) != _res_owner:
     for _k in ("_res_snap", "_mem_last", "_res_flash", "_res_uids",
-               "_res_prev", "_res_dl"):
+               "_res_prev", "_res_dl", "_res_gc_top"):
         str_lit.session_state.pop(_k, None)
     for _k in [k for k in list(str_lit.session_state.keys())
                if str(k).startswith("reschk_")]:
@@ -10104,10 +10074,8 @@ if str_lit.session_state.get(_RES_OWNER_KEY) != _res_owner:
 # Seeded, not defaulted: a keyed widget given a default AND a session value is
 # the "created with a default value but also had its value set via the Session
 # State API" warning.
-# v13.86 FIX PANEL-COST-1: the three section gates are seeded with the rest, so
-# a fresh user and a fresh reload both start with every heavy section CLOSED.
 for _k in ("res_open", "res_confirm", "res_files_open", "res_hist_open",
-           "res_breach_open"):
+           "res_breach_open", "res_admin_open"):
     if _k not in str_lit.session_state:
         str_lit.session_state[_k] = False
 
@@ -10116,11 +10084,8 @@ def _res_say(level, message):
     """Queue one message. The body paints the queue, then drops it.
 
     v13.86 FIX FLASH-QUEUE-1: this was a SINGLE session key that every callback
-    overwrote. Press "Clear my Container RAM used" and then "Delete my RESULT
-    files" and the delete message replaced the RAM report before it was painted
-    - the user pressed clear, read "Removed 1546 result file(s)", and concluded
-    the clear had done nothing. A queue cannot lose a message to a later press,
-    and the last six are kept so a three-press sequence is still readable.
+    overwrote, so a later press erased an earlier action's report before it was
+    painted. A queue cannot lose a message, and the last six are kept.
     """
     _q = str_lit.session_state.get("_res_flash")
     if isinstance(_q, list):
@@ -10134,12 +10099,7 @@ def _res_say(level, message):
 
 
 def _res_fmt(n):
-    """Human bytes, or "?" when the reading is genuinely unavailable.
-
-    v13.70: a missing reading used to arrive here as 0 and render "0 B", which
-    reads as a real zero - "no RAM in use". Anything that is not a number is
-    "?" now, and 0 renders "0 B" only when it really is zero.
-    """
+    """Human bytes, or "?" when the reading is genuinely unavailable."""
     try:
         n = float(n)
     except Exception:
@@ -10156,14 +10116,9 @@ def _res_fmt(n):
 def _res_uid(path):
     """A stable, filesystem-independent widget-key fragment for one path.
 
-    v13.86 FIX UID-1: THE DIGEST WAS 4 HEX. 65,536 slots sounds ample, but the
-    key is reschk_<tail>_<digest> over the WHOLE path, and the tail is only the
-    last 70 characters - two result files in the same directory whose names
-    differ early ("valid_20260101_101010.txt" vs "wrong_20260101_101010.txt")
-    share a tail AND a directory, so only the digest separates them, and at 4
-    hex two of a few hundred files collide with about one chance in a hundred.
-    A collision means ticking one row ticks another, and "Delete ticked" then
-    removes a file the user never selected. 8 hex is 4.3 billion slots.
+    v13.86 FIX UID-1: the digest was 4 hex, and two files in one directory whose
+    names differ early share the tail, so a collision ticked the wrong row. 8 hex
+    is 4.3 billion slots.
     """
     _tail = re.sub(r"[^A-Za-z0-9]+", "_", str(path))[-70:]
     return _tail + "_" + hashlib.sha1(str(path).encode("utf-8")).hexdigest()[:8]
@@ -10184,6 +10139,17 @@ def _res_proc_mem():
     except Exception:
         pass
     return rss, peak
+
+
+def _res_threads():
+    try:
+        with open("/proc/self/status", encoding="utf-8", errors="ignore") as _fh:
+            for _line in _fh:
+                if _line.startswith("Threads:"):
+                    return int(_line.split()[1])
+    except Exception:
+        pass
+    return 0
 
 
 def _res_cgroup_read(paths):
@@ -10222,7 +10188,7 @@ def _res_disk():
 
 
 def _res_value_bytes(value):
-    """Rough bytes for one session value. Never raises."""
+    """Rough DEEP bytes for one session value. Never raises."""
     try:
         if isinstance(value, str):
             return len(value)
@@ -10245,15 +10211,22 @@ def _res_value_bytes(value):
         return 0
 
 
-def _res_payload_scan():
-    """(total_bytes, [(key, bytes)]) for THIS session's payload, heaviest first.
+def _res_shallow(obj):
+    """Shallow sys.getsizeof, for the admin tables.
 
-    v13.86 FIX PAYLOAD-BREAKDOWN-1: the panel only ever counted ENTRIES per key,
-    which cannot show a handful of huge strings - and the things that actually
-    hurt here are bodies and paste text, not list lengths. Each key is sized, the
-    list is sorted by size, and the caller prints the top few. The same pass
-    gives the total, so this is one walk, not two.
+    v13.86 FIX ADMIN-SHALLOW-1: a deep repr walk over proxy_meta with a thousand
+    nodes costs more than the page it describes. The census is the deep view;
+    these tables are an index and say so.
     """
+    try:
+        import sys as _sys
+        return int(_sys.getsizeof(obj))
+    except Exception:
+        return 0
+
+
+def _res_payload_scan():
+    """(total_bytes, [(key, bytes)]) for THIS session's payload, heaviest first."""
     _ss = str_lit.session_state
     _per = {}
     for _k in _RES_SESSION_KEYS:
@@ -10288,14 +10261,290 @@ def _res_session_bytes():
     return _res_payload_scan()[0]
 
 
-def _res_own_files():
-    """Every file on disk carrying THIS user's prefix. Never another user's.
+# --------------------------------------------------------------------------
+# v13.86 ADMIN - WHAT IS ACTUALLY IN THE PROCESS
+# --------------------------------------------------------------------------
+def _res_state_dict(session):
+    """Best-effort plain dict of another session's state. Never raises.
 
-    v13.63b: a prefixed DIRECTORY is walked. It was files-only, so
-    <prefix>_mail_results - where every result, the resume record and the
-    clean-valid merge file actually live - was rejected by os.path.isfile() and
-    never listed at all.
+    v13.86 FIX ADMIN-SESSIONS-1: this is private Streamlit API and is therefore
+    probed in order rather than assumed. A renamed attribute costs the table, not
+    the page.
     """
+    _st = getattr(session, "_session_state", None)
+    if _st is None:
+        return {}
+    for _attr in ("_new_session_state", "_state", "_old_session_state"):
+        _got = getattr(_st, _attr, None)
+        if isinstance(_got, dict):
+            return _got
+    try:
+        return dict(_st)
+    except Exception:
+        return {}
+
+
+def _res_sessions():
+    """[(label, sid, bytes, top_key, keys, is_me)] for every live session.
+
+    The label is the session's own unlocked prefix, read out of its state, so a
+    second connected user appears with their prefix beside their cost. The admin
+    can then see whose payload is whose without a debugger.
+    """
+    _out = []
+    try:
+        from streamlit.runtime import get_instance
+        _mgr = get_instance()._session_mgr
+        _sessions = list(_mgr.list_active_sessions())
+    except Exception:
+        return _out
+    try:
+        from streamlit.runtime.scriptrunner import get_script_run_ctx
+        _me = getattr(get_script_run_ctx(), "session_id", "")
+    except Exception:
+        _me = ""
+    for _s in _sessions:
+        _state = _res_state_dict(_s)
+        _label = ""
+        for _k in ("_res_owner", "_input_owner", "_kw_run_owner", "_cs_owner",
+                   "_cache_owner_key", "_gate_scope"):
+            _v = _state.get(_k)
+            if isinstance(_v, str) and _v.strip():
+                _label = _v.strip()[:40]
+                break
+        _total = 0
+        _top = ""
+        _top_b = -1
+        _keys = 0
+        for _k, _v in _state.items():
+            if isinstance(_k, str) and _k.startswith("reschk_"):
+                continue
+            _b = _res_value_bytes(_v)
+            if _b:
+                _keys += 1
+                _total += _b
+                if _b > _top_b:
+                    _top_b = _b
+                    _top = str(_k)[:40]
+        _sid = str(getattr(_s, "id", "") or "")
+        _out.append((_label or "(no prefix yet)", _sid[:8], _total,
+                     _top or "-", _keys, _sid == _me))
+    _out.sort(key=lambda _r: -_r[2])
+    return _out
+
+
+def _res_admin_structs():
+    """[(label, count, shallow_bytes, safe, clear_key, cost)] for process state.
+
+    v13.86 FIX ADMIN-STRUCTS-1: every one of these lives in module state or
+    STATE, is shared by the whole process, and is exactly what a 1.21 GB RSS is
+    made of when a session payload is 2 KB. Guarded with globals().get, because
+    _bb_probe_cache only exists when hosts.py failed to import.
+    """
+    _g = globals()
+    _rows = []
+
+    def _add(label, obj, safe, key, cost):
+        if obj is None:
+            return
+        try:
+            _n = len(obj) if hasattr(obj, "__len__") else 1
+        except Exception:
+            _n = 1
+        _rows.append((label, int(_n), _res_shallow(obj), safe, key, cost))
+
+    _st = _g.get("STATE") if isinstance(_g.get("STATE"), dict) else {}
+    _add("diag_cache - the built diagnostic bundle text", _st.get("diag_cache"),
+         "yes", "diag_cache", "rebuilds on the next open")
+    _add("selftest - last direct self-test text", _st.get("selftest"),
+         "yes", "selftest", "re-run the self-test")
+    _add("mail_spot - last mail-destination spot check", _st.get("mail_spot"),
+         "yes", "mail_spot", "refills on the next probe")
+    _add("STARTUP_BUFFER - the process-wide activity ledger",
+         _g.get("_STARTUP_BUFFER"), "yes", "startup", "log history only")
+    _add("_bb_probe_cache - proxy probe results", _g.get("_bb_probe_cache"),
+         "yes", "probe_cache", "one probe re-dials each")
+    _add("proxy_meta - score/geo per node", _g.get("proxy_meta"),
+         "yes", "proxy_meta_dead", "dead rows only, keeps good nodes")
+    _add("probe_stats - last probe record per node", _g.get("probe_stats"),
+         "yes", "probe_stats", "the next probe refills it")
+    _add("alive_pool - armed nodes", _g.get("alive_pool"),
+         "no", "", "rebuilt by the next probe")
+    _add("_proxy_407 - per-node strike counts", _g.get("_proxy_407"),
+         "no", "", "rebuilt by probes")
+    _add("_GR_CAND_CACHE - Global resolver proxy candidates",
+         _g.get("_GR_CAND_CACHE"), "yes", "gr_cand", "20s TTL anyway")
+    _add("_GR_SKIPPED_IPS - resolver cooldowns", _g.get("_GR_SKIPPED_IPS"),
+         "yes", "gr_skip", "cooldowns reset")
+    _add("_GR_IP_FAIL_COUNTS - resolver fail counts", _g.get("_GR_IP_FAIL_COUNTS"),
+         "yes", "gr_fail", "counts reset")
+    _add("_GR_PROXY_SESSIONS - live curl_cffi sockets",
+         _g.get("_GR_PROXY_SESSIONS"), "yes", "gr_sess", "sockets closed")
+    _add("_GR_WARMED_ENDPOINTS - warmed cookies per proxy",
+         _g.get("_GR_WARMED_ENDPOINTS"), "yes", "gr_warm", "re-warms once")
+    _pool = _g.get("_kw_pool")
+    if _pool is not None:
+        try:
+            _w = int(getattr(_pool, "_max_workers", 0) or 0)
+        except Exception:
+            _w = 0
+        _rows.append(("_kw_pool - keyword scan threads", _w, 0, "no", "",
+                      "the pool swaps itself"))
+    return _rows
+
+
+def _res_disk_categories():
+    """[(category, files, bytes, what deleting removes)] for THIS user only."""
+    _groups = {"Results": [0, 0, "result bodies, buckets, clean-valid merge"],
+               "Breach ledger": [0, 0, "breach cache, history, trace"],
+               "History": [0, 0, "memory history, keyword trace mirror"],
+               "Settings & preferences": [0, 0, "theme, presets, saved paste, pool"],
+               "Cache & scratch": [0, 0, "rebuildable artefacts only"]}
+    _pfx = os.path.basename(user_file("")) or ""
+    for _p in _res_own_files():
+        _base = os.path.basename(_p)
+        if _pfx and _base.startswith(_pfx + "_"):
+            _base = _base[len(_pfx) + 1:]
+        if _res_is_result_file(_p) or _base == "clean_valid_accounts.txt":
+            _g = "Results"
+        elif _base.startswith("breach_"):
+            _g = "Breach ledger"
+        elif _base in ("mem_history.jsonl", "kw_trace_full.json"):
+            _g = "History"
+        elif _base in _RES_KEEP_SUFFIX:
+            _g = "Settings & preferences"
+        else:
+            _g = "Cache & scratch"
+        try:
+            _sz = os.path.getsize(_p)
+        except Exception:
+            _sz = 0
+        _groups[_g][0] += 1
+        _groups[_g][1] += _sz
+    return [(_k, _v[0], _v[1], _v[2]) for _k, _v in _groups.items()]
+
+
+def _res_gc_census():
+    """[(type_name, count)] top 15 by count. Deep view; run on demand."""
+    try:
+        import gc as _gc
+        _c = {}
+        for _o in _gc.get_objects():
+            _t = type(_o).__name__
+            _c[_t] = _c.get(_t, 0) + 1
+        return sorted(_c.items(), key=lambda _kv: -_kv[1])[:15]
+    except Exception:
+        return []
+
+
+def _on_admin_clear(key):
+    """Clear one process structure by its clear key. Never raises."""
+    _g = globals()
+    _done = ""
+    try:
+        if key == "diag_cache":
+            if isinstance(_g.get("STATE"), dict):
+                STATE["diag_cache"] = {"ts": 0.0, "text": "", "user": ""}
+            _done = "diagnostic bundle dropped"
+        elif key == "selftest":
+            if isinstance(_g.get("STATE"), dict):
+                STATE.pop("selftest", None)
+            _done = "self-test text dropped"
+        elif key == "mail_spot":
+            if isinstance(_g.get("STATE"), dict):
+                STATE.pop("mail_spot", None)
+            _done = "mail spot record dropped"
+        elif key == "startup":
+            _buf = _g.get("_STARTUP_BUFFER")
+            _lock = _g.get("_STARTUP_BUFFER_LOCK")
+            if isinstance(_buf, list):
+                if _lock is not None:
+                    with _lock:
+                        _buf[:] = []
+                        _seen = _g.get("_STARTUP_SEEN")
+                        if isinstance(_seen, set):
+                            _seen.clear()
+                else:
+                    _buf[:] = []
+                _done = "startup ledger emptied"
+        elif key == "probe_cache":
+            _pc = _g.get("_bb_probe_cache")
+            if isinstance(_pc, dict):
+                _pc.clear()
+                _done = "probe cache emptied"
+        elif key == "proxy_meta_dead":
+            _pm = _g.get("proxy_meta")
+            _lock = _g.get("proxy_lock")
+            if isinstance(_pm, dict):
+                def _drop():
+                    for _k, _m in list(_pm.items()):
+                        if (isinstance(_m, dict) and not _m.get("success", 0)
+                                and (_m.get("fails", 0) >= 10
+                                     or _m.get("score", 50) < 5)):
+                            _pm.pop(_k, None)
+                if _lock is not None:
+                    with _lock:
+                        _drop()
+                else:
+                    _drop()
+                _done = "dead and low-score nodes forgotten"
+        elif key == "probe_stats":
+            _ps = _g.get("probe_stats")
+            _lock = _g.get("probe_stats_lock")
+            if isinstance(_ps, dict):
+                if _lock is not None:
+                    with _lock:
+                        _ps.clear()
+                else:
+                    _ps.clear()
+                _done = "probe records emptied"
+        elif key == "gr_cand":
+            _c = _g.get("_GR_CAND_CACHE")
+            if isinstance(_c, dict):
+                _c.clear()
+                _done = "resolver candidate cache emptied"
+        elif key == "gr_skip":
+            _s = _g.get("_GR_SKIPPED_IPS")
+            if isinstance(_s, dict):
+                _s.clear()
+                _done = "resolver cooldowns reset"
+        elif key == "gr_fail":
+            _f = _g.get("_GR_IP_FAIL_COUNTS")
+            if isinstance(_f, dict):
+                _f.clear()
+                _done = "resolver fail counts reset"
+        elif key == "gr_warm":
+            _w = _g.get("_GR_WARMED_ENDPOINTS")
+            if isinstance(_w, set):
+                _w.clear()
+                _done = "warm markers dropped"
+        elif key == "gr_sess":
+            _ss = _g.get("_GR_PROXY_SESSIONS")
+            if isinstance(_ss, dict):
+                for _sess in list(_ss.values()):
+                    try:
+                        _sess.close()
+                    except Exception:
+                        pass
+                _ss.clear()
+                _w = _g.get("_GR_WARMED_ENDPOINTS")
+                if isinstance(_w, set):
+                    _w.clear()
+                _done = "resolver sockets closed"
+    except Exception as _e:
+        _res_say("warning", f"Clear failed: {_e}")
+        return
+    str_lit.session_state.pop("_res_snap", None)
+    _res_say("success", _done or "Nothing to clear there.")
+
+
+def _on_admin_census():
+    str_lit.session_state["_res_gc_top"] = _res_gc_census()
+    _res_say("success", "Object census taken.")
+
+
+def _res_own_files():
+    """Every file on disk carrying THIS user's prefix. Never another user's."""
     _pfx = os.path.basename(user_file("")) or ""
     _out = []
     if not _pfx:
@@ -10324,13 +10573,7 @@ def _res_own_files():
 
 
 def _res_is_result_file(path):
-    """True for a file inside THIS user's results directory, bodies included.
-
-    v13.86: a keyword body lives in <results>/kw_hits_<stamp>/, one level deeper
-    than the directory this tested for - so a body counted as a CACHE file and
-    "Delete my cache files" removed it while "Delete my RESULT files" left it.
-    A kw_hits_* parent is a result parent.
-    """
+    """True for a file inside THIS user's results directory, bodies included."""
     if not _RES_DIR_NAME:
         return False
     _parent = os.path.basename(os.path.dirname(path))
@@ -10338,11 +10581,7 @@ def _res_is_result_file(path):
 
 
 def _res_snapshot():
-    """One cached reading. Every figure is taken from the same instant.
-
-    v13.86 FIX PANEL-COST-1: the 3s cache is what keeps this off the hot path.
-    It is also what _mem_sample() reads, so a sample never costs a second walk.
-    """
+    """One cached reading. Every figure is taken from the same instant."""
     _now = time.time()
     _cached = str_lit.session_state.get("_res_snap") or {}
     if _cached and (_now - _cached.get("ts", 0.0)) < 3.0:
@@ -10355,8 +10594,6 @@ def _res_snapshot():
             _own_b += os.path.getsize(_p)
         except Exception:
             pass
-    # v13.70: ONE statvfs. It used to be called twice, once per figure, so the
-    # total and the free value in one row could be measured at two instants.
     _d_total, _d_free = _res_disk()
     _sess, _sess_top = _res_payload_scan()
     _snap = {
@@ -10377,17 +10614,7 @@ def _res_snapshot():
 
 
 def _res_delete(paths):
-    """Delete the files, then drop every directory the delete left EMPTY.
-
-    v13.86 FIX PRUNE-1: each keyword body sits in its own kw_hits_<stamp>_<acct>
-    folder, and this removed the file and walked away from the folder. A cleared
-    session therefore kept a tree of empty directories - _res_own_files() walks
-    that tree on every load, so every later walk paid for them while the file
-    browser listed nothing at all. Only EMPTY directories are removed, only
-    under this user's own results directory, and the loop climbs: a folder that
-    still holds one surviving body stops it. The results directory itself is
-    never removed.
-    """
+    """Delete the files, then drop every directory the delete left EMPTY."""
     _gone = 0
     _dirs = set()
     for _p in paths:
@@ -10411,11 +10638,7 @@ def _res_delete(paths):
 
 
 def _res_preview(path):
-    """(text, note). 200 KB cap, cached on (mtime, size). Never raises.
-
-    ANY file type is viewable: a binary file is decoded with errors=replace and
-    labelled, so a zip still shows its header bytes instead of an error.
-    """
+    """(text, note). 200 KB cap, cached on (mtime, size). Never raises."""
     _cache = str_lit.session_state.get("_res_prev")
     if not isinstance(_cache, dict):
         _cache = {}
@@ -10443,9 +10666,6 @@ def _res_preview(path):
     else:
         _note = f"{_size:,} bytes"
     _cache[path] = (_sig, _text, _note)
-    # FIX PREVIEW-CAP (v13.69): the entry ceiling is kept, and a byte ceiling is
-    # added beside it. Oldest goes first, and at least the entry just added
-    # always survives.
     if len(_cache) > _PREVIEW_CACHE_ENTRIES:
         _cache = dict(list(_cache.items())[-_PREVIEW_CACHE_ENTRIES:])
     if len(_cache) > 1:
@@ -10476,16 +10696,7 @@ def _res_selected_paths():
 
 
 def _res_forget_ticks(paths):
-    """Drop the tick keys AND the uid-map entries for `paths`.
-
-    v13.63b: this ASSIGNED False, because popping a live widget key was thought
-    unreliable. v13.70: it is not unreliable HERE - every caller is an on_click
-    callback, and a callback runs BEFORE the script body, so the checkbox it
-    names does not exist yet at pop time and is re-created with its default on
-    the next render. Assigning False left a dead reschk_* key and a dead map
-    entry behind for the life of the session, so a few hundred deleted files
-    meant a few hundred keys nothing would ever clean up.
-    """
+    """Drop the tick keys AND the uid-map entries for `paths`."""
     _map = str_lit.session_state.get("_res_uids")
     for _p in paths:
         _uid = _res_uid(_p)
@@ -10537,12 +10748,7 @@ def _mem_write(rows):
 
 
 def _mem_sample(force=False):
-    """Append one sample. Throttled, so a fast rerun loop cannot flood the file.
-
-    Read and append are under file_write_lock, so two tabs of the SAME user
-    sampling at the same instant cannot lose one another's line. It is an RLock,
-    so re-entering from a callback that already holds it is safe.
-    """
+    """Append one sample. Throttled, so a fast rerun loop cannot flood the file."""
     _now = time.time()
     _last = float(str_lit.session_state.get("_mem_last") or 0.0)
     if not force and (_now - _last) < _MEM_SAMPLE_SECONDS:
@@ -10675,24 +10881,12 @@ def _on_clear_staged():
 # bulk release actions
 # --------------------------------------------------------------------------
 def _res_trim_payload():
-    """Trim MY payload and drop MY caches. Returns bytes released (approx).
-
-    v13.86 FIX RAM-CLEAR-1: this body used to live inside _on_free_ram, so the
-    Container RAM button could only re-call that callback and inherit its single
-    fixed message. It is a function now, it RETURNS the delta, and both buttons
-    report their own numbers. Nothing on disk is touched.
-    """
+    """Trim MY payload and drop MY caches. Returns bytes released (approx)."""
     _ss = str_lit.session_state
     _before = _res_session_bytes()
     for _k, _keep in (("report_entries", 300), ("log_lines", 200),
                       ("startup_entries", 200), ("_dbg_log", 100),
-                      # v13.79 WAVE 6: keyword hits carry a body each, so they
-                      # are the heaviest list here and the first thing to trim.
                       ("kw_hits_results", 200), ("bb_kw_hits", 20),
-                      # v13.86 FIX PAYLOAD-2: and the detail ring is heavier
-                      # still - it carries the bodies themselves - so it is
-                      # trimmed hardest. The bucket and the bodies on disk keep
-                      # every hit; only the on-screen detail ring is cut.
                       ("kw_hits_detail", 30)):
         try:
             _v = _ss.get(_k) or []
@@ -10707,8 +10901,6 @@ def _res_trim_payload():
             _ss.pop(_k, None)
         except Exception:
             pass
-    # The diagnostic bundle and the self-test text are big strings cached in
-    # process STATE; drop them only when they are MINE.
     try:
         if (STATE.get("diag_cache") or {}).get("user") == _cache_owner():
             STATE["diag_cache"] = {"ts": 0.0, "text": "", "user": ""}
@@ -10736,16 +10928,11 @@ def _on_free_ram():
 def _on_clear_container_ram():
     """The same release, reported against the cgroup figure.
 
-    v13.86 FIX RAM-CLEAR-2: "Container RAM used" was a readout with no action
-    beside it. This is that action - it trims MY payload, drops MY caches,
-    collects garbage and takes a fresh sample, then reads the container figure
-    again so the drop (or the absence of one) is on screen instead of inferred.
-
-    The report is deliberately honest and deliberately numeric: bytes released,
-    payload before and after, container before and after, and the headroom left.
-    memory.current includes page cache and EVERY other session, so a small drop
-    is normal and a rise is not a failure - both are said out loud, because the
-    previous version reported neither and the button looked dead while working.
+    v13.86 FIX RAM-CLEAR-2: the report is deliberately numeric and honest -
+    bytes released, payload before and after, container before and after,
+    headroom left, and the payload's share of the total. memory.current includes
+    page cache and every other session, so a small drop is normal and a rise is
+    not a failure; both are said out loud.
     """
     _used_before = _res_cgroup_used()
     _lim_now = _res_cgroup_limit()
@@ -10814,12 +11001,7 @@ def _on_clear_cache_files():
 
 
 def _on_clear_result_files():
-    """Delete MY result files AND the buckets holding them. Keeps the paste box.
-
-    v13.70: the _pfx assignment here was dead - it was computed and then never
-    read, because the filter below matches on the DIRECTORY name and on the
-    clean-valid suffix, both of which already carry the prefix.
-    """
+    """Delete MY result files AND the buckets holding them. Keeps the paste box."""
     _victims = []
     for _p in _res_own_files():
         _base = os.path.basename(_p)
@@ -10842,29 +11024,16 @@ def _on_clear_result_files():
                    ("zip_name", ""), ("engine_has_run", False),
                    ("clean_valid_count", 0), ("run_valid_count", 0),
                    ("_bb_prefilter_cache", None), ("_res_snap", None),
-                   ("_res_prev", None),
-                   # FIX KW-EMPTY-1: this was None, where block 037 seeds a list
-                   # and _kw_rows() then reads it through `list(x or [])` - a
-                   # None that worked only because of that fallback. It is a
-                   # list now, the same shape everything else in this loop uses.
-                   ("bb_kw_hits", [])):
+                   ("_res_prev", None), ("bb_kw_hits", [])):
         try:
             _ss[_k] = _v
         except Exception:
             pass
-    # FIX KW-PANEL-1: THE PANEL KEPT THE DELETED HITS. The files were removed and
-    # every bucket was emptied, but the three keys the keyword panel renders from
-    # were not - so the panel went on listing hits, with their occurrence table
-    # and their whole scan trace, for hits whose files and bodies no longer
-    # existed. Nothing else in the app clears these three; the run-start reset in
-    # block 105 is the only other place, and that is not reached from here.
     for _k, _v in (("kw_hits_detail", []), ("kw_trace", []), ("kw_counts", {})):
         try:
             _ss[_k] = _v
         except Exception:
             pass
-    # v13.86 FIX KW-KEEP-2: and the rehydrate stamp, or the next load would pull
-    # the deleted hits straight back out of the bucket files.
     try:
         _ss.pop("_kw_rehydrated_stamp", None)
     except Exception:
@@ -10879,17 +11048,6 @@ def _on_clear_result_files():
 
 # --------------------------------------------------------------------------
 # v13.86 - THE BREACH LEDGER, ON ITS OWN BUTTONS
-#
-# breach.py and pages/8_Breach.py keep a per-user answer cache, a result state
-# file and an append-only history. They are that page's own files and they carry
-# this user's prefix like everything else, so they are listed in the browser
-# above too - but a cache sweep should not take the HISTORY, which is why both
-# history files are on _RES_KEEP_SUFFIX. These buttons are the explicit way to
-# clear them without hunting the file list.
-#
-# v13.86 FIX PANEL-COST-1: this whole section is behind its own keyed checkbox.
-# _breach_counts() opens the cache file and the history file and counts lines,
-# and it used to do that on every rerun.
 # --------------------------------------------------------------------------
 _BREACH_FILES = ("breach_cache.json", "breach_history.jsonl",
                  "breach_state.json", "breach_trace.jsonl")
@@ -10965,9 +11123,6 @@ if _res_flash:
 # shut. It is throttled, so this is one cheap call per minute.
 _mem_sample()
 
-# v13.63b: A CHECKBOX, not an expander. An expander keeps no state, so every
-# click collapsed it - which is what made the buttons look dead. The checkbox
-# persists, so the panel stays open while you work in it.
 _res_open = str_lit.checkbox("🖥️ Resources, startup ledger & under-the-hood display",
                              key="res_open")
 
@@ -11002,9 +11157,7 @@ if _res_open:
             _pct, text=f"{_pct * 100:.0f}% of the {_res_fmt(_lim)} container limit"
                        + ("" if _used else "  (limit file unreadable - the bar is on RSS)"))
 
-    # v13.86 FIX RAM-COMPOSITION-1: WHAT THE BAR IS MADE OF. Without this the
-    # panel invites exactly one reading - "89% is high, my clear button is
-    # broken" - when the payload can be 16 KB against 2.67 GB. RSS is subtracted
+    # v13.86 FIX RAM-COMPOSITION-1: WHAT THE BAR IS MADE OF. RSS is subtracted
     # from the container figure, so the two lines never double count.
     if _used and _rss:
         _other = max(0, _used - _rss)
@@ -11025,8 +11178,7 @@ if _res_open:
         str_lit.caption(
             f"Headroom to the limit: **{_res_fmt(max(0, _lim - _used))}**. Streamlit "
             f"Cloud kills the container when that reaches zero, and the kill lands "
-            f"before any handler in this file can run - which is why this panel "
-            f"exists and why the run keeps its payload small.")
+            f"before any handler in this file can run.")
 
     _rm1, _rm2, _rm3, _rm4 = str_lit.columns(4)
     _rm1.metric("My session payload", _res_fmt(_sess),
@@ -11058,9 +11210,6 @@ if _res_open:
         str_lit.caption("⬆ Turn that on first - every delete button is disabled while "
                         "it is off.")
 
-    # v13.86 FIX RAM-CLEAR-1: two rows of two, not one row of four. A four-wide
-    # button row is unreadable on a phone. Row one gives memory BACK, row two
-    # deletes from disk.
     _rb1, _rb2 = str_lit.columns(2)
     with _rb1:
         str_lit.button("♻️ Free my RAM", width="stretch", on_click=_on_free_ram,
@@ -11074,29 +11223,21 @@ if _res_open:
                        help="Does everything 'Free my RAM' does, then reads the "
                             "container figure again and reports bytes released, the "
                             "payload before and after, the container before and after, "
-                            "and the headroom left. The container number is shared, so "
-                            "a small drop is normal - the rest is the process, page "
-                            "cache and other sessions. No file is deleted.")
+                            "and the headroom left. No file is deleted.")
     _rb3, _rb4 = str_lit.columns(2)
     with _rb3:
         str_lit.button("🧹 Delete my cache files", width="stretch",
                        on_click=_on_clear_cache_files, disabled=not _res_ok,
-                       help="Domain cache, proxy metadata, key map, proxies_all "
-                            "backup and my data/ scratch directory. Keeps results, "
-                            "settings, theme, presets, proxies.txt, my history, my "
-                            "reader's remembered account, the disposable blocklist, "
-                            "my notifications, my breach ledger and my keyword "
-                            "panel gate.")
+                       help="Rebuildable artefacts only. Keeps results, settings, "
+                            "theme, presets, proxies.txt, my history, my breach ledger "
+                            "and my keyword panel gate.")
     with _rb4:
         str_lit.button("🗑 Delete my RESULT files", width="stretch",
                        on_click=_on_clear_result_files, disabled=not _res_ok,
                        help="mail_results/* and clean_valid_accounts.txt, plus the "
                             "buckets in this session. Keeps settings, theme, presets, "
-                            "the paste box and my history. 'Skip previously valid' "
-                            "starts from empty after.")
+                            "the paste box and my history.")
 
-    # v13.86 FIX PAYLOAD-BREAKDOWN-1: the heaviest keys by BYTES, not by count.
-    # A count cannot show three 2000-character bodies; a size can.
     _sess_top = _rs.get("sess_top") or []
     if _sess_top:
         str_lit.caption(
@@ -11105,6 +11246,143 @@ if _res_open:
     else:
         str_lit.caption("My session payload is empty.")
 
+    # ======================================================================
+    # v13.86 ADMIN - EVERYTHING THE PROCESS IS HOLDING
+    #
+    # The point of this section: "RSS 1.21 GB" is not an answer. These four
+    # tables are. Sessions first, because a second connected user is the only
+    # cost that is not yours; structures next, because that is where a leak
+    # shows; the census because a count by type catches what no name explains;
+    # disk last, grouped by what deleting each group actually removes.
+    #
+    # Sizes here are SHALLOW (sys.getsizeof) on purpose - a deep walk over
+    # proxy_meta would cost more than the page. The census is the deep view.
+    # ======================================================================
+    str_lit.markdown("---")
+    _res_admin_open = str_lit.checkbox(
+        "🔬 Admin - everything the process is holding, labelled",
+        key="res_admin_open",
+        help="Sessions, process structures, an object census and disk by category. "
+             "Read-only except the per-row clear buttons. Closed, none of it is "
+             "measured.")
+
+    if _res_admin_open:
+        str_lit.caption("You are the admin: this is the whole container, not just my "
+                        "prefix. Sizes are shallow - the real depth is the census "
+                        "below. Every clear button names what it costs before you "
+                        "press it.")
+
+        # ---- A. sessions ------------------------------------------------
+        _sess_rows = _res_sessions()
+        _threads = _res_threads()
+        _modules = len(sys.modules)
+        str_lit.markdown(f"#### A. Live sessions - {len(_sess_rows)} "
+                         f"(threads in this process: {_threads}, loaded modules: "
+                         f"{_modules})")
+        if _sess_rows:
+            str_lit.caption("One row per session the runtime is holding. The prefix is "
+                            "that session's own unlocked user - so when someone else "
+                            "connects, their prefix and their payload appear here and "
+                            "you can tell whose cost is whose. '(no prefix yet)' is a "
+                            "session that has not unlocked.")
+            str_lit.dataframe(pd.DataFrame([{
+                "User prefix": _lbl,
+                "Session": _sid,
+                "Payload": _res_fmt(_bytes),
+                "Heaviest key": _top,
+                "Keys": _keys,
+                "This is me": "YES" if _me else "",
+            } for _lbl, _sid, _bytes, _top, _keys, _me in _sess_rows]),
+                width="stretch", hide_index=True)
+            _sess_sum = sum(_r[2] for _r in _sess_rows)
+            str_lit.caption(f"All sessions together hold **{_res_fmt(_sess_sum)}** of "
+                            f"payload. The rest of the process RSS is below.")
+        else:
+            str_lit.caption("The session manager could not be read on this Streamlit "
+                            "build - the tables below still work.")
+
+        # ---- B. process structures --------------------------------------
+        _struct_rows = _res_admin_structs()
+        str_lit.markdown("#### B. Process-wide structures - shared by every session")
+        str_lit.caption("These live in module state, not in a session, so no user owns "
+                        "them. This is what a large RSS is actually made of when every "
+                        "payload is small. 'Safe' means clearing it costs nothing but "
+                        "one re-dial or one rebuild.")
+        if _struct_rows:
+            _sidx = 0
+            for _lbl, _n, _b, _safe, _key, _cost in _struct_rows:
+                _c1, _c2, _c3, _c4 = str_lit.columns([0.44, 0.10, 0.14, 0.32])
+                with _c1:
+                    str_lit.caption(_lbl)
+                with _c2:
+                    str_lit.caption(f"**{_n}**")
+                with _c3:
+                    str_lit.caption(_res_fmt(_b))
+                with _c4:
+                    if _safe and _key:
+                        _sidx += 1
+                        if str_lit.button(f"Clear · {_cost}", key=f"admclr_{_sidx}_{_key}",
+                                          width="stretch"):
+                            _on_admin_clear(_key)
+                    else:
+                        str_lit.caption(f"keep · {_cost}")
+            _struct_sum = sum(_r[2] for _r in _struct_rows)
+            str_lit.caption(f"Named structures total **{_res_fmt(_struct_sum)}** "
+                            f"(shallow).")
+        else:
+            str_lit.caption("No structures found.")
+
+        # ---- C. object census -------------------------------------------
+        str_lit.markdown("#### C. Object census - deep, on demand")
+        str_lit.caption("Counts every object the garbage collector can see, by type. "
+                        "This is the table that catches what no named structure "
+                        "explains: hundreds of thousands of dicts or strings is a "
+                        "retained graph, not a cache. It takes a second to run.")
+        _cc1, _cc2 = str_lit.columns([0.5, 0.5])
+        with _cc1:
+            str_lit.button("📊 Take the census", width="stretch",
+                           on_click=_on_admin_census)
+        with _cc2:
+            if str_lit.session_state.get("_res_gc_top"):
+                if str_lit.button("🧽 Drop the census", width="stretch"):
+                    str_lit.session_state.pop("_res_gc_top", None)
+                    str_lit.rerun()
+        _census = str_lit.session_state.get("_res_gc_top") or []
+        if _census:
+            _tot_obj = sum(_c for _t, _c in _census)
+            str_lit.dataframe(pd.DataFrame([{"Type": _t, "Count": _c}
+                                            for _t, _c in _census]),
+                              width="stretch", hide_index=True)
+            str_lit.caption(f"Top 15 types hold **{_tot_obj:,}** objects between them. "
+                            f"`dict`, `str` and `list` dominating is the interpreter "
+                            f"and the element tree; a single unexpected type with a "
+                            f"huge count is the leak to chase.")
+        else:
+            str_lit.caption("No census taken yet.")
+
+        # ---- D. disk by category ----------------------------------------
+        str_lit.markdown("#### D. My files on disk, by what they are")
+        str_lit.caption("Disk, not RAM. Grouped so you know what a delete takes with "
+                        "it. Nothing here is another user's - the walk is on my own "
+                        "prefix.")
+        _cat_rows = _res_disk_categories()
+        str_lit.dataframe(pd.DataFrame([{
+            "Category": _c, "Files": _n, "Size": _res_fmt(_b),
+            "Deleting it removes": _what,
+        } for _c, _n, _b, _what in _cat_rows]), width="stretch", hide_index=True)
+
+        # ---- E. the residual --------------------------------------------
+        _named = sum(_r[2] for _r in _struct_rows) + sum(_r[2] for _r in _sess_rows)
+        _resid = max(0, _rss - _named) if _rss else 0
+        if _rss:
+            str_lit.caption(
+                f"**Accounted: {_res_fmt(_named)}. Unaccounted in RSS: "
+                f"{_res_fmt(_resid)}.** The remainder is the interpreter, the "
+                f"compiled blocks of this file, pandas, the Streamlit element tree "
+                f"and {_threads} thread stacks - nothing a button can return. Only a "
+                f"restart clears it, and that is the honest answer to 'what is "
+                f"holding 1.21 GB'.")
+
     # ----------------------------------------------------------------------
     # v13.86 MY BREACH LEDGER - behind its own gate
     # ----------------------------------------------------------------------
@@ -11112,47 +11390,32 @@ if _res_open:
     if str_lit.checkbox("🛡 My breach cache & history (opens the counters)", key="res_breach_open"):
         _b_c, _b_h, _b_b = _breach_counts()
         _bp1, _bp2, _bp3 = str_lit.columns(3)
-        _bp1.metric("Cached answers", _b_c,
-                    help="Answered items held for 6 hours by the Breach page. A cached "
-                         "answer sends no request.")
-        _bp2.metric("History rows", _b_h,
-                    help="One row per item on every Breach run, capped at 2000 there.")
+        _bp1.metric("Cached answers", _b_c)
+        _bp2.metric("History rows", _b_h)
         _bp3.metric("Ledger size", _res_fmt(_b_b))
         _bb1, _bb2, _bb3, _bb4 = str_lit.columns(4)
         with _bb1:
             str_lit.button("🧽 Clear breach cache", width="stretch", disabled=not _res_ok,
-                           on_click=_on_clear_breach, args=("cache",),
-                           help="Forgets cached breach answers for this user only.")
+                           on_click=_on_clear_breach, args=("cache",))
         with _bb2:
             str_lit.button("🧾 Clear breach history", width="stretch",
                            disabled=not _res_ok, on_click=_on_clear_breach,
-                           args=("history",),
-                           help="Deletes my breach history and its saved results. The "
-                                "cache is untouched.")
+                           args=("history",))
         with _bb3:
             str_lit.button("🧭 Clear breach trace", width="stretch", disabled=not _res_ok,
-                           on_click=_on_clear_breach, args=("trace",),
-                           help="Deletes my breach trace log only.")
+                           on_click=_on_clear_breach, args=("trace",))
         with _bb4:
             str_lit.button("🗑 Clear all breach files", width="stretch",
-                           disabled=not _res_ok, on_click=_on_clear_breach, args=("all",),
-                           help="Cache, history and trace together.")
+                           disabled=not _res_ok, on_click=_on_clear_breach, args=("all",))
 
     # ----------------------------------------------------------------------
     # MY FILES - view, tick, download, delete. Behind its own gate.
-    #
-    # v13.86 FIX PANEL-COST-1: this loop used to run on EVERY rerun, whether or
-    # not the panel was even scrolled to, and it is the expensive half - a full
-    # walk of the results tree, then a checkbox, an expander and a 200 KB file
-    # read per file. The checkbox above closes it, and the tick map is built
-    # only here, which is why the three tick buttons live inside this gate.
     # ----------------------------------------------------------------------
     str_lit.markdown("---")
     _res_files_open = str_lit.checkbox(
         "🗂 My files - view, download, delete (opens the list)",
         key="res_files_open",
-        help="Closed, nothing here is walked or read. Open it to list your own "
-             "files, tick rows and act on them.")
+        help="Closed, nothing here is walked or read.")
 
     if _res_files_open:
         _files = sorted(_res_own_files())
@@ -11165,18 +11428,14 @@ if _res_open:
             str_lit.caption("No files of mine on disk yet.")
         else:
             str_lit.caption(f"{len(_files)} file(s), all carrying my own prefix. Tick a "
-                            f"row to select it, open a row to read it. Nothing here can "
-                            f"reach another user's file.")
+                            f"row to select it, open a row to read it.")
             _fb1, _fb2, _fb3 = str_lit.columns(3)
             with _fb1:
                 str_lit.button("⬇️ Download ticked", width="stretch",
-                               on_click=_on_download_selected,
-                               help="One file downloads as itself; two or more download "
-                                    "as a ZIP.")
+                               on_click=_on_download_selected)
             with _fb2:
                 str_lit.button("🗑 Delete ticked", width="stretch",
-                               on_click=_on_delete_selected, disabled=not _res_ok,
-                               help="Disabled until 'Confirm the delete buttons' is on.")
+                               on_click=_on_delete_selected, disabled=not _res_ok)
             with _fb3:
                 str_lit.button("☑️ Clear ticks", width="stretch", on_click=_on_clear_ticks)
 
@@ -11214,11 +11473,6 @@ if _res_open:
 
     # ----------------------------------------------------------------------
     # MY STORED HISTORY - behind its own gate
-    #
-    # v13.86 FIX PANEL-COST-1: _mem_read() parses the WHOLE history file, which
-    # is up to _MEM_MAX_LINES JSON lines, and it did it on every rerun to redraw
-    # a chart nobody had open. The gate closes it; the sampler outside the gate
-    # still writes once a minute.
     # ----------------------------------------------------------------------
     str_lit.markdown("---")
     _res_hist_open = str_lit.checkbox(
@@ -11228,20 +11482,17 @@ if _res_open:
 
     if _res_hist_open:
         str_lit.caption("One sample a minute at most, only while this tab is being "
-                        "used - Streamlit has no background scheduler here. Capped at "
-                        f"{_MEM_MAX_LINES} samples; the oldest is dropped first.")
-
+                        "used. Capped at " f"{_MEM_MAX_LINES} samples; oldest dropped "
+                        f"first.")
         _mrows = _mem_read()
         if _mrows:
             _mst = _mem_stats(_mrows)
             _span = max(0.0, float(_mst["last"] or 0) - float(_mst["first"] or 0))
             str_lit.caption(f"{_mst['n']} sample(s) stored over {_span / 3600:.1f}h.")
-
             _mc1, _mc2, _mc3 = str_lit.columns(3)
             _mc1.metric("Peak my payload", _res_fmt(_mst["peak_sess"]))
             _mc2.metric("Average my payload", _res_fmt(_mst["avg_sess"]))
             _mc3.metric("Peak process RSS", _res_fmt(_mst["peak_rss"]))
-
             _tail = _mrows[-_MEM_CHART_POINTS:]
             try:
                 _mdf = pd.DataFrame(
@@ -11257,7 +11508,6 @@ if _res_open:
                 str_lit.line_chart(_mdf, height=220)
             except Exception as _chart_err:
                 str_lit.caption(f"chart unavailable: {_chart_err}")
-
             str_lit.code("\n".join(
                 f"{datetime.fromtimestamp(float(_r.get('t') or 0)).strftime('%m-%d %H:%M:%S')}  "
                 f"mine={_res_fmt(_r.get('sess') or 0):>9}  "
@@ -11268,18 +11518,13 @@ if _res_open:
         else:
             str_lit.caption("No samples stored yet - one is taken automatically within "
                             "a minute of use, or press the button.")
-
         _mb1, _mb2 = str_lit.columns(2)
         with _mb1:
             str_lit.button("📌 Take a sample now", width="stretch",
-                           on_click=_on_mem_sample_now,
-                           help="Records one reading immediately instead of waiting for "
-                                "the next interval.")
+                           on_click=_on_mem_sample_now)
         with _mb2:
             str_lit.button("🧽 Clear my memory history", width="stretch",
-                           on_click=_on_clear_mem_history,
-                           help="Deletes only my history file. The live readings above "
-                                "keep working, and nothing else is touched.")
+                           on_click=_on_clear_mem_history)
 
     with str_lit.expander("🔍 Startup entries & what is going on in the hood",
                           expanded=False):
@@ -11293,14 +11538,6 @@ if _res_open:
         with col_st2:
             if str_lit.button("🧹 Clear Startup Logs"):
                 str_lit.session_state.startup_entries = []
-                # FIX ISO-5 (v13.50): _STARTUP_BUFFER is PROCESS state, so a blanket
-                # clear() also deleted the OTHER user's quiet-mode lines - which their
-                # session list does not hold, so their panel and diagnostic bundle lost
-                # lines they never asked to lose. Keep every entry that is not stamped
-                # with this caller's owner and drop only our own.
-                # _STARTUP_SEEN holds bare messages with no owner, so it is still
-                # cleared wholesale; the cost is at most one re-logged duplicate line
-                # on the other session, never a lost one.
                 _clear_who = _startup_who()
                 with _STARTUP_BUFFER_LOCK:
                     _keep = [i for i in _STARTUP_BUFFER
