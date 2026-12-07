@@ -21341,12 +21341,13 @@ def _check_account_core(email, password, conf, domain, proxy_pool, thread_state,
     # try below, but block 104's tail calls _is_local_host after the except - so an
     # exception raised before the definition was a NameError in the verdict tail.
     # They depend on nothing but `domain`, so they belong above the try.
-        _local_roots = tuple(_domain_roots(domain))
-
+    #
+    # v13.86 FIX MS-LOCAL-2: bind roots via default arg so _is_local_host never
+    # closes over an unbound cell (the over-indented _local_roots assignment
+    # caused: cannot access free variable '_local_roots'...).
     # v13.86 FIX MS-LOCAL-1: Office365 / Yahoo hubs ARE the authoritative hosts
-    # for their consumer domains. Treating outlook.office365.com as FOREIGN for
-    # msn.com / hotmail.com discarded a real APP and reported FAILED with
-    # "password still untested". Same class of bug for Yahoo family hubs.
+    # for their consumer domains.
+    _local_roots = tuple(_domain_roots(domain))
     _MS_FAMILY_DOMAINS = frozenset({
         "hotmail.com", "outlook.com", "live.com", "msn.com",
         "hotmail.co.uk", "outlook.co.uk", "live.co.uk",
@@ -21374,11 +21375,11 @@ def _check_account_core(email, password, conf, domain, proxy_pool, thread_state,
         "plus.smtp.mail.yahoo.com",
     })
 
-    def _is_local_host(h):
+    def _is_local_host(h, _roots=_local_roots):
         hl = (h or "").lower().strip()
         if not hl:
             return False
-        for r in _local_roots:
+        for r in _roots:
             if hl == r or hl.endswith("." + r):
                 return True
         _d = (domain or "").lower().strip()
