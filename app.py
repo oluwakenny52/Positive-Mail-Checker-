@@ -21341,7 +21341,38 @@ def _check_account_core(email, password, conf, domain, proxy_pool, thread_state,
     # try below, but block 104's tail calls _is_local_host after the except - so an
     # exception raised before the definition was a NameError in the verdict tail.
     # They depend on nothing but `domain`, so they belong above the try.
-    _local_roots = tuple(_domain_roots(domain))
+        _local_roots = tuple(_domain_roots(domain))
+
+    # v13.86 FIX MS-LOCAL-1: Office365 / Yahoo hubs ARE the authoritative hosts
+    # for their consumer domains. Treating outlook.office365.com as FOREIGN for
+    # msn.com / hotmail.com discarded a real APP and reported FAILED with
+    # "password still untested". Same class of bug for Yahoo family hubs.
+    _MS_FAMILY_DOMAINS = frozenset({
+        "hotmail.com", "outlook.com", "live.com", "msn.com",
+        "hotmail.co.uk", "outlook.co.uk", "live.co.uk",
+        "hotmail.fr", "outlook.fr", "live.fr",
+        "hotmail.de", "outlook.de", "live.de",
+        "hotmail.it", "outlook.it", "hotmail.es", "outlook.es",
+        "hotmail.com.br", "outlook.com.br", "windowslive.com",
+    })
+    _MS_FAMILY_HOSTS = frozenset({
+        "outlook.office365.com", "imap-mail.outlook.com",
+        "smtp.office365.com", "pop-mail.outlook.com",
+        "pop.outlook.com", "imap.outlook.com",
+        "smtp-mail.outlook.com", "office365.com",
+    })
+    _YAHOO_FAMILY_DOMAINS = frozenset({
+        "yahoo.com", "ymail.com", "rocketmail.com",
+        "yahoo.co.uk", "yahoo.fr", "yahoo.de", "yahoo.it",
+        "yahoo.es", "yahoo.com.br", "yahoo.ca", "yahoo.com.au",
+        "yahoo.co.in", "btinternet.com", "bt.com",
+        "btopenworld.com", "talk21.com",
+    })
+    _YAHOO_FAMILY_HOSTS = frozenset({
+        "imap.mail.yahoo.com", "pop.mail.yahoo.com",
+        "smtp.mail.yahoo.com", "mail.yahoo.com",
+        "plus.smtp.mail.yahoo.com",
+    })
 
     def _is_local_host(h):
         hl = (h or "").lower().strip()
@@ -21349,6 +21380,15 @@ def _check_account_core(email, password, conf, domain, proxy_pool, thread_state,
             return False
         for r in _local_roots:
             if hl == r or hl.endswith("." + r):
+                return True
+        _d = (domain or "").lower().strip()
+        if _d in _MS_FAMILY_DOMAINS or any(_d.endswith("." + m) for m in _MS_FAMILY_DOMAINS):
+            if (hl in _MS_FAMILY_HOSTS
+                    or hl.endswith(".office365.com")
+                    or hl.endswith(".outlook.com")):
+                return True
+        if _d in _YAHOO_FAMILY_DOMAINS or any(_d.endswith("." + y) for y in _YAHOO_FAMILY_DOMAINS):
+            if hl in _YAHOO_FAMILY_HOSTS or hl.endswith(".mail.yahoo.com"):
                 return True
         return False
 
@@ -26038,6 +26078,10 @@ if start_engine_btn:
             dns_snapshot = list(str_lit.session_state.dns_results)
             skip_snapshot = list(str_lit.session_state.skip_results)
             unknown_snapshot = list(str_lit.session_state.unknown_results)
+            # v13.86 FIX CSV-FULL-1: full traced rows for the archive CSV.
+            # The on-screen table stays capped at _DF_TAIL / _DF_TAIL_LIVE;
+            # the file must carry every report_entries row.
+            report_snapshot = list(str_lit.session_state.report_entries)
 
         invalidate_valid_caches()
 
@@ -26217,6 +26261,33 @@ if start_engine_btn:
                         log_probe_event(
                             f"keyword bodies: newest 3 of {len(_kw_dirs)} folder(s) "
                             f"added to the ZIP")
+                            # v13.86 FIX CSV-FULL-1: full results CSV inside the ZIP.
+                # Screen tables use _DF_TAIL_LIVE (250) / _DF_TAIL (500) only
+                # for display. This file is uncapped.
+                try:
+                    _rep = list(report_snapshot) if report_snapshot else []
+                except Exception:
+                    _rep = []
+                if _rep:
+                    try:
+                        import csv as _csv_mod
+                        import io as _cio_csv
+                        _cbuf = _cio_csv.StringIO()
+                        _fields = ["Time", "Email:Password", "Status",
+                                   "Under-The-Hood Background Trace"]
+                        _writer = _csv_mod.DictWriter(
+                            _cbuf, fieldnames=_fields, extrasaction="ignore")
+                        _writer.writeheader()
+                        for _row in _rep:
+                            if isinstance(_row, dict):
+                                _writer.writerow(_row)
+                        z.writestr("results_full.csv", _cbuf.getvalue())
+                    except Exception as _csv_err:
+                        try:
+                            log_probe_event(f"results_full.csv write skipped: {_csv_err}")
+                        except Exception:
+                            pass
+
             zip_bytes_data = _zbuf.getvalue()
             if _s9 is not None and zip_bytes_data:
                 try:
@@ -26606,11 +26677,41 @@ if str_lit.session_state.engine_has_run or _persisted_valid:
             if _report_total > _DF_TAIL:
                 str_lit.caption(
                     f"Showing the newest **{_DF_TAIL}** of **{_report_total}** traced "
-                    f"account(s) - the ZIP and the Full Log page carry every row.")
+                    f"account(s) on screen only - use the full CSV or ZIP below for every row.")
             str_lit.dataframe(pd.DataFrame(report_entries_copy[::-1]),
                               width="stretch", height=320)
         else:
             str_lit.info("No report logs available.")
+
+        # v13.86 FIX CSV-FULL-1: explicit uncapped CSV. Streamlit's dataframe
+        # download only exports what is on screen (_DF_TAIL / 250 live). This
+        # button always builds from the full report_entries ring.
+        try:
+            _all_rep = list(str_lit.session_state.report_entries)
+        except Exception:
+            _all_rep = []
+        if _all_rep:
+            try:
+                import csv as _csv_mod
+                import io as _cio_csv
+                _cbuf = _cio_csv.StringIO()
+                _fields = ["Time", "Email:Password", "Status",
+                           "Under-The-Hood Background Trace"]
+                _writer = _csv_mod.DictWriter(
+                    _cbuf, fieldnames=_fields, extrasaction="ignore")
+                _writer.writeheader()
+                for _row in _all_rep:
+                    if isinstance(_row, dict):
+                        _writer.writerow(_row)
+                str_lit.download_button(
+                    f"⬇️ Download full results CSV ({len(_all_rep)} row(s))",
+                    data=_cbuf.getvalue().encode("utf-8"),
+                    file_name=f"results_full_{datetime.now().strftime('%Y%m%d_%H%M%S')}.csv",
+                    mime="text/csv",
+                    key="dl_full_results_csv",
+                )
+            except Exception as _csv_ui_err:
+                str_lit.caption(f"Full CSV export unavailable: {_csv_ui_err}")
 
     if zip_bytes_copy and zip_name_copy:
         str_lit.download_button("📦 Download All Results (.zip Package)", data=zip_bytes_copy,
