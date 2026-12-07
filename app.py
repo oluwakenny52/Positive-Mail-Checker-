@@ -15676,6 +15676,46 @@ def resolve_global_domain(domain: str, rdap_country: Optional[str] = None,
 # @@ENDSUB 087.P1
 
 # @@SUB 087.P2 ACCOUNTS_INPUT_AND_KEYWORD_HITS
+# v13.86 FIX KW-SCAN-DEAD-1: THE KEYWORD SCAN NEVER RAN ONCE, AND THE CAUSE WAS
+# TWO LINES, NOT A NETWORK PROBLEM.
+#
+# 1. THE `imap_hosts` ASSIGNMENT WAS INDENTED UNDER AN `except` THAT RETURNS.
+#    In _kw_scan_pure():
+#
+#        try:
+#            conf = get_servers(email) or {}
+#        except Exception as e:
+#            ...
+#            out["state"] = KW_STATE_UNSCANNED
+#            return
+#            imap_hosts = [h for h in (conf.get("imap") or []) if h]   <-- dead
+#        pop_hosts = [...]
+#
+#    The line sat at the except-body level, one indent deeper than the function
+#    body, AFTER the `return`. Python still compiles it as a local name, so it
+#    was never bound on any path, and the next statement that touched it -
+#    trace("INFO", "hosts", "IMAP %s | POP3 %s" % (",".join(imap_hosts[:6]) ...))
+#    - raised UnboundLocalError before a single socket was opened. Every account
+#    came back "unscanned" and the export shows the identical two-line trace on
+#    all nine of them: INFO start, then ERR worker UnboundLocalError.
+#
+# 2. AND THE TWO OPENERS WERE CALLED WITH AN ARGUMENT THEY DO NOT TAKE.
+#    FIX KW-PROVEN-2 added `proven` to both CALL SITES so the worker stops
+#    reading session_state on a pool thread, but neither signature was widened:
+#
+#        def _kw_imap_open(email, password, hosts, proxies, trace, ins):
+#        mail, note = _kw_imap_open(email, password, imap_hosts, proxies,
+#                                   trace, ins, proven)          <-- 7 into 6
+#
+#    Repairing only the indent would have moved the failure to TypeError, been
+#    swallowed by the same outer `except`, and still marked every account
+#    unscanned - with a different sentence. Both are fixed here. `proven` is
+#    accepted and defaults to None, so an older caller still works; the ordering
+#    itself is already done by the caller and the parameter exists for parity.
+#
+# Nothing about the scan's behaviour, its budgets, its ladder or its trace
+# changes. This is the two lines that stopped it running at all.
+
 # ---- single BUCKET table (was RESULT_INSPECT + RESULT_ACTION_MODES duplicated) ----
 PREFILTER_LABELS = [
     "Ready to Check", "Resume Unfinished", "Disposables", "Typos",
@@ -17296,7 +17336,7 @@ def _kw_folders_for(mail, mode):
     # sliced here.
     return found, (note or "")
 
-def _kw_imap_open(email, password, hosts, proxies, trace, ins):
+def _kw_imap_open(email, password, hosts, proxies, trace, ins, proven=None):
     """Open one IMAP session. Every host on every transport, DIRECT first.
 
     v13.86 FIX KW-DIRECT-1: the scan used to be handed ONE proxy and nothing
@@ -17311,6 +17351,13 @@ def _kw_imap_open(email, password, hosts, proxies, trace, ins):
 
     v13.86 FIX KW-OPEN-1: host slices widened 3/2 -> 6/4 so an ISP ladder still
     has depth after a proven miss.
+
+    v13.86 FIX KW-SCAN-DEAD-1: `proven` is ACCEPTED HERE. The caller has passed
+    it since FIX KW-PROVEN-2 and the signature never took it, so every scan died
+    on "takes 6 positional arguments but 7 were given" - which the outer except
+    swallowed into a silent "unscanned". The caller already uses the map to put
+    the proven host at the front of `hosts`, so nothing is read from it here; it
+    is accepted for signature parity and defaults to None for older callers.
     """
     deadline = time.time() + KW_OPEN_BUDGET
     tries = []
@@ -17347,7 +17394,7 @@ def _kw_imap_open(email, password, hosts, proxies, trace, ins):
                     pass
     return None, "no IMAP host accepted the login"
 
-def _kw_pop_open(email, password, hosts, proxies, trace, ins):
+def _kw_pop_open(email, password, hosts, proxies, trace, ins, proven=None):
     """Open one POP3 session. Same rule: DIRECT first, then the proxy.
 
     v13.86 FIX KW-DIRECT-1: a proxy that cannot carry 995 used to end the scan.
@@ -17357,6 +17404,10 @@ def _kw_pop_open(email, password, hosts, proxies, trace, ins):
     direct first - the proxy is the fallback, not the opening move.
 
     v13.86 FIX KW-OPEN-1: host slice widened 2 -> 4.
+
+    v13.86 FIX KW-SCAN-DEAD-1: `proven` accepted, same as the IMAP opener and for
+    the same reason - the caller has always passed it and this signature did not
+    take it.
     """
     deadline = time.time() + KW_POP_BUDGET
     for host in [h for h in (hosts or []) if h][:4]:
@@ -17482,6 +17533,14 @@ def _kw_scan_pure(combo, cfg, out):
     inferring one from an empty hit list. The old bare `return` at the connect
     failure left no trace of why, and "2 hits" read as the whole truth about
     fifteen accounts when two of them had never been opened.
+
+    v13.86 FIX KW-SCAN-DEAD-1: `imap_hosts` IS BUILT AT FUNCTION LEVEL NOW. It
+    was indented inside the `except` block, one level deeper than the function
+    body, and it sat AFTER that block's `return` - so it never executed. Python
+    still compiled it as a local, so the name was unbound on every path and the
+    next statement that read it raised UnboundLocalError before a socket was
+    opened. Every scan died at the same line, which is why all nine VALID
+    accounts in one run came back "unscanned" with an identical two-line trace.
     """
     def trace(level, step, detail=""):
         out["trace"].append(_kw_fmt(level, step, detail))
@@ -17528,7 +17587,9 @@ def _kw_scan_pure(combo, cfg, out):
         trace("ERR", "hosts", "%s: %s" % (type(e).__name__, e))
         out["state"] = KW_STATE_UNSCANNED
         return
-        imap_hosts = [h for h in (conf.get("imap") or []) if h]
+    # v13.86 FIX KW-SCAN-DEAD-1: FUNCTION LEVEL. This line used to be one indent
+    # deeper, under the except block and after its return, so it never ran.
+    imap_hosts = [h for h in (conf.get("imap") or []) if h]
     pop_hosts = [h for h in ((conf.get("pop") or []) + (conf.get("pop3") or [])) if h]
     pop_hosts = list(dict.fromkeys(pop_hosts))
     # v13.86 FIX KW-OPEN-1: pin the verdict host to the front of the ladder so
