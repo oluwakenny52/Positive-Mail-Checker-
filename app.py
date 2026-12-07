@@ -15715,7 +15715,29 @@ def resolve_global_domain(domain: str, rdap_country: Optional[str] = None,
 #
 # Nothing about the scan's behaviour, its budgets, its ladder or its trace
 # changes. This is the two lines that stopped it running at all.
-
+#
+# v13.86 FIX KW-POOL-2: AND THE POOL WAS DESTROYED BY ITS OWN RESIZE. This sub
+# owns the fix; the three faults it repairs were all in the resize path:
+#
+#   1. THE POOL WAS REBUILT DOWNWARD AS WELL AS UP. `abs(cur - target) >= 2`
+#      fires in both directions, and every rebuild ended in
+#      shutdown(wait=False) - which CANCELS the futures that have not started.
+#      A cancelled future never enters _kw_scan_worker, so its `finally` never
+#      runs: the account is never scanned AND its inflight slot is never given
+#      back. At six valid accounts the queued submits were cancelled before a
+#      worker saw them, which is exactly "the scan did not run".
+#   2. THE AUTO TARGET ONLY STEPPED ONCE PER EIGHT PENDING, so with a six- or
+#      eleven-account run the target never left the floor of three and the
+#      pool was never widened at all. It now steps per two.
+#   3. AND THE CANCELLED WORK IS CARRIED NOW. The pool still only ever grows -
+#      ThreadPoolExecutor cannot shrink usefully and the threads it keeps are
+#      idle, not busy - and before the old pool is shut down every future that
+#      has not started is cancelled and re-submitted to the new one with the
+#      same arguments. Same logical job, so inflight is decremented exactly
+#      once, by the copy that finally runs. A future that already started is
+#      left alone and finishes on the old pool, which is why a swap can still
+#      never lose a result.
+#
 # ---- single BUCKET table (was RESULT_INSPECT + RESULT_ACTION_MODES duplicated) ----
 PREFILTER_LABELS = [
     "Ready to Check", "Resume Unfinished", "Disposables", "Typos",
@@ -17095,10 +17117,17 @@ def _kw_worker_target(pending=0) -> int:
     """How many scan workers this submit should have. Script thread only.
 
     v13.86 FIX KW-WORKERS-1: "fixed" is the user's own number and never moves.
-    "auto" starts at KW_SCAN_WORKERS and adds one worker per 8 waiting scans, up
-    to KW_SCAN_WORKERS_MAX, so a deep backlog widens the pool and a clearing one
+    "auto" starts at KW_SCAN_WORKERS and adds one worker per waiting scan, up to
+    KW_SCAN_WORKERS_MAX, so a deep backlog widens the pool and a clearing one
     narrows it. Read defensively - a session that never touched the control gets
     auto at the floor.
+
+    v13.86 FIX KW-POOL-2: AND IT STEPS PER TWO, NOT PER EIGHT. One worker per
+    eight pending meant the target never left the floor until the eighth submit,
+    so a six- or eleven-account run never widened the pool at all and the whole
+    backlog sat behind three workers while the run ended around it. Per two puts
+    the target at five on a six-account run and at the ceiling well before a
+    large one. A "fixed" count is still exact and still never moves.
     """
     try:
         mode = str(str_lit.session_state.get("bb_kw_worker_mode") or "auto")
@@ -17115,35 +17144,68 @@ def _kw_worker_target(pending=0) -> int:
     except Exception:
         pend = 0
     return max(KW_SCAN_WORKERS,
-               min(KW_SCAN_WORKERS_MAX, KW_SCAN_WORKERS + pend // 8))
+               min(KW_SCAN_WORKERS_MAX, KW_SCAN_WORKERS + pend // 2))
+
+# v13.86 FIX KW-POOL-2: the outstanding jobs, so a resize can carry them. Keyed
+# by the future, valued with the submit arguments. Settled futures are pruned on
+# every pool call, so the dict cannot grow past the live queue. Module level and
+# process wide like the pool itself - a carried job keeps its own scope, so a
+# swap can never move work between users.
+_KW_FUTS = {}
 
 def _kw_pool_get(pending=0):
-    """The scan pool, rebuilt when the target size changes materially.
+    """The scan pool, grown upward when the target moves. Script thread only.
 
     v13.86 FIX KW-WORKERS-1: a ThreadPoolExecutor cannot be resized, so the pool
     is replaced and the old one is shut down with wait=False - which stops new
     work but still runs everything already queued in it. The workers append to
-    module state, not to the pool, so a swap can never lose a result. Only the
-    script thread calls this, so the target is read on the right thread.
+    module state, not to the pool, so a swap can never lose a result.
 
-    v13.86 FIX KW-POOL-1: AND A ONE-WORKER DIFFERENCE IS NOT A REBUILD. The auto
-    target moves every eight submits, so an exact comparison rebuilt the pool
-    roughly once per eight accounts - and every abandoned pool keeps draining its
-    own queue, so real concurrency climbed past the target and the threads piled
-    up. The pool is only replaced when the target is two or more away, which also
-    lets it settle instead of oscillating.
+    v13.86 FIX KW-POOL-1: a ONE-worker difference is not a rebuild. The pool is
+    only replaced when the target is two or more away, which also lets it settle
+    instead of oscillating.
+
+    v13.86 FIX KW-POOL-2: AND THE REBUILD NO LONGER EATS THE QUEUE.
+
+    shutdown(wait=False) CANCELS every future that has not started, and a
+    cancelled future never enters _kw_scan_worker - so its `finally` never runs,
+    the account is never scanned and its inflight slot is never given back. The
+    old test was abs(cur - target) >= 2, which fires DOWNWARD as well, so every
+    dip in the backlog cancelled whatever was queued behind it. That is the
+    phantom figure and the accounts that were never read.
+
+    Three rules now:
+
+      * THE POOL ONLY GROWS. ThreadPoolExecutor keeps no threads for workers it
+        has not needed, so a wider pool costs nothing while the queue is short,
+        and a narrower one only ever loses capacity the next submit needs back.
+      * EVERY NOT-YET-STARTED FUTURE IS CARRIED. It is cancelled on the old pool
+        and re-submitted to the new one with the same arguments - one logical
+        job, so inflight is still decremented exactly once, by the copy that
+        runs.
+      * A FUTURE THAT ALREADY STARTED IS LEFT ALONE. It finishes on the old pool
+        with its result intact, which is why the swap still cannot lose work.
     """
     global _kw_pool
     target = _kw_worker_target(pending)
     stale = None
+    carry = []
     with _kw_lock:
+        for _f in [f for f in _KW_FUTS if f.done()]:
+            _KW_FUTS.pop(_f, None)
         if _kw_pool is not None:
             try:
                 cur = int(getattr(_kw_pool, "_max_workers", 0) or 0)
             except Exception:
                 cur = 0
-            if abs(cur - target) < 2:
+            if (target - cur) < 2:
                 return _kw_pool
+            for _f, _args in list(_KW_FUTS.items()):
+                if _f.done():
+                    _KW_FUTS.pop(_f, None)
+                elif _f.cancel():
+                    _KW_FUTS.pop(_f, None)
+                    carry.append(_args)
             stale = _kw_pool
             _kw_pool = None
         _kw_pool = ThreadPoolExecutor(max_workers=target,
@@ -17154,47 +17216,73 @@ def _kw_pool_get(pending=0):
             stale.shutdown(wait=False)
         except Exception:
             pass
+    for _args in carry:
+        try:
+            _fut = pool.submit(_kw_scan_worker, *_args)
+        except Exception:
+            # Nothing is running it now, so the slot it holds has to be given
+            # back here or inflight sticks exactly as before.
+            with _kw_lock:
+                _st = _kw_st(_args[3])
+                _st["inflight"] = max(0, int(_st.get("inflight", 0)) - 1)
+            continue
+        with _kw_lock:
+            _KW_FUTS[_fut] = _args
     return pool
 
 # @@SUB 087.5 KW_SCAN_SETTLE
 def kw_pending(scope=None) -> int:
+    """Outstanding scans for this scope. The live figure the panel prints.
+
+    v13.86 FIX KW-POOL-2: clamped at zero on the read as well as the write. The
+    counter is now the truth - the settle no longer zeroes it - so a stray extra
+    decrement could otherwise print a negative queue.
+    """
     with _kw_lock:
-        return int((_KW_ST.get(scope or _kw_scope()) or {}).get("inflight", 0))
+        return max(0, int((_KW_ST.get(scope or _kw_scope()) or {}).get("inflight", 0)))
 
 def kw_scan_settle(scope=None, left_n=None) -> int:
-    """Mark this scope settled and zero its in-flight count. Script thread only.
+    """Mark this scope settled and RECORD what is still outstanding. Script thread only.
 
     v13.86 FIX KW-COUNT-2: called by block 106's finally AFTER kw_drain() has
-    flushed the final results into the buckets. Until now only the settled flag
-    was raised, so kw_pending() - which is the number the panel prints - kept its
-    last non-zero value for ever, and the summary went on reading "1 queued" over
-    a run that had already stopped. The counter is zeroed here instead.
+    flushed the final results into the buckets. Only the settled flag used to be
+    raised, so kw_pending() kept its last non-zero value for ever and the summary
+    went on reading "1 queued" over a run that had already stopped.
 
-    v13.86 FIX KW-COUNT-3: AND THE FIGURE IT PUBLISHES IS NOW THE CALLER'S. The
-    old version derived kw_scan_left from len(_kw_done), but the drain that runs
+    v13.86 FIX KW-COUNT-3: AND THE FIGURE IT PUBLISHES IS THE CALLER'S. The old
+    version derived kw_scan_left from len(_kw_done), but the drain that runs
     immediately before it has already emptied that deque - so the leftover was
     always 0.
 
     v13.86 FIX KW-COUNT-4: AND `left_n` IS ACTUALLY A PARAMETER. The edit used
     the name in the body without adding it to the signature, so the write raised
     NameError, the swallow-all except ate it, and kw_scan_left was never set by
-    this function at all. The deque length stays as the fallback for a caller
-    that passes nothing.
+    this function at all.
 
-    Zeroing cannot lose a result: workers decrement with max(0, ...), the done
-    deque is untouched, and a later drain still collects every leftover.
+    v13.86 FIX KW-POOL-2: AND IT NO LONGER ZEROES THE COUNTER. KW-COUNT-2 zeroed
+    inflight here to stop the stale figure, but that is also what made the
+    outstanding count unreadable: the queue outlives the run by design (the
+    workers keep scanning, block 105 drains them on every load), so zeroing threw
+    away the one number that says how much is still coming, and _kw_hits_html
+    then forced the figure to 0 as well. The counter is left alone now and
+    decrements itself as the leftovers finish, so the panel shows the real
+    outstanding figure - "still being read" - and it disappears when the queue
+    really is empty. kw_scan_left keeps the settled-time figure for the note and
+    for the empty guard.
+
+    Nothing can be lost by not zeroing: workers decrement with max(0, ...), the
+    done deque is untouched, and a later drain still collects every leftover.
     """
     _scope = scope or _kw_scope()
     with _kw_lock:
         _st = _KW_ST.get(_scope)
-        if _st is not None:
-            _st["inflight"] = 0
+        _live = max(0, int((_st or {}).get("inflight", 0)))
         _d = _kw_done.get(_scope)
         _left = len(_d) if _d else 0
+    _record = max(_live, _left) if left_n is None else int(left_n)
     try:
         str_lit.session_state["kw_scan_settled"] = True
-        str_lit.session_state["kw_scan_left"] = int(
-            _left if left_n is None else left_n)
+        str_lit.session_state["kw_scan_left"] = int(_record)
     except Exception:
         pass
     return 0
@@ -17807,8 +17895,12 @@ def kw_scan_submit(combo, entry=None):
     with _kw_lock:
         _kw_st(scope)["inflight"] = int(_kw_st(scope).get("inflight", 0)) + 1
     try:
-        _kw_pool_get(pending).submit(_kw_scan_worker, combo, cfg, entry, scope,
-                                     _task_cfg)
+        _args = (combo, cfg, entry, scope, _task_cfg)
+        _fut = _kw_pool_get(pending).submit(_kw_scan_worker, *_args)
+        # v13.86 FIX KW-POOL-2: the future is registered so a resize can carry it
+        # instead of cancelling it out of existence.
+        with _kw_lock:
+            _KW_FUTS[_fut] = _args
     except Exception as e:
         with _kw_lock:
             _st = _kw_st(scope)
@@ -17838,8 +17930,10 @@ def kw_scan_resubmit(combo, entry=None):
     with _kw_lock:
         _kw_st(scope)["inflight"] = int(_kw_st(scope).get("inflight", 0)) + 1
     try:
-        _kw_pool_get(pending).submit(_kw_scan_worker, combo, cfg, entry, scope,
-                                     _task_cfg)
+        _args = (combo, cfg, entry, scope, _task_cfg)
+        _fut = _kw_pool_get(pending).submit(_kw_scan_worker, *_args)
+        with _kw_lock:
+            _KW_FUTS[_fut] = _args
     except Exception as e:
         with _kw_lock:
             _st = _kw_st(scope)
@@ -24529,18 +24623,55 @@ def _kw_hits_html(rows, counts):
     except Exception:
         _settled = False
     # v13.86 FIX KW-COUNT-2: the leftover count is captured at settle time, so the
-    # live figure can leave the line while the explanation can stay.
+    # explanation can outlive the run even though the figure now clears itself.
     try:
         _left_n = int(str_lit.session_state.get("kw_scan_left") or 0)
     except Exception:
         _left_n = 0
-    if _settled:
-        _pend_n = 0
-    # v13.86 FIX KW-COUNT-4: AND THE WORD FOLLOWS THE SAME FLAG AS THE FIGURE.
-    # `if _pend_n` alone let a counter that had not been zeroed print "1 queued"
-    # under a run the footer had already called finished. Once settled the live
-    # figure is off the line entirely and the footer carries the leftover.
-    _pend_word = "" if _settled else "still scanning"
+    # v13.86 FIX KW-POOL-2: THE FIGURE IS NO LONGER FORCED TO ZERO ON SETTLE.
+    # `if _settled: _pend_n = 0` was the whole of "the indicator vanished", and
+    # settle zeroed the counter itself as well - so the scans that outlive the run
+    # by design (they keep going, block 105 drains them on every load) became
+    # invisible the moment the run ended. The counter is real now and settles on
+    # its own, so the figure stays on the line while anything is still being read
+    # and drops off when the queue really is empty.
+    # v13.86 FIX KW-COUNT-4: and the word still follows the flag, because the same
+    # queue means something different once the run has stopped.
+    _pend_word = "still being read" if _settled else "still scanning"
+    out = [
+        "<div style='font-size:13px;margin:0 0 6px 0;opacity:.95'><b>"
+        + str(len(rows)) + "</b> hit message(s) &middot; <b>" + str(_occ)
+        + "</b> occurrence(s) across <b>" + str(len(_kws)) + "</b> keyword(s)"
+        " &middot; <b>" + str(_clear_n) + "</b> scanned clean"
+        + ((" &middot; <b>" + str(_skip_n) + "</b> skipped by list")
+           if _skip_n else "")
+        + ((" &middot; <b style='color:#f59e0b'>" + str(_unsc_n)
+            + "</b> unscanned") if _unsc_n else "")
+        + ((" &middot; <b style='color:#22d3ee'>" + str(_pend_n)
+            + "</b> " + _pend_word) if _pend_n else "")
+        + "</div>"
+    ]
+# @@ENDSUB 105.1
+    try:
+        _settled = bool(str_lit.session_state.get("kw_scan_settled"))
+    except Exception:
+        _settled = False
+    # v13.86 FIX KW-COUNT-2: the leftover count is captured at settle time, so the
+    # explanation can outlive the run even though the figure now clears itself.
+    try:
+        _left_n = int(str_lit.session_state.get("kw_scan_left") or 0)
+    except Exception:
+        _left_n = 0
+    # v13.86 FIX KW-POOL-2: THE FIGURE IS NO LONGER FORCED TO ZERO ON SETTLE.
+    # `if _settled: _pend_n = 0` was the whole of "the indicator vanished", and
+    # settle zeroed the counter itself as well - so the scans that outlive the run
+    # by design (they keep going, block 105 drains them on every load) became
+    # invisible the moment the run ended. The counter is real now and settles on
+    # its own, so the figure stays on the line while anything is still being read
+    # and drops off when the queue really is empty.
+    # v13.86 FIX KW-COUNT-4: and the word still follows the flag, because the same
+    # queue means something different once the run has stopped.
+    _pend_word = "still being read" if _settled else "still scanning"
     out = [
         "<div style='font-size:13px;margin:0 0 6px 0;opacity:.95'><b>"
         + str(len(rows)) + "</b> hit message(s) &middot; <b>" + str(_occ)
@@ -24610,17 +24741,22 @@ def _kw_hits_html(rows, counts):
                    "lines themselves are intact in the bucket and in the ZIP."
                    "</div>")
 # @@SUB 105.3 KW_HITS_PENDING_NOTE
+    # v13.86 FIX KW-POOL-2: THE NOTE FOLLOWS THE LIVE FIGURE, NOT THE SETTLED-ONCE
+    # ONE. It was gated on `_left_n`, which is frozen at settle, so it sat on the
+    # page for ever after the run - including over a queue that had already
+    # emptied. Gating on `_pend_n` means it appears only while scans are genuinely
+    # still outstanding and clears itself when the last one lands.
     if _settled:
-        if _left_n:
+        if _pend_n:
             out.append(
                 "<div style='font-size:11.5px;opacity:.85;margin-top:4px;"
                 "border-left:3px solid #22d3ee;padding:5px 9px;border-radius:6px;"
                 "background:rgba(34,211,238,.07)'>"
-                "The run is finished. " + str(_left_n) + " scan(s) were still "
-                "queued when it ended, so the figures above are what had landed by "
-                "then - not a verdict on those accounts. They are not zero hits and "
-                "they are not unscanned: they are still being read. Their hits land "
-                "here on the next page load, which drains them."
+                "The run is finished, but " + str(_pend_n) + " scan(s) from it are "
+                "still being read - the queue outlives the run and every page load "
+                "keeps draining it. The figures above are what has landed so far, "
+                "not a verdict on those accounts: they are not zero hits and they "
+                "are not unscanned. Their hits appear here as they finish."
                 "</div>")
     elif _pend_n:
         out.append(
