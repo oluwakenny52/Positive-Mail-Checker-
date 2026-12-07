@@ -26671,27 +26671,17 @@ if str_lit.session_state.engine_has_run or _persisted_valid:
             render_logs(log_lines_copy)
         else:
             str_lit.info("No logs available from previous run.")
-    with exec_tab2_p:
-        # v13.52: the copy is capped above, so the dataframe call is unchanged and
-        # a 2000-row trace payload can no longer be handed over in one go.
-        if report_entries_copy:
-            if _report_total > _DF_TAIL:
-                str_lit.caption(
-                    f"Showing the newest **{_DF_TAIL}** of **{_report_total}** traced "
-                    f"account(s) on screen only - use the full CSV or ZIP below for every row.")
-            str_lit.dataframe(pd.DataFrame(report_entries_copy[::-1]),
-                              width="stretch", height=320)
-        else:
-            str_lit.info("No report logs available.")
-
-        # v13.86 FIX CSV-FULL-1: explicit uncapped CSV. Streamlit's dataframe
-        # download only exports what is on screen (_DF_TAIL / 250 live). This
-        # button always builds from the full report_entries ring.
+        with exec_tab2_p:
+        # v13.86 FIX CSV-FULL-2: full CSV FIRST, above the capped table.
+        # The dataframe toolbar download (eye/download icons) only exports the
+        # rows on screen (_DF_TAIL / 250 live). Operators kept using that icon
+        # and thought the full export was broken.
         try:
             _all_rep = list(str_lit.session_state.report_entries)
         except Exception:
             _all_rep = []
-        if _all_rep:
+        _full_n = len(_all_rep)
+        if _full_n:
             try:
                 import csv as _csv_mod
                 import io as _cio_csv
@@ -26704,19 +26694,71 @@ if str_lit.session_state.engine_has_run or _persisted_valid:
                 for _row in _all_rep:
                     if isinstance(_row, dict):
                         _writer.writerow(_row)
+                _csv_bytes = _cbuf.getvalue().encode("utf-8")
+            except Exception as _csv_ui_err:
+                _csv_bytes = None
+                str_lit.caption(f"Full CSV build failed: {_csv_ui_err}")
+            if _csv_bytes:
                 str_lit.download_button(
-                    f"⬇️ Download full results CSV ({len(_all_rep)} row(s))",
-                    data=_cbuf.getvalue().encode("utf-8"),
+                    f"⬇️ Download FULL results CSV — {_full_n} row(s), no cap",
+                    data=_csv_bytes,
                     file_name=f"results_full_{datetime.now().strftime('%Y%m%d_%H%M%S')}.csv",
                     mime="text/csv",
                     key="dl_full_results_csv",
+                    width="stretch",
                 )
-            except Exception as _csv_ui_err:
-                str_lit.caption(f"Full CSV export unavailable: {_csv_ui_err}")
+                str_lit.caption(
+                    "Use this button for every traced account. The small download "
+                    "icon on the table only saves the on-screen slice "
+                    f"(newest {_DF_TAIL}).")
+
+        if report_entries_copy:
+            if _report_total > _DF_TAIL:
+                str_lit.caption(
+                    f"Table preview: newest **{_DF_TAIL}** of **{_report_total}** "
+                    f"(screen only).")
+            str_lit.dataframe(pd.DataFrame(report_entries_copy[::-1]),
+                              width="stretch", height=320)
+        else:
+            str_lit.info("No report logs available.")
+
+    # Full CSV again next to ZIP so it is visible without opening the tab.
+    try:
+        _all_rep2 = list(str_lit.session_state.report_entries)
+    except Exception:
+        _all_rep2 = []
+    if _all_rep2:
+        try:
+            import csv as _csv_mod2
+            import io as _cio_csv2
+            _cbuf2 = _cio_csv2.StringIO()
+            _fields2 = ["Time", "Email:Password", "Status",
+                        "Under-The-Hood Background Trace"]
+            _writer2 = _csv_mod2.DictWriter(
+                _cbuf2, fieldnames=_fields2, extrasaction="ignore")
+            _writer2.writeheader()
+            for _row in _all_rep2:
+                if isinstance(_row, dict):
+                    _writer2.writerow(_row)
+            str_lit.download_button(
+                f"⬇️ Download FULL results CSV — {len(_all_rep2)} row(s), no cap",
+                data=_cbuf2.getvalue().encode("utf-8"),
+                file_name=f"results_full_{datetime.now().strftime('%Y%m%d_%H%M%S')}.csv",
+                mime="text/csv",
+                key="dl_full_results_csv_main",
+                width="stretch",
+            )
+        except Exception:
+            pass
 
     if zip_bytes_copy and zip_name_copy:
-        str_lit.download_button("📦 Download All Results (.zip Package)", data=zip_bytes_copy,
-                                file_name=zip_name_copy, mime="application/zip")
+        str_lit.download_button(
+            "📦 Download All Results (.zip Package) — includes results_full.csv",
+            data=zip_bytes_copy,
+            file_name=zip_name_copy,
+            mime="application/zip",
+            width="stretch",
+        )
 
     try:
         status_text.text("Progress: complete - summary ready.")
