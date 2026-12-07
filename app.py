@@ -9932,7 +9932,7 @@ def _write_clean_valid(header, valids):
 #
 # v13.86 - THE PANEL CRASHED THE BROWSER, AND THREE SECTIONS WERE THE REASON
 # -------------------------------------------------------------------------
-# 15. EVERY SECTON BELOW THE METRICS RAN ON EVERY RERUN. The 3s snapshot cache
+# 15. EVERY SECTION BELOW THE METRICS RAN ON EVERY RERUN. The 3s snapshot cache
 #     already covered the readings, but three things sat outside it and paid in
 #     full on each keystroke and each click: a SECOND walk of the whole prefixed
 #     tree to rebuild the file list (plus a checkbox, an expander and a 200 KB
@@ -9944,20 +9944,45 @@ def _write_clean_valid(header, valids):
 # 16. THE PANEL COULD NOT GIVE CONTAINER RAM BACK. "Container RAM used" was
 #     visible but there was no action against it - the only RAM button trimmed
 #     the payload and said nothing about the figure it had moved. There is a
-#     "Clear my Container RAM used" button beside it now. It trims this
-#     session's payload, drops the caches, collects garbage, takes a fresh
-#     sample and reports the before/after delta - and it says plainly that the
-#     container figure is shared, so a small drop is not a failure.
+#     "Clear my Container RAM used" button beside it now.
 # 17. THE TICK MAP WAS REBUILT FROM A LIST NOTHING KEPT. _res_uids was filled
 #     from a fresh _res_own_files() walk in the body, so the download and delete
 #     callbacks depended on a walk that only existed if the browser had drawn.
 #     The map is now built only while the browser is open, and the three tick
-#     buttons live in that same gate, so the map and the buttons can never
-#     disagree about what is on screen.
+#     buttons live in that same gate.
 # 18. A CLOSED BROWSER MUST NOT STRAND TICKS. Opening the browser re-derives
 #     the map from disk, so a file ticked in a previous visit is still selected
 #     after a reload - and a tick whose file has since gone is dropped by
 #     _res_selected_paths(), which intersects with the live list every time.
+#
+# v13.86 - THE CLEAR BUTTON REPORTED NOTHING, AND THE PANEL NEVER SAID WHY
+# -----------------------------------------------------------------------
+# 19. ONE FLASH SLOT FOR EVERY BUTTON. _res_flash was a single key that each
+#     callback OVERWROTE. Press "Clear my Container RAM used" and then "Delete my
+#     RESULT files" and the delete message replaced the RAM report before it was
+#     ever painted - so the user pressed clear, saw "Removed 1546 result file(s)"
+#     and concluded the clear had done nothing. It is a QUEUE now: every action
+#     appends, the body paints all of them in order, then drops the queue. No
+#     action can eat another action's report.
+# 20. THE REPORT NOW CARRIES THE NUMBERS. Bytes released, payload before and
+#     after, container figure before and after, and the headroom left. When the
+#     container does not move, it says so AND says why instead of leaving the
+#     user to guess.
+# 21. THE PANEL NOW SAYS THE PAYLOAD IS NOT THE DRIVER. A real reading: payload
+#     16-35 KB against a 3.00 GB container at 89%. Clearing 20 KB cannot move a
+#     2.67 GB bar, so the button looked broken when it was working perfectly.
+#     The composition is printed under the bar - process RSS, everything else
+#     (page cache plus other sessions), and the payload - with the payload's
+#     share of the container as a percentage, and the real levers named.
+# 22. THE PAYLOAD BREAKDOWN WAS BY ENTRY COUNT ONLY, which cannot show a few
+#     huge strings. _res_payload_scan() sizes each key and returns the heaviest
+#     first, so the panel names what is actually resident rather than counting
+#     list items. _res_session_bytes() is a thin wrapper over it and keeps its
+#     signature.
+# 23. THE LOW-RAM WARNING IS MEASURED ON THE CONTAINER, so it fires at 79-94%
+#     whatever the payload is, and its advice ("press Free my RAM") is useless
+#     at 16 KB. A caption says so, and names what does move the figure: a
+#     restart, lower concurrency, and a shorter paste.
 #
 # WHAT IS AND IS NOT PER USER - stated here because the numbers are easy to
 # misread:
@@ -9967,8 +9992,11 @@ def _write_clean_valid(header, valids):
 #     The part that IS attributable to one user is their SESSION PAYLOAD - their
 #     result lists, report entries, logs, paste buffer, cached prefilter - and
 #     that is the part that actually drives the OOM kills. It is the only part
-#     "Free my RAM" and "Clear my Container RAM used" touch, and neither touches
-#     anything on disk.
+#     the release buttons touch, and neither touches anything on disk.
+#   * memory.current INCLUDES PAGE CACHE, which the kernel reclaims before it
+#     kills anything. So the true danger line is further out than the bar looks:
+#     the gap between "Container RAM used" and "This process RSS" is cache plus
+#     other sessions, and most of it can be handed back by the kernel on demand.
 #   * "ROM" is disk, and on Streamlit Cloud it is EPHEMERAL. Free space is
 #     container-wide; the FILES are per user because they carry the unlocked
 #     prefix, so yours are viewable and deletable and nobody else's are.
@@ -10084,6 +10112,27 @@ for _k in ("res_open", "res_confirm", "res_files_open", "res_hist_open",
         str_lit.session_state[_k] = False
 
 
+def _res_say(level, message):
+    """Queue one message. The body paints the queue, then drops it.
+
+    v13.86 FIX FLASH-QUEUE-1: this was a SINGLE session key that every callback
+    overwrote. Press "Clear my Container RAM used" and then "Delete my RESULT
+    files" and the delete message replaced the RAM report before it was painted
+    - the user pressed clear, read "Removed 1546 result file(s)", and concluded
+    the clear had done nothing. A queue cannot lose a message to a later press,
+    and the last six are kept so a three-press sequence is still readable.
+    """
+    _q = str_lit.session_state.get("_res_flash")
+    if isinstance(_q, list):
+        _items = list(_q)
+    elif _q:
+        _items = [tuple(_q)]
+    else:
+        _items = []
+    _items.append((str(level), str(message)))
+    str_lit.session_state["_res_flash"] = _items[-6:]
+
+
 def _res_fmt(n):
     """Human bytes, or "?" when the reading is genuinely unavailable.
 
@@ -10172,58 +10221,71 @@ def _res_disk():
         return 0, 0
 
 
-def _res_session_bytes():
-    """Approximate bytes this session is holding in session_state."""
+def _res_value_bytes(value):
+    """Rough bytes for one session value. Never raises."""
+    try:
+        if isinstance(value, str):
+            return len(value)
+        if isinstance(value, (bytes, bytearray)):
+            return len(value)
+        if isinstance(value, dict):
+            return sum(len(str(_k)) + len(repr(_v)) for _k, _v in value.items())
+        if isinstance(value, (list, tuple, set)):
+            _n = 0
+            for _item in value:
+                if isinstance(_item, (bytes, bytearray)):
+                    _n += len(_item)
+                elif isinstance(_item, str):
+                    _n += len(_item)
+                else:
+                    _n += len(repr(_item))
+            return _n
+        return len(repr(value))
+    except Exception:
+        return 0
+
+
+def _res_payload_scan():
+    """(total_bytes, [(key, bytes)]) for THIS session's payload, heaviest first.
+
+    v13.86 FIX PAYLOAD-BREAKDOWN-1: the panel only ever counted ENTRIES per key,
+    which cannot show a handful of huge strings - and the things that actually
+    hurt here are bodies and paste text, not list lengths. Each key is sized, the
+    list is sorted by size, and the caller prints the top few. The same pass
+    gives the total, so this is one walk, not two.
+    """
     _ss = str_lit.session_state
-    _total = 0
+    _per = {}
     for _k in _RES_SESSION_KEYS:
         _v = _ss.get(_k)
-        if not _v:
-            continue
-        try:
-            if isinstance(_v, str):
-                _total += len(_v)
-            elif isinstance(_v, (bytes, bytearray)):
-                _total += len(_v)
-            elif isinstance(_v, dict):
-                for _kk, _vv in _v.items():
-                    _total += len(str(_kk)) + len(repr(_vv))
-            elif isinstance(_v, (list, tuple, set)):
-                for _item in _v:
-                    if isinstance(_item, (bytes, bytearray)):
-                        _total += len(_item)
-                    elif isinstance(_item, str):
-                        _total += len(_item)
-                    else:
-                        _total += len(repr(_item))
-            else:
-                _total += len(repr(_v))
-        except Exception:
-            continue
+        if _v:
+            _per[_k] = _res_value_bytes(_v)
     try:
-        _total += len(_ss.get("bb_raw_text") or "")
+        _raw = len(_ss.get("bb_raw_text") or "")
+        if _raw:
+            _per["paste box"] = _raw
     except Exception:
         pass
-    # FIX SESS-BYTES (v13.69): the preview cache and the tick map were never
-    # counted, so "My session payload" under-reported exactly the two things
-    # that grow largest - and the preview cache is what FIX PREVIEW-CAP above
-    # now bounds. Counted here the same rough way as the rest: the preview text
-    # and note only, never the whole tuple.
     try:
         _prev = _ss.get("_res_prev")
         if isinstance(_prev, dict):
-            for _pv in _prev.values():
-                _total += len(_pv[1] or "") + len(_pv[2] or "")
+            _per["preview cache"] = sum(len(_pv[1] or "") + len(_pv[2] or "")
+                                        for _pv in _prev.values())
     except Exception:
         pass
     try:
         _uids = _ss.get("_res_uids")
         if isinstance(_uids, dict):
-            for _uk, _uv in _uids.items():
-                _total += len(str(_uk)) + len(str(_uv))
+            _per["tick map"] = sum(len(str(_a)) + len(str(_b))
+                                   for _a, _b in _uids.items())
     except Exception:
         pass
-    return _total
+    return sum(_per.values()), sorted(_per.items(), key=lambda _kv: -_kv[1])
+
+
+def _res_session_bytes():
+    """Approximate bytes this session is holding in session_state."""
+    return _res_payload_scan()[0]
 
 
 def _res_own_files():
@@ -10296,6 +10358,7 @@ def _res_snapshot():
     # v13.70: ONE statvfs. It used to be called twice, once per figure, so the
     # total and the free value in one row could be measured at two instants.
     _d_total, _d_free = _res_disk()
+    _sess, _sess_top = _res_payload_scan()
     _snap = {
         "ts": _now,
         "rss": _rss,
@@ -10304,7 +10367,8 @@ def _res_snapshot():
         "used": _res_cgroup_used(),
         "d_total": _d_total,
         "d_free": _d_free,
-        "sess": _res_session_bytes(),
+        "sess": _sess,
+        "sess_top": _sess_top[:6],
         "own_n": len(_own),
         "own_b": _own_b,
     }
@@ -10519,13 +10583,13 @@ def _mem_stats(rows):
 
 def _on_mem_sample_now():
     _mem_sample(force=True)
-    str_lit.session_state["_res_flash"] = ("success", "Sample recorded.")
+    _res_say("success", "Sample recorded.")
 
 
 def _on_clear_mem_history():
     _mem_write([])
     str_lit.session_state["_mem_last"] = 0.0
-    str_lit.session_state["_res_flash"] = ("success", "My memory history is cleared.")
+    _res_say("success", "My memory history is cleared.")
 
 
 # --------------------------------------------------------------------------
@@ -10538,13 +10602,13 @@ def _on_clear_ticks():
             str_lit.session_state.pop("reschk_" + _uid, None)
         except Exception:
             pass
-    str_lit.session_state["_res_flash"] = ("success", "Ticks cleared.")
+    _res_say("success", "Ticks cleared.")
 
 
 def _on_delete_selected():
     _paths = _res_selected_paths()
     if not _paths:
-        str_lit.session_state["_res_flash"] = ("warning", "Nothing ticked.")
+        _res_say("warning", "Nothing ticked.")
         return
     _n = _res_delete(_paths)
     _res_forget_ticks(_paths)
@@ -10557,13 +10621,13 @@ def _on_delete_selected():
     if any(_res_is_result_file(_p) for _p in _paths):
         _msg += (" Session buckets still hold their rows - use 'Delete my RESULT "
                  "files' to empty those too.")
-    str_lit.session_state["_res_flash"] = ("success", _msg)
+    _res_say("success", _msg)
 
 
 def _on_download_selected():
     _paths = _res_selected_paths()
     if not _paths:
-        str_lit.session_state["_res_flash"] = ("warning", "Nothing ticked.")
+        _res_say("warning", "Nothing ticked.")
         return
     _stamp = datetime.now().strftime("%Y%m%d_%H%M%S")
     try:
@@ -10597,11 +10661,10 @@ def _on_download_selected():
             _name = f"my_files_{len(_paths)}_{_stamp}.zip"
             _mime = "application/zip"
     except Exception as _e:
-        str_lit.session_state["_res_flash"] = ("warning", f"Could not stage: {_e}")
+        _res_say("warning", f"Could not stage: {_e}")
         return
     str_lit.session_state["_res_dl"] = (_data, _name, _mime)
-    str_lit.session_state["_res_flash"] = (
-        "success", f"Staged {len(_paths)} file(s) - press the Download button below.")
+    _res_say("success", f"Staged {len(_paths)} file(s) - press the Download button below.")
 
 
 def _on_clear_staged():
@@ -10611,9 +10674,16 @@ def _on_clear_staged():
 # --------------------------------------------------------------------------
 # bulk release actions
 # --------------------------------------------------------------------------
-def _on_free_ram():
-    """Trim MY session payload. Nothing on disk is touched, no result is lost."""
+def _res_trim_payload():
+    """Trim MY payload and drop MY caches. Returns bytes released (approx).
+
+    v13.86 FIX RAM-CLEAR-1: this body used to live inside _on_free_ram, so the
+    Container RAM button could only re-call that callback and inherit its single
+    fixed message. It is a function now, it RETURNS the delta, and both buttons
+    report their own numbers. Nothing on disk is touched.
+    """
     _ss = str_lit.session_state
+    _before = _res_session_bytes()
     for _k, _keep in (("report_entries", 300), ("log_lines", 200),
                       ("startup_entries", 200), ("_dbg_log", 100),
                       # v13.79 WAVE 6: keyword hits carry a body each, so they
@@ -10651,53 +10721,77 @@ def _on_free_ram():
         gc.collect()
     except Exception:
         pass
+    return max(0, _before - _res_session_bytes())
+
+
+def _on_free_ram():
+    """Trim MY session payload. Nothing on disk is touched, no result is lost."""
+    _freed = _res_trim_payload()
     _mem_sample(force=True)
-    str_lit.session_state["_res_flash"] = (
-        "success", "Trimmed my session payload and collected garbage. No file deleted.")
+    _res_say("success",
+             f"Released {_res_fmt(_freed)} of my session payload and collected "
+             f"garbage. No file deleted.")
 
 
 def _on_clear_container_ram():
-    """The same release as Free my RAM, reported against the cgroup figure.
+    """The same release, reported against the cgroup figure.
 
-    v13.86 FIX RAM-CLEAR-1: "Container RAM used" was a readout with no action
-    beside it. This is that action. It does exactly what "Free my RAM" does -
-    trim MY payload, drop MY caches, collect garbage, take a fresh sample - and
-    then reads the container figure again so the drop (or the absence of one) is
-    on screen instead of inferred.
+    v13.86 FIX RAM-CLEAR-2: "Container RAM used" was a readout with no action
+    beside it. This is that action - it trims MY payload, drops MY caches,
+    collects garbage and takes a fresh sample, then reads the container figure
+    again so the drop (or the absence of one) is on screen instead of inferred.
 
-    The before/after pair is deliberately honest: memory.current includes page
-    cache and EVERY other session on the deployment, so a small drop is normal
-    and a rise is not a failure. Only the payload half is attributable to this
-    user, and only that half is what gets released.
+    The report is deliberately honest and deliberately numeric: bytes released,
+    payload before and after, container before and after, and the headroom left.
+    memory.current includes page cache and EVERY other session, so a small drop
+    is normal and a rise is not a failure - both are said out loud, because the
+    previous version reported neither and the button looked dead while working.
     """
-    _before = _res_cgroup_used()
+    _used_before = _res_cgroup_used()
+    _lim_now = _res_cgroup_limit()
     _sess_before = _res_session_bytes()
     try:
-        _on_free_ram()
+        _freed = _res_trim_payload()
     except Exception as _e:
-        str_lit.session_state["_res_flash"] = (
-            "warning", f"Release failed part-way: {_e}")
+        _res_say("warning", f"Release failed part-way: {_e}")
         return
-    _after = _res_cgroup_used()
+    _mem_sample(force=True)
+    _used_after = _res_cgroup_used()
     _sess_after = _res_session_bytes()
-    _gave = max(0, _sess_before - _sess_after)
-    _parts = [f"Released {_res_fmt(_gave)} of my own session payload."]
-    if _before and _after:
-        if _after < _before:
-            _parts.append(f"Container RAM used fell from {_res_fmt(_before)} to "
-                          f"{_res_fmt(_after)}.")
-        elif _after > _before:
-            _parts.append(f"Container RAM used is {_res_fmt(_after)}, up from "
-                          f"{_res_fmt(_before)} - another session grew while this "
-                          f"one was trimmed.")
-        else:
-            _parts.append(f"Container RAM used is holding at {_res_fmt(_after)} - "
-                          f"the rest belongs to other sessions and to page cache.")
+
+    _lines = []
+    if _freed > 0:
+        _lines.append(f"Released {_res_fmt(_freed)} of my session payload "
+                      f"({_res_fmt(_sess_before)} down to {_res_fmt(_sess_after)}).")
     else:
-        _parts.append("The container figure is unreadable off Linux; the payload "
+        _lines.append(f"Nothing left to trim - my payload was already "
+                      f"{_res_fmt(_sess_after)}.")
+    if _used_before and _used_after:
+        _drop = _used_before - _used_after
+        if _drop > 0:
+            _lines.append(f"Container RAM used fell {_res_fmt(_drop)}: "
+                          f"{_res_fmt(_used_before)} to {_res_fmt(_used_after)}.")
+        elif _drop < 0:
+            _lines.append(f"Container RAM used is {_res_fmt(_used_after)}, UP from "
+                          f"{_res_fmt(_used_before)} - another session grew while "
+                          f"this one was trimmed.")
+        else:
+            _lines.append(f"Container RAM used did not move: {_res_fmt(_used_after)}, "
+                          f"the same as before.")
+        if _lim_now:
+            _lines.append(f"Headroom to the limit: "
+                          f"{_res_fmt(max(0, _lim_now - _used_after))}.")
+        _share = (float(_sess_after) / float(_used_after) * 100.0) if _used_after else 0.0
+        if _share < 1.0:
+            _lines.append(f"My payload is only {_share:.2f}% of that figure, so "
+                          f"clearing it cannot move the bar much - the rest is the "
+                          f"process, page cache and other sessions. A restart is "
+                          f"what resets those.")
+    else:
+        _lines.append("The container figure is unreadable off Linux; the payload "
                       "release still happened.")
-    _parts.append("No file was deleted.")
-    str_lit.session_state["_res_flash"] = ("success", " ".join(_parts))
+    _lines.append("No file was deleted.")
+    _res_say("success", " ".join(_lines))
 
 
 def _on_clear_cache_files():
@@ -10716,7 +10810,7 @@ def _on_clear_cache_files():
     _n = _res_delete(_victims)
     _res_forget_ticks(_victims)
     str_lit.session_state.pop("_res_snap", None)
-    str_lit.session_state["_res_flash"] = ("success", f"Removed {_n} cache file(s).")
+    _res_say("success", f"Removed {_n} cache file(s).")
 
 
 def _on_clear_result_files():
@@ -10780,8 +10874,7 @@ def _on_clear_result_files():
     except Exception:
         pass
     _mem_sample(force=True)
-    str_lit.session_state["_res_flash"] = (
-        "success", f"Removed {_n} result file(s) and emptied my buckets.")
+    _res_say("success", f"Removed {_n} result file(s) and emptied my buckets.")
 
 
 # --------------------------------------------------------------------------
@@ -10854,16 +10947,19 @@ def _on_clear_breach(which):
     str_lit.session_state.pop("_res_snap", None)
     _label = {"cache": "answer cache", "history": "history",
               "trace": "trace", "all": "cache, history and trace"}.get(which, which)
-    str_lit.session_state["_res_flash"] = (
-        "success", f"Cleared my breach {_label} ({_n} file(s)).")
+    _res_say("success", f"Cleared my breach {_label} ({_n} file(s)).")
 
 
 section_title("🧮", "Resources (RAM / Disk)",
               "live readings, my files, my stored history, and the buttons that give it back")
 
+# v13.86 FIX FLASH-QUEUE-1: every queued message is painted, in order, then the
+# queue is dropped. A tuple from an older callback is still accepted.
 _res_flash = str_lit.session_state.pop("_res_flash", None)
 if _res_flash:
-    getattr(str_lit, _res_flash[0], str_lit.info)(_res_flash[1])
+    _res_msgs = _res_flash if isinstance(_res_flash, list) else [_res_flash]
+    for _lvl, _msg in _res_msgs:
+        getattr(str_lit, _lvl, str_lit.info)(_msg)
 
 # Sampling happens OUTSIDE the gate, so history keeps filling while the panel is
 # shut. It is throttled, so this is one cheap call per minute.
@@ -10885,16 +10981,18 @@ if _res_open:
 
     _lim = _rs.get("lim") or 0
     _used = _rs.get("used") or 0
-    _bar = _used or (_rs.get("rss") or 0)
+    _rss = _rs.get("rss") or 0
+    _sess = _rs.get("sess") or 0
+    _bar = _used or _rss
     _rp1, _rp2, _rp3, _rp4 = str_lit.columns(4)
-    _rp1.metric("Container RAM used", _res_fmt(_rs.get("used")),
+    _rp1.metric("Container RAM used", _res_fmt(_used),
                 help="cgroup memory.current. Page cache included, every session "
                      "counted, and the exact figure the kernel's OOM killer acts on.")
     _rp2.metric("Container RAM limit", _res_fmt(_lim) if _lim else "no limit file")
-    _rp3.metric("This process RSS", _res_fmt(_rs.get("rss")),
+    _rp3.metric("This process RSS", _res_fmt(_rss),
                 help="VmRSS from /proc/self/status - what the interpreter is really "
                      "holding. The gap up to 'Container RAM used' is reclaimable "
-                     "cache, so it is headroom, not a leak.")
+                     "cache and other sessions, so it is headroom, not a leak.")
     _rp4.metric("This process peak", _res_fmt(_rs.get("peak")),
                 help="VmHWM - the high-water mark since the process started. A peak "
                      "far above the current RSS is a spike, not a standing cost.")
@@ -10903,6 +11001,26 @@ if _res_open:
         str_lit.progress(
             _pct, text=f"{_pct * 100:.0f}% of the {_res_fmt(_lim)} container limit"
                        + ("" if _used else "  (limit file unreadable - the bar is on RSS)"))
+
+    # v13.86 FIX RAM-COMPOSITION-1: WHAT THE BAR IS MADE OF. Without this the
+    # panel invites exactly one reading - "89% is high, my clear button is
+    # broken" - when the payload can be 16 KB against 2.67 GB. RSS is subtracted
+    # from the container figure, so the two lines never double count.
+    if _used and _rss:
+        _other = max(0, _used - _rss)
+        _share = (float(_sess) / float(_used) * 100.0) if _used else 0.0
+        str_lit.caption(
+            f"**What makes up that figure:** my process {_res_fmt(_rss)} · "
+            f"everything else, page cache plus other sessions, {_res_fmt(_other)} · "
+            f"my payload **{_res_fmt(_sess)}** ({_share:.2f}% of the total).")
+        if _share < 1.0:
+            str_lit.caption(
+                "My payload is under 1% of the container, so the release buttons "
+                "cannot move this bar much - they free KB, not GB. The levers that "
+                "do move it are a **restart** (a fresh process drops RSS back to "
+                "nothing), **lower concurrency** so fewer accounts are in flight, "
+                "and a **shorter paste**. Page cache is reclaimed by the kernel on "
+                "demand, so the real danger line sits further out than the bar looks.")
     if _lim and _used:
         str_lit.caption(
             f"Headroom to the limit: **{_res_fmt(max(0, _lim - _used))}**. Streamlit "
@@ -10911,10 +11029,11 @@ if _res_open:
             f"exists and why the run keeps its payload small.")
 
     _rm1, _rm2, _rm3, _rm4 = str_lit.columns(4)
-    _rm1.metric("My session payload", _res_fmt(_rs.get("sess")),
+    _rm1.metric("My session payload", _res_fmt(_sess),
                 help="My result lists, report entries, logs, paste buffer, keyword "
                      "hits, keyword bodies and preview cache. This is the part that "
-                     "drives the OOM kills, and the only part 'Free my RAM' touches.")
+                     "drives the OOM kills, and the only part the release buttons "
+                     "touch.")
     _rm2.metric("My files on disk", _res_fmt(_rs.get("own_b")),
                 help=f"{_rs.get('own_n', 0)} file(s) carrying my own prefix.")
     _rm3.metric("Filesystem free", _res_fmt(_rs.get("d_free")),
@@ -10947,15 +11066,17 @@ if _res_open:
         str_lit.button("♻️ Free my RAM", width="stretch", on_click=_on_free_ram,
                        help="Trims my log and report tails, drops my caches, my built "
                             "ZIP and any staged download, collects garbage. Nothing on "
-                            "disk is deleted and no result is lost.")
+                            "disk is deleted and no result is lost. Reports how many "
+                            "bytes it released.")
     with _rb2:
         str_lit.button("🧯 Clear my Container RAM used", width="stretch",
                        on_click=_on_clear_container_ram,
                        help="Does everything 'Free my RAM' does, then reads the "
-                            "container figure again and reports the before and after. "
-                            "The container number is shared, so a small drop is normal "
-                            "- the rest belongs to other sessions and to page cache. "
-                            "No file is deleted.")
+                            "container figure again and reports bytes released, the "
+                            "payload before and after, the container before and after, "
+                            "and the headroom left. The container number is shared, so "
+                            "a small drop is normal - the rest is the process, page "
+                            "cache and other sessions. No file is deleted.")
     _rb3, _rb4 = str_lit.columns(2)
     with _rb3:
         str_lit.button("🧹 Delete my cache files", width="stretch",
@@ -10974,18 +11095,13 @@ if _res_open:
                             "the paste box and my history. 'Skip previously valid' "
                             "starts from empty after.")
 
-    _brk = []
-    for _k in _RES_SESSION_KEYS:
-        try:
-            _n = len(str_lit.session_state.get(_k) or ())
-        except Exception:
-            _n = 0
-        if _n:
-            _brk.append((_n, _k))
-    if _brk:
-        _brk.sort(reverse=True)
-        str_lit.caption("My payload by entry count - this is what the release buttons "
-                        "trim: " + ", ".join(f"{_k}={_n}" for _n, _k in _brk[:6]))
+    # v13.86 FIX PAYLOAD-BREAKDOWN-1: the heaviest keys by BYTES, not by count.
+    # A count cannot show three 2000-character bodies; a size can.
+    _sess_top = _rs.get("sess_top") or []
+    if _sess_top:
+        str_lit.caption(
+            "Heaviest parts of my payload - this is what the release buttons trim: "
+            + ", ".join(f"{_k}={_res_fmt(_b)}" for _k, _b in _sess_top[:6]))
     else:
         str_lit.caption("My session payload is empty.")
 
