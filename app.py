@@ -24070,6 +24070,23 @@ if _AI is not None:
 # "Messages displayed" and "Occurrences displayed" are both volume figures and
 # neither answers "how many mailboxes is this". A third card does: distinct
 # accounts among the displayed rows, so 100 hits inside one mailbox reads 1.
+#
+# v13.86 FIX KW-PAINT-4: THE PAINT WAS TOO HEAVY FOR A PHONE, AND THE TAB WAS BEING
+# TORN DOWN UNDER IT. A 25-VALID run with 142 hits stalled at 81/227 and the run
+# record says why: "Streamlit rerun / tab teardown (watchdog)". That is the browser
+# dropping the websocket, not the scanner dying. Three costs compounded on every
+# repaint and every one of them is cut here:
+#   * _KW_ROW_CAP was 200, so up to 200 rows of nine labelled fields each were
+#     rebuilt and pushed at 1.2s intervals. 60 now.
+#   * _kw_rows() ran _kw_parse_line() over EVERY bucket line, and kw_hits_results
+#     can hold KW_BUCKET_MAX (5000). That is up to 5000 splits per frame, ~50
+#     frames a minute, on the script thread. Only the newest _KW_ROW_PARSE_MAX
+#     (400) lines are parsed now - the panel only ever draws the newest 60 and the
+#     bucket file still keeps all 5000.
+#   * the live mirror recomputed a snippet for 300 rows on every save. 120 now.
+# The repaint intervals are also rebound at the bottom of this block (3s panel,
+# 8s export) instead of the 1.2s / 4s set in 087. Nothing about what is CAPTURED
+# changes: the bucket, the ZIP and the files on disk still carry every line.
 _kw_panel = {"head": None, "trace": None, "rescan": None}
 # KW-BTNKEY-1: which surfaces have already been given their Re-scan button this
 # run. Module level, so it resets with every script run - which is exactly the
@@ -24081,7 +24098,11 @@ _KW_FILTER_PAINTED = set()
 
 # KW-PAINT-1: 200, not 0. The scroller still holds everything the bucket has, but
 # a 900-hit run no longer pushes 900 html blocks at the browser on every paint.
-_KW_ROW_CAP = 200
+# KW-PAINT-4: 60. The footer says how many of how many and the bucket carries the
+# rest; 60 rows is already more than a phone can read between two paints.
+_KW_ROW_CAP = 60
+# KW-PAINT-4: how many bucket lines _kw_rows() may parse per paint.
+_KW_ROW_PARSE_MAX = 400
 # KW-PAINT-1: the same for the trace block. 0 was "draw every line"; the export
 # still carries the whole log, and 200 lines is more than a phone can read.
 _KW_TRACE_CAP = 200
@@ -24114,7 +24135,8 @@ _KW_LIVE_SAVE_EVERY = 1.0
 _KW_LIVE_UNSC_MAX = 200
 # KW-LIVE-4: rows are carried too, so a reload shows real rows with their headers.
 # They are slim (no bodies) and the snippet is computed once, at save time.
-_KW_LIVE_SAVE_ROWS = 300
+# KW-PAINT-4: 300 -> 120, so the snippet pass per save is a third of what it was.
+_KW_LIVE_SAVE_ROWS = 120
 # KW-LIVE-2: a process fallback only - the real gate is the per-session stamp.
 _KW_LIVE_LAST = {"ts": 0.0}
 
@@ -24484,12 +24506,21 @@ def _kw_rows():
     account+folder+DATE+subject[:90]: the date separates two mails that share a
     subject, and the 90 is hit_line()'s own cut, so a detail row and its own
     bucket line still collapse into one instead of both being drawn.
+
+    v13.86 FIX KW-PAINT-4: ONLY THE NEWEST _KW_ROW_PARSE_MAX LINES ARE PARSED.
+    kw_hits_results can hold KW_BUCKET_MAX (5000) and every line went through
+    _kw_parse_line() on EVERY paint - 5000 splits per frame, ~50 frames a minute,
+    on the script thread, while the run was trying to use the same thread. The
+    panel only ever draws the newest _KW_ROW_CAP rows and the bucket file keeps
+    all 5000, so parsing the tail is enough.
     """
     try:
         detail = list(str_lit.session_state.get("kw_hits_detail") or [])
         lines = list(str_lit.session_state.get("kw_hits_results") or [])
     except Exception:
         return []
+    if len(lines) > _KW_ROW_PARSE_MAX:
+        lines = lines[-_KW_ROW_PARSE_MAX:]
     rows, seen = [], set()
     for h in detail:
         key = (str(h.get("email") or ""), str(h.get("folder") or ""),
@@ -24595,7 +24626,7 @@ def _kw_hits_html(rows, counts):
 
     v13.86 FIX KW-PAINT-1: AND THE ROW BLOCK IS BOUNDED. Every row used to be
     emitted, so a large run put thousands of html blocks into one delta on every
-    paint. _KW_ROW_CAP (200) is applied to the drawn list only; the footer says
+    paint. _KW_ROW_CAP is applied to the drawn list only; the footer says
     how many of how many, and the bucket and the ZIP still carry every line.
     """
     _occ = (sum(int(v or 0) for v in counts.values())
@@ -24618,40 +24649,6 @@ def _kw_hits_html(rows, counts):
     except Exception:
         _pend_n = 0
 # @@SUB 105.1 KW_HITS_SETTLED_READ
-    try:
-        _settled = bool(str_lit.session_state.get("kw_scan_settled"))
-    except Exception:
-        _settled = False
-    # v13.86 FIX KW-COUNT-2: the leftover count is captured at settle time, so the
-    # explanation can outlive the run even though the figure now clears itself.
-    try:
-        _left_n = int(str_lit.session_state.get("kw_scan_left") or 0)
-    except Exception:
-        _left_n = 0
-    # v13.86 FIX KW-POOL-2: THE FIGURE IS NO LONGER FORCED TO ZERO ON SETTLE.
-    # `if _settled: _pend_n = 0` was the whole of "the indicator vanished", and
-    # settle zeroed the counter itself as well - so the scans that outlive the run
-    # by design (they keep going, block 105 drains them on every load) became
-    # invisible the moment the run ended. The counter is real now and settles on
-    # its own, so the figure stays on the line while anything is still being read
-    # and drops off when the queue really is empty.
-    # v13.86 FIX KW-COUNT-4: and the word still follows the flag, because the same
-    # queue means something different once the run has stopped.
-    _pend_word = "still being read" if _settled else "still scanning"
-    out = [
-        "<div style='font-size:13px;margin:0 0 6px 0;opacity:.95'><b>"
-        + str(len(rows)) + "</b> hit message(s) &middot; <b>" + str(_occ)
-        + "</b> occurrence(s) across <b>" + str(len(_kws)) + "</b> keyword(s)"
-        " &middot; <b>" + str(_clear_n) + "</b> scanned clean"
-        + ((" &middot; <b>" + str(_skip_n) + "</b> skipped by list")
-           if _skip_n else "")
-        + ((" &middot; <b style='color:#f59e0b'>" + str(_unsc_n)
-            + "</b> unscanned") if _unsc_n else "")
-        + ((" &middot; <b style='color:#22d3ee'>" + str(_pend_n)
-            + "</b> " + _pend_word) if _pend_n else "")
-        + "</div>"
-    ]
-# @@ENDSUB 105.1
     try:
         _settled = bool(str_lit.session_state.get("kw_scan_settled"))
     except Exception:
