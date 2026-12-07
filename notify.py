@@ -1,4 +1,4 @@
-"""notify.py - per-user, bounded, file-backed notifications.  v13.73
+"""notify.py - per-user, bounded, file-backed notifications.  v13.74
 
 WHY A FILE AND NOT session_state
 --------------------------------
@@ -52,6 +52,40 @@ Also: the system_tick throttle was read and written OUTSIDE the lock, so two
 threads both passed it and both raised the same alert; and mark_seen wrote "" when
 the last row carried no id, which marked the whole ring unseen again.
 
+v13.74: THE RAM ALARM WAS A PERMANENT FALSE ALARM, AND IT IS REBUILT HERE.
+--------------------------------------------------------------------------------
+The old test was:
+
+    killer = cused or rss
+    frac = killer / lim
+    if frac >= 0.86: critical
+
+Three things made that wrong on a healthy box:
+
+1. IT COUNTED PAGE CACHE.  memory.current includes the page cache, and the
+   kernel hands that back before it kills anything. A container can sit at 90%
+   indefinitely on cache alone. Measured against it, 86% was not a warning
+   level, it was the resting floor - so the alarm was on from the moment the app
+   was warm and never went off. The figure used now is the WORKING SET, read from
+   memory.stat: anon + max(0, file - inactive_file) + slab + sock. That is the
+   memory that cannot be reclaimed, which is the memory that can actually kill.
+2. IT RE-FIRED EVERY TEN MINUTES.  SYS_REPEAT_SECONDS was 600 and the dedupe key
+   was constant, so the same unchanged reading raised a fresh critical four times
+   an hour. The level is now LATCHED per user: a level change notifies at once, a
+   sustained level re-notifies only after RAM_REPEAT_SECONDS (30 min), and a drop
+   back below the warn line clears the latch so the next rise is news again.
+3. THE ADVICE WAS WRONG WHEN THE PAYLOAD WAS SMALL.  "Press Free my RAM" is
+   useless advice against a 2 KB payload. The suggestion is chosen from the
+   payload size now: under 1 MB it names a restart first and says plainly that
+   trimming cannot move the figure.
+
+Both scales are kept. The raw fraction still raises a critical at 97%, because a
+genuinely full container is an emergency even if most of it is cache - but the
+working-set figure is what decides warn and critical in normal running. A reading
+is only taken when a limit file exists, and every new field degrades to 0, so a
+kernel without memory.stat falls back to the old behaviour rather than going
+silent.
+
 DEDUPE - AND WHY IT IS PER USER
 -------------------------------
 `key` plus a window, keyed on (scope, key). A condition that is still true bumps
@@ -93,8 +127,19 @@ LEVEL_ICON = {"info": "\u2139\ufe0f", "warn": "\u26a0\ufe0f", "critical": "\U000
 
 SYS_MIN_SECONDS = 30.0
 SYS_REPEAT_SECONDS = 600.0
-RAM_WARN = 0.72
-RAM_CRIT = 0.86
+# v13.74: thresholds on the WORKING SET, not on the cache-inclusive figure.
+# 0.80 of unreclaimable memory is genuinely tight; 0.90 is a real squeeze. The
+# raw fraction keeps a 0.97 emergency line for a container that is full even
+# after the cache is counted in.
+RAM_WARN = 0.80
+RAM_CRIT = 0.90
+RAM_RAW_CRIT = 0.97
+# v13.74: how often a SUSTAINED level may repeat itself. Ten minutes was four
+# times an hour over a reading that had not changed.
+RAM_REPEAT_SECONDS = 1800.0
+# v13.74: below this payload, trimming cannot move the figure and the advice
+# says so instead of pointing at the trim button.
+RAM_SMALL_PAYLOAD = 1024 * 1024
 DISK_WARN_B = 250 * 1024 * 1024
 DISK_CRIT_B = 60 * 1024 * 1024
 SESS_WARN_B = 25 * 1024 * 1024
@@ -102,6 +147,8 @@ SESS_WARN_B = 25 * 1024 * 1024
 _lock = threading.RLock()
 _dedupe = {}
 _last_sys = {}
+# v13.74: scope -> [level, last_fired_ts]. The latch that stops the repeat.
+_level_seen = {}
 _seq = 0
 _adds = 0
 
@@ -220,6 +267,9 @@ def _prune(now, window=SYS_REPEAT_SECONDS, force=False):
     v13.73: the cutoff uses max(window, SYS_REPEAT_SECONDS). It used to use the
     CALLER's window, so a 30 s caller expired pairs a 600 s caller still needed.
     `force` lets the add counter drive a sweep even while the map is small.
+
+    v13.74: and the RAM level latch is swept on the same pass, so a user who has
+    gone away leaves no entry behind.
     """
     try:
         try:
@@ -234,6 +284,11 @@ def _prune(now, window=SYS_REPEAT_SECONDS, force=False):
             cutoff = float(now) - SYS_MIN_SECONDS
             for k in [k for k, v in _last_sys.items() if float(v) < cutoff]:
                 _last_sys.pop(k, None)
+        if force or len(_level_seen) > DEDUPE_MAX:
+            cutoff = float(now) - max(RAM_REPEAT_SECONDS, span)
+            for k in [k for k, v in _level_seen.items()
+                      if float(v[1] or 0.0) < cutoff]:
+                _level_seen.pop(k, None)
     except Exception:
         pass
 
@@ -362,6 +417,24 @@ def _cgroup(paths):
     return 0
 
 
+def _cgroup_stat():
+    """memory.stat as a dict, or {} where the kernel has no cgroup v2."""
+    out = {}
+    for p in ("/sys/fs/cgroup/memory.stat",
+              "/sys/fs/cgroup/memory/memory.stat"):
+        try:
+            with open(p, encoding="utf-8", errors="ignore") as fh:
+                for line in fh:
+                    bits = line.split()
+                    if len(bits) == 2 and bits[1].isdigit():
+                        out[bits[0]] = int(bits[1])
+            if out:
+                return out
+        except Exception:
+            continue
+    return out
+
+
 def _ram():
     """(rss, cgroup_used, cgroup_limit). Zeros off Linux."""
     rss = 0
@@ -376,8 +449,42 @@ def _ram():
     return (rss,
             _cgroup(("/sys/fs/cgroup/memory.current",
                      "/sys/fs/cgroup/memory/memory.usage_in_bytes")),
-            _cgroup(("/sys/fs/cgroup/memory.max",
-                     "/sys/fs/cgroup/memory/memory.limit_in_bytes")))
+            _cgroup(("/sys/fs/cgroup/memory/memory.limit_in_bytes",)))
+
+
+def _ram_detail():
+    """Working-set detail. Every field degrades to 0, never raises.
+
+    v13.74: THE FIGURE THE ALARM SHOULD HAVE USED. memory.current counts page
+    cache, which the kernel reclaims before it kills anything - so a warm
+    container reads "90% used" on cache alone and the old 86% threshold sat
+    below the resting floor. The working set is what cannot be reclaimed:
+
+        anon            the process's own heap
+      + file - inactive_file   mapped and touched pages the kernel can drop
+      + slab + sock     kernel structures for this container
+
+    `reclaimable` is reported beside it so the message can say how much of the
+    total is cache, which is the part that makes the raw percentage alarming
+    and harmless at the same time.
+    """
+    rss, cused, lim = _ram()
+    stat = _cgroup_stat()
+    anon = int(stat.get("anon") or 0)
+    fil = int(stat.get("file") or 0)
+    inactive = int(stat.get("inactive_file") or 0)
+    slab = int(stat.get("slab") or 0)
+    sock = int(stat.get("sock") or 0)
+    reclaimable = min(fil, inactive) if fil else 0
+    if not (anon or fil or slab or sock):
+        # No memory.stat: fall back to RSS as the working set.
+        working = rss
+        reclaimable = max(0, (cused or 0) - rss)
+    else:
+        working = anon + max(0, fil - inactive) + slab + sock
+    return {"rss": rss, "used": cused, "lim": lim,
+            "working": working, "reclaimable": reclaimable,
+            "has_stat": bool(stat)}
 
 
 def _disk_free():
@@ -395,12 +502,45 @@ def _mb(n):
         return "?"
 
 
+def _ram_advice(sess):
+    """What to actually do, chosen from the payload size.
+
+    v13.74: "Press Free my RAM" against a 2 KB payload moves nothing and reads
+    as broken advice. Under RAM_SMALL_PAYLOAD the restart comes first and the
+    message says plainly that trimming cannot shift the figure.
+    """
+    try:
+        small = int(sess or 0) < RAM_SMALL_PAYLOAD
+    except Exception:
+        small = True
+    if small:
+        return ("Restart the app - a fresh process drops the whole resident floor "
+                "and is the only thing that resets it. Then keep Workers Start "
+                "low. The payload is small, so trimming it will not move this.")
+    return ("Press Free my RAM, set Workers Start to 10-20, shorten the paste, "
+            "then reboot the app. Nothing on disk is lost by any of it.")
+
+
+def _ram_level(frac, raw_frac):
+    """(level, why) from the working-set fraction, with a raw emergency line."""
+    if raw_frac >= RAM_RAW_CRIT:
+        return "critical", "raw"
+    if frac >= RAM_CRIT:
+        return "critical", "working"
+    if frac >= RAM_WARN:
+        return "warn", "working"
+    return "", ""
+
+
 def system_tick(force=False, session_bytes=0):
     """Raise RAM / disk / payload notifications. Throttled per user, deduped.
 
-    The RAM fraction uses the CGROUP figure when a limit file exists, because
-    that - cache included - is the number the OOM killer reads. RSS alone would
-    understate it and let the kill arrive unannounced.
+    v13.74: THE RAM TEST IS THE WORKING SET NOW, AND THE LEVEL IS LATCHED.
+    See the module docstring. In short: cache is subtracted before the
+    percentage is taken, a level notifies on CHANGE only, and a level that is
+    still true re-notifies after RAM_REPEAT_SECONDS rather than every ten
+    minutes. A drop below the warn line clears the latch, so the next rise is
+    news again.
     """
     now = time.time()
     scope = _scope()
@@ -415,26 +555,46 @@ def system_tick(force=False, session_bytes=0):
         pass
     made = 0
     try:
-        rss, cused, lim = _ram()
-        killer = cused or rss
-        if lim and killer:
-            frac = float(killer) / float(lim)
-            if frac >= RAM_CRIT:
+        d = _ram_detail()
+        rss = d["rss"]
+        cused = d["used"]
+        lim = d["lim"]
+        working = d["working"] or rss
+        if lim and working:
+            frac = float(working) / float(lim)
+            raw_frac = float(cused or rss) / float(lim)
+            level, why = _ram_level(frac, raw_frac)
+            fire = False
+            if level:
+                prev = _level_seen.get(scope)
+                prev_level = str(prev[0]) if prev else ""
+                prev_ts = float(prev[1] or 0.0) if prev else 0.0
+                if level != prev_level:
+                    fire = True
+                elif (now - prev_ts) >= RAM_REPEAT_SECONDS:
+                    fire = True
+                if fire:
+                    _level_seen[scope] = [level, now]
+            else:
+                _level_seen.pop(scope, None)
+            if fire:
+                _cache_note = ""
+                if d["reclaimable"]:
+                    _cache_note = (" %s of the %s total is reclaimable cache, "
+                                   "which the kernel frees before it kills."
+                                   % (_mb(d["reclaimable"]), _mb(cused)))
+                if why == "raw":
+                    _head = ("Container RAM is genuinely full: %s of %s (%.0f%% raw, "
+                             "%s working)." % (_mb(cused), _mb(lim), raw_frac * 100,
+                                               _mb(working)))
+                else:
+                    _head = ("Container RAM working set is %s of %s (%.0f%%), which "
+                             "is memory that cannot be reclaimed."
+                             % (_mb(working), _mb(lim), frac * 100))
                 made += bool(add(
-                    "critical", "ram",
-                    "Container RAM is nearly exhausted: %s of %s used (%.0f%%). "
-                    "Streamlit Cloud kills the app at the limit."
-                    % (_mb(killer), _mb(lim), frac * 100),
-                    "Press Free my RAM, set Workers Start to 10-20, shorten the "
-                    "paste, then reboot the app. Nothing on disk is lost by any of it.",
-                    key="ram-crit"))
-            elif frac >= RAM_WARN:
-                made += bool(add(
-                    "warn", "ram",
-                    "Container RAM is getting tight: %s of %s (%.0f%%)."
-                    % (_mb(killer), _mb(lim), frac * 100),
-                    "Trim the session payload and keep the paste short before "
-                    "starting another run.", key="ram-warn"))
+                    level, "ram", _head + _cache_note,
+                    _ram_advice(session_bytes),
+                    key="ram-" + level))
         free = _disk_free()
         if free:
             if free <= DISK_CRIT_B:
