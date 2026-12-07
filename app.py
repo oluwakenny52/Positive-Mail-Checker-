@@ -9930,6 +9930,35 @@ def _write_clean_valid(header, valids):
 #     stamp to compare against. It is a preference like theme.json and is on the
 #     keep list now.
 #
+# v13.86 - THE PANEL CRASHED THE BROWSER, AND THREE SECTIONS WERE THE REASON
+# -------------------------------------------------------------------------
+# 15. EVERY SECTON BELOW THE METRICS RAN ON EVERY RERUN. The 3s snapshot cache
+#     already covered the readings, but three things sat outside it and paid in
+#     full on each keystroke and each click: a SECOND walk of the whole prefixed
+#     tree to rebuild the file list (plus a checkbox, an expander and a 200 KB
+#     preview read for every file in it), a full read and JSON parse of
+#     mem_history.jsonl to redraw the chart, and two file opens plus a line
+#     count over the breach ledger. The file browser, the breach ledger and the
+#     stored history each have their own keyed checkbox now, so a closed section
+#     costs nothing at all and only the metrics row is always drawn.
+# 16. THE PANEL COULD NOT GIVE CONTAINER RAM BACK. "Container RAM used" was
+#     visible but there was no action against it - the only RAM button trimmed
+#     the payload and said nothing about the figure it had moved. There is a
+#     "Clear my Container RAM used" button beside it now. It trims this
+#     session's payload, drops the caches, collects garbage, takes a fresh
+#     sample and reports the before/after delta - and it says plainly that the
+#     container figure is shared, so a small drop is not a failure.
+# 17. THE TICK MAP WAS REBUILT FROM A LIST NOTHING KEPT. _res_uids was filled
+#     from a fresh _res_own_files() walk in the body, so the download and delete
+#     callbacks depended on a walk that only existed if the browser had drawn.
+#     The map is now built only while the browser is open, and the three tick
+#     buttons live in that same gate, so the map and the buttons can never
+#     disagree about what is on screen.
+# 18. A CLOSED BROWSER MUST NOT STRAND TICKS. Opening the browser re-derives
+#     the map from disk, so a file ticked in a previous visit is still selected
+#     after a reload - and a tick whose file has since gone is dropped by
+#     _res_selected_paths(), which intersects with the live list every time.
+#
 # WHAT IS AND IS NOT PER USER - stated here because the numbers are easy to
 # misread:
 #
@@ -9938,7 +9967,8 @@ def _write_clean_valid(header, valids):
 #     The part that IS attributable to one user is their SESSION PAYLOAD - their
 #     result lists, report entries, logs, paste buffer, cached prefilter - and
 #     that is the part that actually drives the OOM kills. It is the only part
-#     "Free my RAM" touches, and it touches nothing on disk.
+#     "Free my RAM" and "Clear my Container RAM used" touch, and neither touches
+#     anything on disk.
 #   * "ROM" is disk, and on Streamlit Cloud it is EPHEMERAL. Free space is
 #     container-wide; the FILES are per user because they carry the unlocked
 #     prefix, so yours are viewable and deletable and nobody else's are.
@@ -9957,9 +9987,9 @@ def _write_clean_valid(header, valids):
 # Everything degrades to "?" rather than raising: /proc and the cgroup files do
 # not exist off Linux, and a monitor must never be the reason a page dies.
 #
-# Readings are cached for 3s. The body runs on EVERY rerun, and a listdir plus a
-# walk per keystroke is exactly the kind of per-rerun cost this file has already
-# been bitten by.
+# Readings are cached for 3s. The metrics row runs on EVERY rerun, and a listdir
+# plus a walk per keystroke is exactly the kind of per-rerun cost this file has
+# already been bitten by.
 # ==========================================================================
 _RES_SESSION_KEYS = (
     "valid_results", "wrong_results", "need_app_results", "login_drop_results",
@@ -10000,6 +10030,7 @@ _RES_SESSION_KEYS = (
 # stamp of the file it was last cleared from. Deleting it closed the panel and
 # let a cleared hit list rehydrate itself back on the next load. A preference,
 # so it is kept.
+# NOTE: this stays a TUPLE - block 080 rebuilds it as tuple(...) + (proxy srcs).
 _RES_KEEP_SUFFIX = (
     "clean_valid_accounts.txt", "settings.json", "paste_accounts.txt",
     "inspect_cat.txt", "theme.json", "download_presets.json", "proxies.txt",
@@ -10045,7 +10076,10 @@ if str_lit.session_state.get(_RES_OWNER_KEY) != _res_owner:
 # Seeded, not defaulted: a keyed widget given a default AND a session value is
 # the "created with a default value but also had its value set via the Session
 # State API" warning.
-for _k in ("res_open", "res_confirm"):
+# v13.86 FIX PANEL-COST-1: the three section gates are seeded with the rest, so
+# a fresh user and a fresh reload both start with every heavy section CLOSED.
+for _k in ("res_open", "res_confirm", "res_files_open", "res_hist_open",
+           "res_breach_open"):
     if _k not in str_lit.session_state:
         str_lit.session_state[_k] = False
 
@@ -10242,6 +10276,11 @@ def _res_is_result_file(path):
 
 
 def _res_snapshot():
+    """One cached reading. Every figure is taken from the same instant.
+
+    v13.86 FIX PANEL-COST-1: the 3s cache is what keeps this off the hot path.
+    It is also what _mem_sample() reads, so a sample never costs a second walk.
+    """
     _now = time.time()
     _cached = str_lit.session_state.get("_res_snap") or {}
     if _cached and (_now - _cached.get("ts", 0.0)) < 3.0:
@@ -10617,6 +10656,50 @@ def _on_free_ram():
         "success", "Trimmed my session payload and collected garbage. No file deleted.")
 
 
+def _on_clear_container_ram():
+    """The same release as Free my RAM, reported against the cgroup figure.
+
+    v13.86 FIX RAM-CLEAR-1: "Container RAM used" was a readout with no action
+    beside it. This is that action. It does exactly what "Free my RAM" does -
+    trim MY payload, drop MY caches, collect garbage, take a fresh sample - and
+    then reads the container figure again so the drop (or the absence of one) is
+    on screen instead of inferred.
+
+    The before/after pair is deliberately honest: memory.current includes page
+    cache and EVERY other session on the deployment, so a small drop is normal
+    and a rise is not a failure. Only the payload half is attributable to this
+    user, and only that half is what gets released.
+    """
+    _before = _res_cgroup_used()
+    _sess_before = _res_session_bytes()
+    try:
+        _on_free_ram()
+    except Exception as _e:
+        str_lit.session_state["_res_flash"] = (
+            "warning", f"Release failed part-way: {_e}")
+        return
+    _after = _res_cgroup_used()
+    _sess_after = _res_session_bytes()
+    _gave = max(0, _sess_before - _sess_after)
+    _parts = [f"Released {_res_fmt(_gave)} of my own session payload."]
+    if _before and _after:
+        if _after < _before:
+            _parts.append(f"Container RAM used fell from {_res_fmt(_before)} to "
+                          f"{_res_fmt(_after)}.")
+        elif _after > _before:
+            _parts.append(f"Container RAM used is {_res_fmt(_after)}, up from "
+                          f"{_res_fmt(_before)} - another session grew while this "
+                          f"one was trimmed.")
+        else:
+            _parts.append(f"Container RAM used is holding at {_res_fmt(_after)} - "
+                          f"the rest belongs to other sessions and to page cache.")
+    else:
+        _parts.append("The container figure is unreadable off Linux; the payload "
+                      "release still happened.")
+    _parts.append("No file was deleted.")
+    str_lit.session_state["_res_flash"] = ("success", " ".join(_parts))
+
+
 def _on_clear_cache_files():
     """Delete MY rebuildable files. Keeps results, settings, theme, presets, pool."""
     _pfx = os.path.basename(user_file("")) or ""
@@ -10710,6 +10793,10 @@ def _on_clear_result_files():
 # above too - but a cache sweep should not take the HISTORY, which is why both
 # history files are on _RES_KEEP_SUFFIX. These buttons are the explicit way to
 # clear them without hunting the file list.
+#
+# v13.86 FIX PANEL-COST-1: this whole section is behind its own keyed checkbox.
+# _breach_counts() opens the cache file and the history file and counts lines,
+# and it used to do that on every rerun.
 # --------------------------------------------------------------------------
 _BREACH_FILES = ("breach_cache.json", "breach_history.jsonl",
                  "breach_state.json", "breach_trace.jsonl")
@@ -10852,13 +10939,25 @@ if _res_open:
         str_lit.caption("⬆ Turn that on first - every delete button is disabled while "
                         "it is off.")
 
-    _rb1, _rb2, _rb3 = str_lit.columns(3)
+    # v13.86 FIX RAM-CLEAR-1: two rows of two, not one row of four. A four-wide
+    # button row is unreadable on a phone. Row one gives memory BACK, row two
+    # deletes from disk.
+    _rb1, _rb2 = str_lit.columns(2)
     with _rb1:
         str_lit.button("♻️ Free my RAM", width="stretch", on_click=_on_free_ram,
                        help="Trims my log and report tails, drops my caches, my built "
                             "ZIP and any staged download, collects garbage. Nothing on "
                             "disk is deleted and no result is lost.")
     with _rb2:
+        str_lit.button("🧯 Clear my Container RAM used", width="stretch",
+                       on_click=_on_clear_container_ram,
+                       help="Does everything 'Free my RAM' does, then reads the "
+                            "container figure again and reports the before and after. "
+                            "The container number is shared, so a small drop is normal "
+                            "- the rest belongs to other sessions and to page cache. "
+                            "No file is deleted.")
+    _rb3, _rb4 = str_lit.columns(2)
+    with _rb3:
         str_lit.button("🧹 Delete my cache files", width="stretch",
                        on_click=_on_clear_cache_files, disabled=not _res_ok,
                        help="Domain cache, proxy metadata, key map, proxies_all "
@@ -10867,7 +10966,7 @@ if _res_open:
                             "reader's remembered account, the disposable blocklist, "
                             "my notifications, my breach ledger and my keyword "
                             "panel gate.")
-    with _rb3:
+    with _rb4:
         str_lit.button("🗑 Delete my RESULT files", width="stretch",
                        on_click=_on_clear_result_files, disabled=not _res_ok,
                        help="mail_results/* and clean_valid_accounts.txt, plus the "
@@ -10885,165 +10984,186 @@ if _res_open:
             _brk.append((_n, _k))
     if _brk:
         _brk.sort(reverse=True)
-        str_lit.caption("My payload by entry count - this is what 'Free my RAM' trims: "
-                        + ", ".join(f"{_k}={_n}" for _n, _k in _brk[:6]))
+        str_lit.caption("My payload by entry count - this is what the release buttons "
+                        "trim: " + ", ".join(f"{_k}={_n}" for _n, _k in _brk[:6]))
     else:
         str_lit.caption("My session payload is empty.")
 
     # ----------------------------------------------------------------------
-    # v13.86 MY BREACH LEDGER
+    # v13.86 MY BREACH LEDGER - behind its own gate
     # ----------------------------------------------------------------------
     str_lit.markdown("---")
-    str_lit.markdown("#### 🛡 My breach cache & history")
-    _b_c, _b_h, _b_b = _breach_counts()
-    _bp1, _bp2, _bp3 = str_lit.columns(3)
-    _bp1.metric("Cached answers", _b_c,
-                help="Answered items held for 6 hours by the Breach page. A cached "
-                     "answer sends no request.")
-    _bp2.metric("History rows", _b_h,
-                help="One row per item on every Breach run, capped at 2000 there.")
-    _bp3.metric("Ledger size", _res_fmt(_b_b))
-    _bb1, _bb2, _bb3, _bb4 = str_lit.columns(4)
-    with _bb1:
-        str_lit.button("🧽 Clear breach cache", width="stretch", disabled=not _res_ok,
-                       on_click=_on_clear_breach, args=("cache",),
-                       help="Forgets cached breach answers for this user only.")
-    with _bb2:
-        str_lit.button("🧾 Clear breach history", width="stretch",
-                       disabled=not _res_ok, on_click=_on_clear_breach,
-                       args=("history",),
-                       help="Deletes my breach history and its saved results. The "
-                            "cache is untouched.")
-    with _bb3:
-        str_lit.button("🧭 Clear breach trace", width="stretch", disabled=not _res_ok,
-                       on_click=_on_clear_breach, args=("trace",),
-                       help="Deletes my breach trace log only.")
-    with _bb4:
-        str_lit.button("🗑 Clear all breach files", width="stretch",
-                       disabled=not _res_ok, on_click=_on_clear_breach, args=("all",),
-                       help="Cache, history and trace together.")
+    if str_lit.checkbox("🛡 My breach cache & history (opens the counters)", key="res_breach_open"):
+        _b_c, _b_h, _b_b = _breach_counts()
+        _bp1, _bp2, _bp3 = str_lit.columns(3)
+        _bp1.metric("Cached answers", _b_c,
+                    help="Answered items held for 6 hours by the Breach page. A cached "
+                         "answer sends no request.")
+        _bp2.metric("History rows", _b_h,
+                    help="One row per item on every Breach run, capped at 2000 there.")
+        _bp3.metric("Ledger size", _res_fmt(_b_b))
+        _bb1, _bb2, _bb3, _bb4 = str_lit.columns(4)
+        with _bb1:
+            str_lit.button("🧽 Clear breach cache", width="stretch", disabled=not _res_ok,
+                           on_click=_on_clear_breach, args=("cache",),
+                           help="Forgets cached breach answers for this user only.")
+        with _bb2:
+            str_lit.button("🧾 Clear breach history", width="stretch",
+                           disabled=not _res_ok, on_click=_on_clear_breach,
+                           args=("history",),
+                           help="Deletes my breach history and its saved results. The "
+                                "cache is untouched.")
+        with _bb3:
+            str_lit.button("🧭 Clear breach trace", width="stretch", disabled=not _res_ok,
+                           on_click=_on_clear_breach, args=("trace",),
+                           help="Deletes my breach trace log only.")
+        with _bb4:
+            str_lit.button("🗑 Clear all breach files", width="stretch",
+                           disabled=not _res_ok, on_click=_on_clear_breach, args=("all",),
+                           help="Cache, history and trace together.")
 
     # ----------------------------------------------------------------------
-    # MY FILES - view, tick, download, delete
+    # MY FILES - view, tick, download, delete. Behind its own gate.
+    #
+    # v13.86 FIX PANEL-COST-1: this loop used to run on EVERY rerun, whether or
+    # not the panel was even scrolled to, and it is the expensive half - a full
+    # walk of the results tree, then a checkbox, an expander and a 200 KB file
+    # read per file. The checkbox above closes it, and the tick map is built
+    # only here, which is why the three tick buttons live inside this gate.
     # ----------------------------------------------------------------------
     str_lit.markdown("---")
-    str_lit.markdown("#### 🗂 My files (view, download, delete)")
+    _res_files_open = str_lit.checkbox(
+        "🗂 My files - view, download, delete (opens the list)",
+        key="res_files_open",
+        help="Closed, nothing here is walked or read. Open it to list your own "
+             "files, tick rows and act on them.")
 
-    _files = sorted(_res_own_files())
-    _uids = {}
-    for _p in _files:
-        _uids[_res_uid(_p)] = _p
-    str_lit.session_state["_res_uids"] = _uids
-
-    if not _files:
-        str_lit.caption("No files of mine on disk yet.")
-    else:
-        str_lit.caption(f"{len(_files)} file(s), all carrying my own prefix. Tick a row "
-                        f"to select it, open a row to read it. Nothing here can reach "
-                        f"another user's file.")
-        _fb1, _fb2, _fb3 = str_lit.columns(3)
-        with _fb1:
-            str_lit.button("⬇️ Download ticked", width="stretch",
-                           on_click=_on_download_selected,
-                           help="One file downloads as itself; two or more download as "
-                                "a ZIP.")
-        with _fb2:
-            str_lit.button("🗑 Delete ticked", width="stretch",
-                           on_click=_on_delete_selected, disabled=not _res_ok,
-                           help="Disabled until 'Confirm the delete buttons' is on.")
-        with _fb3:
-            str_lit.button("☑️ Clear ticks", width="stretch", on_click=_on_clear_ticks)
-
-        _staged = str_lit.session_state.get("_res_dl")
-        if _staged:
-            str_lit.download_button(f"⬇️ Download {_staged[1]}", data=_staged[0],
-                                    file_name=_staged[1], mime=_staged[2],
-                                    width="stretch", key="res_dl_btn")
-            str_lit.button("✖️ Discard staged download", key="res_dl_clear",
-                           on_click=_on_clear_staged)
-
+    if _res_files_open:
+        _files = sorted(_res_own_files())
+        _uids = {}
         for _p in _files:
-            _uid = _res_uid(_p)
-            try:
-                _sz = os.path.getsize(_p)
-            except Exception:
-                _sz = 0
-            _rel = os.path.relpath(_p, os.getcwd())
-            _cchk, _cbody = str_lit.columns([0.10, 0.90])
-            with _cchk:
-                str_lit.checkbox("sel", key="reschk_" + _uid,
-                                 label_visibility="collapsed")
-            with _cbody:
-                with str_lit.expander(f"{_rel}  ·  {_res_fmt(_sz)}", expanded=False):
-                    _txt, _note = _res_preview(_p)
-                    str_lit.caption(_note)
-                    if _txt:
-                        with str_lit.container(height=260):
-                            str_lit.code(_txt, language="text")
-                    else:
-                        str_lit.caption("no preview available - download it instead")
+            _uids[_res_uid(_p)] = _p
+        str_lit.session_state["_res_uids"] = _uids
+
+        if not _files:
+            str_lit.caption("No files of mine on disk yet.")
+        else:
+            str_lit.caption(f"{len(_files)} file(s), all carrying my own prefix. Tick a "
+                            f"row to select it, open a row to read it. Nothing here can "
+                            f"reach another user's file.")
+            _fb1, _fb2, _fb3 = str_lit.columns(3)
+            with _fb1:
+                str_lit.button("⬇️ Download ticked", width="stretch",
+                               on_click=_on_download_selected,
+                               help="One file downloads as itself; two or more download "
+                                    "as a ZIP.")
+            with _fb2:
+                str_lit.button("🗑 Delete ticked", width="stretch",
+                               on_click=_on_delete_selected, disabled=not _res_ok,
+                               help="Disabled until 'Confirm the delete buttons' is on.")
+            with _fb3:
+                str_lit.button("☑️ Clear ticks", width="stretch", on_click=_on_clear_ticks)
+
+            _staged = str_lit.session_state.get("_res_dl")
+            if _staged:
+                str_lit.download_button(f"⬇️ Download {_staged[1]}", data=_staged[0],
+                                        file_name=_staged[1], mime=_staged[2],
+                                        width="stretch", key="res_dl_btn")
+                str_lit.button("✖️ Discard staged download", key="res_dl_clear",
+                               on_click=_on_clear_staged)
+
+            for _p in _files:
+                _uid = _res_uid(_p)
+                try:
+                    _sz = os.path.getsize(_p)
+                except Exception:
+                    _sz = 0
+                _rel = os.path.relpath(_p, os.getcwd())
+                _cchk, _cbody = str_lit.columns([0.10, 0.90])
+                with _cchk:
+                    str_lit.checkbox("sel", key="reschk_" + _uid,
+                                     label_visibility="collapsed")
+                with _cbody:
+                    with str_lit.expander(f"{_rel}  ·  {_res_fmt(_sz)}", expanded=False):
+                        _txt, _note = _res_preview(_p)
+                        str_lit.caption(_note)
+                        if _txt:
+                            with str_lit.container(height=260):
+                                str_lit.code(_txt, language="text")
+                        else:
+                            str_lit.caption("no preview available - download it instead")
 
     str_lit.caption("Readings refresh at most every 3 seconds. Off Linux (no /proc, no "
                     "cgroup) the memory figures read ? and everything else still works.")
 
     # ----------------------------------------------------------------------
-    # MY STORED HISTORY
+    # MY STORED HISTORY - behind its own gate
+    #
+    # v13.86 FIX PANEL-COST-1: _mem_read() parses the WHOLE history file, which
+    # is up to _MEM_MAX_LINES JSON lines, and it did it on every rerun to redraw
+    # a chart nobody had open. The gate closes it; the sampler outside the gate
+    # still writes once a minute.
     # ----------------------------------------------------------------------
     str_lit.markdown("---")
-    str_lit.markdown("#### 📈 My memory history (stored on my own file)")
-    str_lit.caption("One sample a minute at most, only while this tab is being used - "
-                    "Streamlit has no background scheduler here. Capped at "
-                    f"{_MEM_MAX_LINES} samples; the oldest is dropped first.")
+    _res_hist_open = str_lit.checkbox(
+        "📈 My memory history (opens the chart and the stored samples)",
+        key="res_hist_open",
+        help="Closed, the history file is not read or parsed at all.")
 
-    _mrows = _mem_read()
-    if _mrows:
-        _mst = _mem_stats(_mrows)
-        _span = max(0.0, float(_mst["last"] or 0) - float(_mst["first"] or 0))
-        str_lit.caption(f"{_mst['n']} sample(s) stored over {_span / 3600:.1f}h.")
+    if _res_hist_open:
+        str_lit.caption("One sample a minute at most, only while this tab is being "
+                        "used - Streamlit has no background scheduler here. Capped at "
+                        f"{_MEM_MAX_LINES} samples; the oldest is dropped first.")
 
-        _mc1, _mc2, _mc3 = str_lit.columns(3)
-        _mc1.metric("Peak my payload", _res_fmt(_mst["peak_sess"]))
-        _mc2.metric("Average my payload", _res_fmt(_mst["avg_sess"]))
-        _mc3.metric("Peak process RSS", _res_fmt(_mst["peak_rss"]))
+        _mrows = _mem_read()
+        if _mrows:
+            _mst = _mem_stats(_mrows)
+            _span = max(0.0, float(_mst["last"] or 0) - float(_mst["first"] or 0))
+            str_lit.caption(f"{_mst['n']} sample(s) stored over {_span / 3600:.1f}h.")
 
-        _tail = _mrows[-_MEM_CHART_POINTS:]
-        try:
-            _mdf = pd.DataFrame(
-                {
-                    "my payload (MB)": [round(int(_r.get("sess") or 0) / 1048576, 2)
-                                        for _r in _tail],
-                    "container RAM (MB)": [round(int(_r.get("used")
-                                                    or _r.get("rss") or 0) / 1048576, 2)
-                                           for _r in _tail],
-                },
-                index=pd.to_datetime([_r.get("t") or 0 for _r in _tail], unit="s"),
-            )
-            str_lit.line_chart(_mdf, height=220)
-        except Exception as _chart_err:
-            str_lit.caption(f"chart unavailable: {_chart_err}")
+            _mc1, _mc2, _mc3 = str_lit.columns(3)
+            _mc1.metric("Peak my payload", _res_fmt(_mst["peak_sess"]))
+            _mc2.metric("Average my payload", _res_fmt(_mst["avg_sess"]))
+            _mc3.metric("Peak process RSS", _res_fmt(_mst["peak_rss"]))
 
-        str_lit.code("\n".join(
-            f"{datetime.fromtimestamp(float(_r.get('t') or 0)).strftime('%m-%d %H:%M:%S')}  "
-            f"mine={_res_fmt(_r.get('sess') or 0):>9}  "
-            f"ram={_res_fmt(_r.get('used') or 0):>9}  "
-            f"files={_res_fmt(_r.get('own') or 0):>9}  "
-            f"free={_res_fmt(_r.get('dfree') or 0):>9}"
-            for _r in reversed(_mrows[-40:])), language="text")
-    else:
-        str_lit.caption("No samples stored yet - one is taken automatically within a "
-                        "minute of use, or press the button.")
+            _tail = _mrows[-_MEM_CHART_POINTS:]
+            try:
+                _mdf = pd.DataFrame(
+                    {
+                        "my payload (MB)": [round(int(_r.get("sess") or 0) / 1048576, 2)
+                                            for _r in _tail],
+                        "container RAM (MB)": [round(int(_r.get("used")
+                                                        or _r.get("rss") or 0) / 1048576, 2)
+                                               for _r in _tail],
+                    },
+                    index=pd.to_datetime([_r.get("t") or 0 for _r in _tail], unit="s"),
+                )
+                str_lit.line_chart(_mdf, height=220)
+            except Exception as _chart_err:
+                str_lit.caption(f"chart unavailable: {_chart_err}")
 
-    _mb1, _mb2 = str_lit.columns(2)
-    with _mb1:
-        str_lit.button("📌 Take a sample now", width="stretch",
-                       on_click=_on_mem_sample_now,
-                       help="Records one reading immediately instead of waiting for "
-                            "the next interval.")
-    with _mb2:
-        str_lit.button("🧽 Clear my memory history", width="stretch",
-                       on_click=_on_clear_mem_history,
-                       help="Deletes only my history file. The live readings above "
-                            "keep working, and nothing else is touched.")
+            str_lit.code("\n".join(
+                f"{datetime.fromtimestamp(float(_r.get('t') or 0)).strftime('%m-%d %H:%M:%S')}  "
+                f"mine={_res_fmt(_r.get('sess') or 0):>9}  "
+                f"ram={_res_fmt(_r.get('used') or 0):>9}  "
+                f"files={_res_fmt(_r.get('own') or 0):>9}  "
+                f"free={_res_fmt(_r.get('dfree') or 0):>9}"
+                for _r in reversed(_mrows[-40:])), language="text")
+        else:
+            str_lit.caption("No samples stored yet - one is taken automatically within "
+                            "a minute of use, or press the button.")
+
+        _mb1, _mb2 = str_lit.columns(2)
+        with _mb1:
+            str_lit.button("📌 Take a sample now", width="stretch",
+                           on_click=_on_mem_sample_now,
+                           help="Records one reading immediately instead of waiting for "
+                                "the next interval.")
+        with _mb2:
+            str_lit.button("🧽 Clear my memory history", width="stretch",
+                           on_click=_on_clear_mem_history,
+                           help="Deletes only my history file. The live readings above "
+                                "keep working, and nothing else is touched.")
 
     with str_lit.expander("🔍 Startup entries & what is going on in the hood",
                           expanded=False):
