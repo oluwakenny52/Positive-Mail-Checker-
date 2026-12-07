@@ -15474,9 +15474,9 @@ KW_FOLDER_INBOX = "INBOX"
 KW_FOLDER_CAP = 12
 KW_HIT_CAP = 200
 KW_WINDOW_ALL = 200
-KW_CONNECT_TIMEOUT = 8
-KW_OPEN_BUDGET = 25.0
-KW_POP_BUDGET = 18.0
+KW_CONNECT_TIMEOUT = 10
+KW_OPEN_BUDGET = 55.0
+KW_POP_BUDGET = 28.0
 KW_SCAN_WORKERS = 3            # floor, and the fixed default
 KW_SCAN_WORKERS_MAX = 12       # auto ceiling
 KW_SCAN_QUEUE_MAX = 0          # 0 = no cap; a submit is never refused
@@ -23408,7 +23408,7 @@ _KW_HEALED = {}
 # KW-PLAIN-1: 8 -> 6. Every rung that is left is a genuinely dead one, so a
 # shorter socket timeout costs nothing on a host that answers and saves two
 # seconds each time it does not. KW-PLAIN-1's rungs get their own budget below.
-KW_CONNECT_TIMEOUT = 6
+KW_CONNECT_TIMEOUT = 10
 _KW_PLAIN_BUDGET = 12.0   # the plaintext rungs, bounded on their own
 _KW_PROVEN_MAX = 2000     # proven endpoints kept, oldest dropped
 _KW_RESCAN_MAX = 180.0    # how long a re-scan may drive the panel
