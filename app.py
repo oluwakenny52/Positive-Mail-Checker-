@@ -16812,13 +16812,16 @@ def _kw_imap_open(email, password, hosts, proxies, trace, ins):
     v13.86 FIX KW-DIRECT-2: the order is the list's, and the list is direct
     first - so every host is tried on DIRECT before the proxy. See
     _kw_scan_pure(), which builds that list.
+
+    v13.86 FIX KW-OPEN-1: host slices widened 3/2 -> 6/4 so an ISP ladder still
+    has depth after a proven miss.
     """
     deadline = time.time() + KW_OPEN_BUDGET
     tries = []
-    for host in [h for h in (hosts or []) if h][:3]:
+    for host in [h for h in (hosts or []) if h][:6]:
         for p in proxies:
             tries.append((host, "ssl", 993, p))
-    for host in [h for h in (hosts or []) if h][:2]:
+    for host in [h for h in (hosts or []) if h][:4]:
         for p in proxies:
             tries.append((host, "starttls", 143, p))
     for host, mode, port, p in tries:
