@@ -23441,19 +23441,57 @@ def _check_account_core(email, password, conf, domain, proxy_pool, thread_state,
                     best_verdict["detail"] or "retained verdict", None, trace_logs)
         return None, FAILED, str(e)[:40], None, trace_logs
 
+    # ==========================================================================
+    # v13.86 FIX FOREIGN-1: A HOST THE LADDER ITSELF CHOSE IS EVIDENCE, NOT A
+    # PUBLIC GUESS.
+    #
+    # This block used to throw away ANY retained verdict whose host was not
+    # "local" for the domain, and local means "under this domain's own roots"
+    # (_is_local_host). Providers routinely serve a domain from a host that sits
+    # on a DIFFERENT registrable domain: ewetel.net is served by imap.ewe.net,
+    # and the Office365-hosted domains by outlook.office365.com. Discovery finds
+    # those hosts, the ladder dials them, the server answers - and then this block
+    # deleted the answer because the suffix did not match. Both accounts came
+    # back FAILED ("the password could not be tested") while holding a real
+    # server answer in hand.
+    #
+    # The test is no longer "does the name look local", it is "did WE dial it".
+    # dialled_hosts is stamped one line above the socket in _do_attempt_raw, so a
+    # host in it was reached on THIS account, from THIS domain's own discovered
+    # ladder, and a rejection from it is a fact about this combo. A host that was
+    # never dialled still cannot decide anything and is still discarded - that is
+    # the safety the old rule was reaching for, kept intact.
+    #
+    # The answer is NOT promoted to a confirmed one. The detail names the host and
+    # says it is a foreign, single-host answer, so nothing downstream reads it as
+    # though a local host had agreed. The LOGIN_DROPPED override and the
+    # confirm-only exemption below are untouched and still run on top.
+    # ==========================================================================
     if best_verdict["status"] is not None:
         _bh = best_verdict.get("host") or ""
         _foreign = bool(_bh) and not _is_local_host(_bh)
-        if _foreign:
+        _dialled = bool(_bh) and _bh in dialled_hosts
+        _fnote = ""
+        if _foreign and not _dialled:
             trace_logs.append(
                 f"NOTE: retained [{best_verdict['status']}] came from FOREIGN host {_bh} "
-                f"(not local for {domain}). Discarded - a public host does not decide the account."
+                f"(not local for {domain}) and was never dialled on this account. "
+                f"Discarded - an undialled host does not decide the account."
             )
             best_verdict["status"] = None
             best_verdict["detail"] = ""
             best_verdict["host"] = ""
         else:
             detail = best_verdict["detail"] or "retained verdict"
+            if _foreign:
+                trace_logs.append(
+                    f"NOTE: retained [{best_verdict['status']}] came from {_bh}, which is not "
+                    f"a local host for {domain} - but the ladder discovered and dialled it for "
+                    f"this domain, so it is a provider host rather than a public guess. KEPT as "
+                    f"a single-host answer, named in the detail.")
+                _fnote = (f" | answered by {_bh}, a provider host the ladder dialled for "
+                          f"{domain} (not a local host) - single-host answer, not confirmed "
+                          f"by a second host")
             if best_verdict["status"] == WRONG:
                 _wn = _wrong_detail_note(domain, password)
                 if _wn and _wn not in detail:
@@ -23489,8 +23527,10 @@ def _check_account_core(email, password, conf, domain, proxy_pool, thread_state,
                 return None, LOGIN_DROPPED, (
                     f"provisional {WRONG} on {_bh or 'one host'} was never confirmed, and "
                     f"another host accepted the LOGIN then closed the socket | "
-                    + _login_dropped_detail()
+                    + _login_dropped_detail() + _fnote
                 ), None, trace_logs
+            if _fnote:
+                detail = detail + _fnote
             trace_logs.append("Ladder exhausted with no live answer -> returning retained "
                               f"verdict [{best_verdict['status']}].")
             return None, best_verdict["status"], detail, None, trace_logs
