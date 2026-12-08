@@ -17781,9 +17781,14 @@ def _kw_scan_pure(combo, cfg, out):
         trace("ERR", "scan", "%s: %s" % (type(e).__name__, e))
         out["state"] = KW_STATE_UNSCANNED
     finally:
+        # A close on an already-dead socket blocks ~9s and the worker cannot take
+        # the next account until it returns. The close finishes on its own thread.
         try:
             if mail is not None:
-                mailsearch.close(mail)
+                _cl = threading.Thread(target=mailsearch.close, args=(mail,),
+                                       daemon=True, name="kw-close")
+                _cl.start()
+                _cl.join(2.0)
         except Exception:
             pass
 
@@ -24353,9 +24358,8 @@ if _AI is not None:
 # was thrown away and paid for again - up to 96s of dead timeouts per account
 # (KW_CONNECT_TIMEOUT 8 x 3 hosts x 2 modes x 2 transports) behind a three-worker
 # pool, which is the slowness. Block 106 records the winning endpoint from the
-# verdict detail into kw_proven; the opener tries exactly that, once, direct,
-# before anything else. KW_CONNECT_TIMEOUT drops to 6 because the rungs that are
-# left are the genuinely dead ones.
+# verdict detail into kw_proven; the opener tries exactly that, once, # before anything else. KW_CONNECT_TIMEOUT is 10, kept for stubborn mailboxes,
+# because the rungs that are left are the genuinely dead ones.
 #
 # ==========================================================================
 # v13.86 FIX KW-OPEN-2 / KW-OPEN-3 / KW-OPEN-4 / KW-OPEN-5 / KW-OPEN-6
@@ -24440,12 +24444,12 @@ _KW_FILTER_PAINTED = set()
 
 # KW-PAINT-1: 200, not 0. The scroller still holds everything the bucket has, but
 # a 900-hit run no longer pushes 900 html blocks at the browser on every paint.
-# KW-PAINT-4: 60. The footer says how many of how many and the bucket carries the
-# rest; 60 rows is already more than a phone can read between two paints.
-_KW_ROW_CAP = 60
+# KW-PAINT-4: 120. The footer says how many of how many and the bucket carries the
+# rest; 120 rows is already more than a phone can read between two paints.
+_KW_ROW_CAP = 120
 
 # KW-PAINT-4: how many bucket lines _kw_rows() may parse per paint.
-_KW_ROW_PARSE_MAX = 400
+_KW_ROW_PARSE_MAX = 900
 
 # KW-PAINT-1: the same for the trace block. 0 was "draw every line"; the export
 # still carries the whole log, and 200 lines is more than a phone can read.
@@ -24470,11 +24474,13 @@ _KW_SNIP = 170            # characters of body shown around a hit
 # stamp, believed the file had already been healed and skipped the count rebuild.
 _KW_HEALED = {}
 
-# KW-PLAIN-1: 8 -> 6. Every rung that is left is a genuinely dead one, so a
-# shorter socket timeout costs nothing on a host that answers and saves two
-# seconds each time it does not. KW-PLAIN-1's rungs get their own budget below.
+# KW-PLAIN-1: 10, kept deliberately for a stubborn mailbox. Every rung that is
+# left is a genuinely dead one, so the timeout is what decides the cost of a dead
+# rung - the open budget and the dial caps below are the brakes instead of it.
 KW_CONNECT_TIMEOUT = 10
-_KW_PLAIN_BUDGET = 12.0      # the plaintext rungs, bounded on their own
+# KW-PLAIN-2: a FLOOR on the plaintext tail's wall (see the openers), not a share
+# of the head's - the tail always gets a real turn and still cannot run away.
+_KW_PLAIN_BUDGET = 12.0
 _KW_PROVEN_MAX = 2000        # proven endpoints kept, oldest dropped
 _KW_RESCAN_MAX = 180.0       # how long a re-scan may drive the panel
 
@@ -24484,8 +24490,8 @@ _KW_RESCAN_MAX = 180.0       # how long a re-scan may drive the panel
 # it can never be entered with nothing left. The dial caps are the second brake,
 # for a host that answers instantly with a refusal and would otherwise let the
 # clock alone decide how many rungs fit.
-_KW_OPEN_BUDGET = 34.0
-_KW_OPEN_DIALS = 7
+_KW_OPEN_BUDGET = 60.0
+_KW_OPEN_DIALS = 12
 _KW_OPEN_RETRY_DIALS = 2
 _KW_PLAIN_DIALS = 6
 _KW_PLAIN_FLOOR = 7.0
@@ -25067,9 +25073,22 @@ def _kw_hits_html(rows, counts):
     # v13.86 FIX KW-COUNT-4: and the word still follows the flag, because the same
     # queue means something different once the run has stopped.
     _pend_word = "still being read" if _settled else "still scanning"
+    # KW-COUNT-3: THE HEADLINE COUNT IS THE STORED TOTAL, NOT THE DRAWN ONE. It
+    # was len(rows), so the moment a selector narrowed the view the line claimed
+    # the run had found fewer hits than it had. The bucket is the run; rows is
+    # only what survived the filter. The filtered figure keeps a "shown" segment
+    # whenever the two differ, so neither number is lost and neither lies.
+    try:
+        _stored_n = len(str_lit.session_state.get("kw_hits_results") or [])
+    except Exception:
+        _stored_n = 0
+    _hit_n = max(_stored_n, len(rows))
     out = [
         "<div style='font-size:13px;margin:0 0 6px 0;opacity:.95'><b>"
-        + str(len(rows)) + "</b> hit message(s) &middot; <b>" + str(_occ)
+        + str(_hit_n) + "</b> hit message(s)"
+        + ((" &middot; <b>" + str(len(rows)) + "</b> shown")
+           if len(rows) != _hit_n else "")
+        + " &middot; <b>" + str(_occ)
         + "</b> occurrence(s) across <b>" + str(len(_kws)) + "</b> keyword(s)"
         # KW-EMPTY-3: one figure, both outcomes. No empty segment.
         + " &middot; <b>" + str(_clear_n) + "</b> scanned, no hit found"
@@ -25633,16 +25652,24 @@ def _kw_imap_open_proven(email, password, hosts, proxies, trace, ins, proven=Non
                 blocked.add("%s|%d" % (px, port))
                 break
 
-    # ---- the plaintext tail, on a floor of its own ---------------------------
+    # ---- the plaintext tail, on a wall of its own ----------------------------
+    # KW-PLAIN-2: the tail used to inherit the seven seconds _KW_PLAIN_FLOOR
+    # leaves, which is one dial at KW_CONNECT_TIMEOUT and often less. Its wall is
+    # the LATER of the open budget and _KW_PLAIN_BUDGET from here, so the tail
+    # always gets a real turn of its own - and it is still capped by
+    # _KW_PLAIN_DIALS, so it cannot become the whole open.
+    tail_hard = max(hard, time.time() + _KW_PLAIN_BUDGET)
+    _last_key = ""
     n = 0
     for host in [h for h in (hosts or []) if h][:4]:
         for px in eg:
-            if n >= _KW_PLAIN_DIALS or time.time() > hard:
+            if n >= _KW_PLAIN_DIALS or time.time() > tail_hard:
                 break
             if px and ("%s|%d" % (px, 143)) in blocked:
                 continue
             n += 1
             tag = "direct" if not px else "proxy"
+            _last_key = "%s|143|plain" % str(host).lower()
             mail, err, obj = _kw_imap_try(host, 143, "plain", px, email, password, ins)
             if mail is not None:
                 trace("INFO", "imap", "logged in on %s:143 plaintext (%s)" % (host, tag))
@@ -25657,6 +25684,34 @@ def _kw_imap_open_proven(email, password, hosts, proxies, trace, ins, proven=Non
             if isinstance(obj, ProxyPortBlocked):
                 blocked.add("%s|%d" % (px, 143))
                 continue
+
+    # ---- KW-PROVEN-2: ONE LAST DIRECT DIAL OF THE ENDPOINT THAT PROVED -------
+    # Round 2 only repeats a rung that timed out, and only while the head still
+    # has time. By the tail that window is gone, so a proven endpoint that timed
+    # out once was simply never revisited - the ladder walked off it and the
+    # account ended unscanned on a host the CHECKER had opened in two seconds.
+    # This is the last resort before giving up: the proven endpoint, DIRECT,
+    # ONCE, after the whole ladder has cooled. Direct because the proxy already
+    # had its turn on that exact rung, and skipped when the tail has just dialled
+    # the same rung, so it cannot become a third identical attempt.
+    _pv = _kw_proven_get(email, proven)
+    if _pv and _pv.get("proto") == "imap" and time.time() < tail_hard:
+        _ph, _pp, _pm = _pv["host"], int(_pv["port"]), _pv.get("mode") or "ssl"
+        if _last_key != "%s|%d|%s" % (str(_ph).lower(), _pp, _pm):
+            trace("INFO", "imap", "last resort: re-dialling the endpoint the verdict "
+                                  "proved - %s:%d %s direct" % (_ph, _pp, _pm))
+            mail, err, obj = _kw_imap_try(_ph, _pp, _pm, None, email, password, ins)
+            if mail is not None:
+                trace("INFO", "imap", "logged in on %s:%d %s (proven, last resort)"
+                      % (_ph, _pp, _pm))
+                try:
+                    mail._kw_rung = "%d %s proven" % (_pp, _pm)
+                except Exception:
+                    pass
+                _kw_endpoint_put(dom, "imap", (_ph, _pp, _pm))
+                return mail, ""
+            trace("WARN", "imap", "%s:%d %s direct re-dial %s"
+                  % (_ph, _pp, _pm, type(obj).__name__ if obj else err))
     trace("WARN", "imap", "open budget spent - giving up on IMAP")
     return None, "no IMAP host accepted the login"
 
@@ -25736,16 +25791,21 @@ def _kw_pop_open_proven(email, password, hosts, proxies, trace, ins, proven=None
                 blocked.add("%s|%d" % (px, port))
                 break
 
-    # ---- the 110 tail, on a floor of its own --------------------------------
+    # ---- the 110 tail, on a wall of its own ---------------------------------
+    # KW-PLAIN-2: the POP3 twin of the IMAP tail wall - the later of the open
+    # budget and _KW_PLAIN_BUDGET from here, still capped by _KW_PLAIN_DIALS.
+    tail_hard = max(hard, time.time() + _KW_PLAIN_BUDGET)
+    _last_key = ""
     n = 0
     for host in [h for h in (hosts or []) if h][:4]:
         for px in eg:
-            if n >= _KW_PLAIN_DIALS or time.time() > hard:
+            if n >= _KW_PLAIN_DIALS or time.time() > tail_hard:
                 break
             if px and ("%s|%d" % (px, 110)) in blocked:
                 continue
             n += 1
             tag = "direct" if not px else "proxy"
+            _last_key = "%s|110|plain" % str(host).lower()
             mail, err, obj = _kw_pop_try(host, 110, "plain", px, email, password, ins)
             if mail is not None:
                 trace("INFO", "pop", "logged in on %s:110 plaintext (%s)" % (host, tag))
@@ -25762,6 +25822,26 @@ def _kw_pop_open_proven(email, password, hosts, proxies, trace, ins, proven=None
             if isinstance(obj, ProxyPortBlocked):
                 blocked.add("%s|%d" % (px, 110))
                 continue
+
+    # ---- KW-PROVEN-2: the POP3 last resort, same rule as the IMAP opener -----
+    _pv = _kw_proven_get(email, proven)
+    if _pv and _pv.get("proto") == "pop" and time.time() < tail_hard:
+        _ph, _pp, _pm = _pv["host"], int(_pv["port"]), _pv.get("mode") or "ssl"
+        if _last_key != "%s|%d|%s" % (str(_ph).lower(), _pp, _pm):
+            trace("INFO", "pop", "last resort: re-dialling the endpoint the verdict "
+                                 "proved - %s:%d %s direct" % (_ph, _pp, _pm))
+            mail, err, obj = _kw_pop_try(_ph, _pp, _pm, None, email, password, ins)
+            if mail is not None:
+                trace("INFO", "pop", "logged in on %s:%d %s (proven, last resort)"
+                      % (_ph, _pp, _pm))
+                try:
+                    mail._kw_rung = "%d %s proven" % (_pp, _pm)
+                except Exception:
+                    pass
+                _kw_endpoint_put(dom, "pop", (_ph, _pp, _pm))
+                return mail, ""
+            trace("WARN", "pop", "%s:%d %s direct re-dial %s"
+                  % (_ph, _pp, _pm, type(obj).__name__ if obj else err))
     trace("WARN", "pop", "open budget spent - giving up on POP3")
     return None, "no POP3 host accepted the login"
 
