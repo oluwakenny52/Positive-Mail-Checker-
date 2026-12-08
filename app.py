@@ -25121,7 +25121,7 @@ def _kw_hits_html(rows, counts):
         out.append("<div style='max-height:520px;overflow-y:auto;"
                    "overflow-x:hidden;max-width:100%'>"
                    + "".join(_kw_hit_html(r) for r in _drawn) + "</div>")
-    out.append("<div style='font-size:11px;opacity:.72;margin-top:4px'>"
+        out.append("<div style='font-size:11px;opacity:.72;margin-top:4px'>"
                    + str(len(_drawn)) + " hit row(s)"
                    + ("" if len(_drawn) >= len(rows)
                       else " - the newest " + str(len(_drawn)) + " of "
