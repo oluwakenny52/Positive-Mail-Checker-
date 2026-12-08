@@ -23377,7 +23377,14 @@ def _check_account_core(email, password, conf, domain, proxy_pool, thread_state,
                                 f"the DIRECT pass either - carrying on to the window, since there "
                                 f"is no further egress to hand the account to.")
                             break
-                    else:
+                    elif _host_answered or _saw_answer:
+                        # KW-RETRY-1: ONLY AN ANSWER CLEARS THE STREAK. It used to
+                        # be cleared by ANY non-timeout, so on fuse.net the
+                        # alternating TimeoutError / ProxyTransportError reset it
+                        # every other dial and the two-timeout breaker never
+                        # fired - the ladder dialled every rung of a path it had
+                        # already proved dead. A proxy transport failure is not
+                        # the host answering; it stays on the count.
                         _to_streak = 0
 
                     # FIX P2-1: a same-node 407 retry only earns its slot if a REAL
@@ -24449,7 +24456,10 @@ _KW_FILTER_PAINTED = set()
 _KW_ROW_CAP = 120
 
 # KW-PAINT-4: how many bucket lines _kw_rows() may parse per paint.
-_KW_ROW_PARSE_MAX = 900
+# KW-COUNT-3: 900 -> 300. The headline total is read from the bucket now, so the
+# parse no longer has to reach the whole list - it only has to reach further than
+# _KW_ROW_CAP draws. A third of the splits per paint, on the script thread.
+_KW_ROW_PARSE_MAX = 300
 
 # KW-PAINT-1: the same for the trace block. 0 was "draw every line"; the export
 # still carries the whole log, and 200 lines is more than a phone can read.
@@ -24495,6 +24505,7 @@ _KW_OPEN_DIALS = 12
 _KW_OPEN_RETRY_DIALS = 2
 _KW_PLAIN_DIALS = 6
 _KW_PLAIN_FLOOR = 7.0
+_KW_RETRY_FLOOR = 14.0       # the one best-rung retry, past the open budget
 _KW_ENDPOINT_TTL = 1800.0
 _KW_ENDPOINT_MAX = 300
 
@@ -25506,24 +25517,29 @@ def _kw_egress(proxies):
     return eg
 
 
-def _kw_imap_try(host, port, mode, px, email, password, ins):
+def _kw_imap_try(host, port, mode, px, email, password, ins, to=None):
     """One IMAP dial -> (mail, err_text, err_obj). The mail object is LIVE.
 
     v13.86 FIX KW-OPEN-5: the mode comes from the rung, not from a hardcoded
     branch, so a proven "plain 143" rung is dialled PLAIN and not silently
     upgraded to STARTTLS on a server that just refused it.
+
+    KW-RETRY-2: `to` lets a retry dial carry an ESCALATED timeout. A host that
+    answers on the third try needs longer than the first dial's allowance, and
+    repeating the same ten seconds was not a retry, it was the same attempt.
     """
+    _to = int(to or KW_CONNECT_TIMEOUT)
     mail = None
     try:
         if mode == "ssl":
-            mail = ProxyIMAP4SSL(host, int(port), timeout=KW_CONNECT_TIMEOUT,
+            mail = ProxyIMAP4SSL(host, int(port), timeout=_to,
                                  proxy_str=px, insecure=ins)
         elif mode == "starttls":
-            mail = ProxyIMAP4(host, int(port), timeout=KW_CONNECT_TIMEOUT,
+            mail = ProxyIMAP4(host, int(port), timeout=_to,
                               proxy_str=px)
             mail.starttls(ssl_context=_tls_context(host, verify=not ins))
         else:
-            mail = ProxyIMAP4(host, int(port), timeout=KW_CONNECT_TIMEOUT,
+            mail = ProxyIMAP4(host, int(port), timeout=_to,
                               proxy_str=px)
         _imap_auth(mail, email, password)
         return mail, "", None
@@ -25536,17 +25552,22 @@ def _kw_imap_try(host, port, mode, px, email, password, ins):
         return None, "%s: %s" % (type(e).__name__, e), e
 
 
-def _kw_pop_try(host, port, mode, px, email, password, ins):
-    """One POP3 dial -> (mail, err_text, err_obj). The mail object is LIVE."""
+def _kw_pop_try(host, port, mode, px, email, password, ins, to=None):
+    """One POP3 dial -> (mail, err_text, err_obj). The mail object is LIVE.
+
+    KW-RETRY-2: `to` is the retry's escalated timeout, exactly as in the IMAP
+    twin.
+    """
+    _to = int(to or KW_CONNECT_TIMEOUT)
     mail = None
     try:
         if mode == "ssl" or int(port) == 995:
             mail = ProxyPOP3SSL(host, int(port) or 995,
-                                timeout=KW_CONNECT_TIMEOUT,
+                                timeout=_to,
                                 proxy_str=px, insecure=ins)
         else:
             mail = ProxyPOP3(host, int(port) or 110,
-                             timeout=KW_CONNECT_TIMEOUT, proxy_str=px)
+                             timeout=_to, proxy_str=px)
         if not pop3_ok(mail.getwelcome()):
             raise RuntimeError("POP3 invalid welcome banner")
         if not pop3_ok(mail.user(email.strip())):
@@ -25626,17 +25647,28 @@ def _kw_imap_open_proven(email, password, hosts, proxies, trace, ins, proven=Non
                 blocked.add("%s|%d" % (px, port))
                 break
 
-    # ---- round 2: the BEST rung only, and only if it timed out ---------------
-    if best is not None and best[1] and (tail_at - time.time()) > 4.0:
+    # ---- round 2: the BEST rung only, on a floor of its own ------------------
+    # KW-RETRY-2: THE GATE WAS (tail_at - now) > 4.0, so by the time the head had
+    # spent its twelve dials there was usually nothing left and the one rung
+    # closest to working was never retried. That is exactly the fuse.net case -
+    # the same host opens on the second or third dial, and the scan gave it one.
+    # The retry holds its own allowance past the open budget and dials with an
+    # ESCALATED timeout, because a host that needs twenty seconds never got them
+    # from a ten-second dial repeated at ten.
+    _retry_hard = hard + _KW_RETRY_FLOOR
+    if best is not None and best[1] and time.time() < _retry_hard:
         host, port, mode = best[0]
-        trace("INFO", "imap", "retrying %s:%d %s once (round 2)" % (host, port, mode))
+        _rto = min(KW_CONNECT_TIMEOUT * 2, max(4.0, _retry_hard - time.time()))
+        trace("INFO", "imap", "retrying %s:%d %s once (round 2, %ds)"
+              % (host, port, mode, int(_rto)))
         for px in eg[:_KW_OPEN_RETRY_DIALS]:
-            if time.time() >= tail_at:
+            if time.time() >= _retry_hard:
                 break
             if px and ("%s|%d" % (px, port)) in blocked:
                 continue
             tag = "direct" if not px else "proxy"
-            mail, err, obj = _kw_imap_try(host, port, mode, px, email, password, ins)
+            mail, err, obj = _kw_imap_try(host, port, mode, px, email, password,
+                                          ins, to=_rto)
             if mail is not None:
                 trace("INFO", "imap",
                       "logged in on %s:%d %s (%s, round 2)" % (host, port, mode, tag))
@@ -25659,7 +25691,6 @@ def _kw_imap_open_proven(email, password, hosts, proxies, trace, ins, proven=Non
     # always gets a real turn of its own - and it is still capped by
     # _KW_PLAIN_DIALS, so it cannot become the whole open.
     tail_hard = max(hard, time.time() + _KW_PLAIN_BUDGET)
-    _last_key = ""
     n = 0
     for host in [h for h in (hosts or []) if h][:4]:
         for px in eg:
@@ -25669,7 +25700,6 @@ def _kw_imap_open_proven(email, password, hosts, proxies, trace, ins, proven=Non
                 continue
             n += 1
             tag = "direct" if not px else "proxy"
-            _last_key = "%s|143|plain" % str(host).lower()
             mail, err, obj = _kw_imap_try(host, 143, "plain", px, email, password, ins)
             if mail is not None:
                 trace("INFO", "imap", "logged in on %s:143 plaintext (%s)" % (host, tag))
@@ -25686,32 +25716,33 @@ def _kw_imap_open_proven(email, password, hosts, proxies, trace, ins, proven=Non
                 continue
 
     # ---- KW-PROVEN-2: ONE LAST DIRECT DIAL OF THE ENDPOINT THAT PROVED -------
-    # Round 2 only repeats a rung that timed out, and only while the head still
-    # has time. By the tail that window is gone, so a proven endpoint that timed
-    # out once was simply never revisited - the ladder walked off it and the
-    # account ended unscanned on a host the CHECKER had opened in two seconds.
-    # This is the last resort before giving up: the proven endpoint, DIRECT,
-    # ONCE, after the whole ladder has cooled. Direct because the proxy already
-    # had its turn on that exact rung, and skipped when the tail has just dialled
-    # the same rung, so it cannot become a third identical attempt.
+    # The verdict opened this endpoint. Whatever the ladder just did, the fact
+    # that a verification logged in on it a moment ago outranks every rung that
+    # timed out, and it is the one endpoint on the account that is KNOWN to work.
+    # It runs here, after the whole ladder has cooled, DIRECT and ONCE, on the
+    # retry floor's allowance with an escalated timeout - never skipped, because
+    # a "duplicate" dial of the proven endpoint is the cheapest thing in this
+    # function and skipping it is what left accounts unscanned.
     _pv = _kw_proven_get(email, proven)
-    if _pv and _pv.get("proto") == "imap" and time.time() < tail_hard:
+    if _pv and _pv.get("proto") == "imap" and time.time() < _retry_hard:
         _ph, _pp, _pm = _pv["host"], int(_pv["port"]), _pv.get("mode") or "ssl"
-        if _last_key != "%s|%d|%s" % (str(_ph).lower(), _pp, _pm):
-            trace("INFO", "imap", "last resort: re-dialling the endpoint the verdict "
-                                  "proved - %s:%d %s direct" % (_ph, _pp, _pm))
-            mail, err, obj = _kw_imap_try(_ph, _pp, _pm, None, email, password, ins)
-            if mail is not None:
-                trace("INFO", "imap", "logged in on %s:%d %s (proven, last resort)"
-                      % (_ph, _pp, _pm))
-                try:
-                    mail._kw_rung = "%d %s proven" % (_pp, _pm)
-                except Exception:
-                    pass
-                _kw_endpoint_put(dom, "imap", (_ph, _pp, _pm))
-                return mail, ""
-            trace("WARN", "imap", "%s:%d %s direct re-dial %s"
-                  % (_ph, _pp, _pm, type(obj).__name__ if obj else err))
+        _pto = min(KW_CONNECT_TIMEOUT * 2, max(4.0, _retry_hard - time.time()))
+        trace("INFO", "imap", "last resort: re-dialling the endpoint the verdict "
+                              "proved - %s:%d %s direct (%ds)"
+              % (_ph, _pp, _pm, int(_pto)))
+        mail, err, obj = _kw_imap_try(_ph, _pp, _pm, None, email, password, ins,
+                                      to=_pto)
+        if mail is not None:
+            trace("INFO", "imap", "logged in on %s:%d %s (proven, last resort)"
+                  % (_ph, _pp, _pm))
+            try:
+                mail._kw_rung = "%d %s proven" % (_pp, _pm)
+            except Exception:
+                pass
+            _kw_endpoint_put(dom, "imap", (_ph, _pp, _pm))
+            return mail, ""
+        trace("WARN", "imap", "%s:%d %s direct re-dial %s"
+              % (_ph, _pp, _pm, type(obj).__name__ if obj else err))
     trace("WARN", "imap", "open budget spent - giving up on IMAP")
     return None, "no IMAP host accepted the login"
 
@@ -25766,16 +25797,22 @@ def _kw_pop_open_proven(email, password, hosts, proxies, trace, ins, proven=None
                 blocked.add("%s|%d" % (px, port))
                 break
 
-    if best is not None and best[1] and (tail_at - time.time()) > 4.0:
+    # KW-RETRY-2: the POP3 twin of the IMAP retry floor - its own allowance and
+    # an escalated timeout, so the best rung is actually retried.
+    _retry_hard = hard + _KW_RETRY_FLOOR
+    if best is not None and best[1] and time.time() < _retry_hard:
         host, port, mode = best[0]
-        trace("INFO", "pop", "retrying %s:%d once (round 2)" % (host, port))
+        _rto = min(KW_CONNECT_TIMEOUT * 2, max(4.0, _retry_hard - time.time()))
+        trace("INFO", "pop", "retrying %s:%d once (round 2, %ds)"
+              % (host, port, int(_rto)))
         for px in eg[:_KW_OPEN_RETRY_DIALS]:
-            if time.time() >= tail_at:
+            if time.time() >= _retry_hard:
                 break
             if px and ("%s|%d" % (px, port)) in blocked:
                 continue
             tag = "direct" if not px else "proxy"
-            mail, err, obj = _kw_pop_try(host, port, mode, px, email, password, ins)
+            mail, err, obj = _kw_pop_try(host, port, mode, px, email, password,
+                                         ins, to=_rto)
             if mail is not None:
                 trace("INFO", "pop",
                       "logged in on %s:%d (%s, round 2)" % (host, port, tag))
@@ -25795,7 +25832,6 @@ def _kw_pop_open_proven(email, password, hosts, proxies, trace, ins, proven=None
     # KW-PLAIN-2: the POP3 twin of the IMAP tail wall - the later of the open
     # budget and _KW_PLAIN_BUDGET from here, still capped by _KW_PLAIN_DIALS.
     tail_hard = max(hard, time.time() + _KW_PLAIN_BUDGET)
-    _last_key = ""
     n = 0
     for host in [h for h in (hosts or []) if h][:4]:
         for px in eg:
@@ -25805,7 +25841,6 @@ def _kw_pop_open_proven(email, password, hosts, proxies, trace, ins, proven=None
                 continue
             n += 1
             tag = "direct" if not px else "proxy"
-            _last_key = "%s|110|plain" % str(host).lower()
             mail, err, obj = _kw_pop_try(host, 110, "plain", px, email, password, ins)
             if mail is not None:
                 trace("INFO", "pop", "logged in on %s:110 plaintext (%s)" % (host, tag))
@@ -25825,23 +25860,25 @@ def _kw_pop_open_proven(email, password, hosts, proxies, trace, ins, proven=None
 
     # ---- KW-PROVEN-2: the POP3 last resort, same rule as the IMAP opener -----
     _pv = _kw_proven_get(email, proven)
-    if _pv and _pv.get("proto") == "pop" and time.time() < tail_hard:
+    if _pv and _pv.get("proto") == "pop" and time.time() < _retry_hard:
         _ph, _pp, _pm = _pv["host"], int(_pv["port"]), _pv.get("mode") or "ssl"
-        if _last_key != "%s|%d|%s" % (str(_ph).lower(), _pp, _pm):
-            trace("INFO", "pop", "last resort: re-dialling the endpoint the verdict "
-                                 "proved - %s:%d %s direct" % (_ph, _pp, _pm))
-            mail, err, obj = _kw_pop_try(_ph, _pp, _pm, None, email, password, ins)
-            if mail is not None:
-                trace("INFO", "pop", "logged in on %s:%d %s (proven, last resort)"
-                      % (_ph, _pp, _pm))
-                try:
-                    mail._kw_rung = "%d %s proven" % (_pp, _pm)
-                except Exception:
-                    pass
-                _kw_endpoint_put(dom, "pop", (_ph, _pp, _pm))
-                return mail, ""
-            trace("WARN", "pop", "%s:%d %s direct re-dial %s"
-                  % (_ph, _pp, _pm, type(obj).__name__ if obj else err))
+        _pto = min(KW_CONNECT_TIMEOUT * 2, max(4.0, _retry_hard - time.time()))
+        trace("INFO", "pop", "last resort: re-dialling the endpoint the verdict "
+                             "proved - %s:%d %s direct (%ds)"
+              % (_ph, _pp, _pm, int(_pto)))
+        mail, err, obj = _kw_pop_try(_ph, _pp, _pm, None, email, password, ins,
+                                     to=_pto)
+        if mail is not None:
+            trace("INFO", "pop", "logged in on %s:%d %s (proven, last resort)"
+                  % (_ph, _pp, _pm))
+            try:
+                mail._kw_rung = "%d %s proven" % (_pp, _pm)
+            except Exception:
+                pass
+            _kw_endpoint_put(dom, "pop", (_ph, _pp, _pm))
+            return mail, ""
+        trace("WARN", "pop", "%s:%d %s direct re-dial %s"
+              % (_ph, _pp, _pm, type(obj).__name__ if obj else err))
     trace("WARN", "pop", "open budget spent - giving up on POP3")
     return None, "no POP3 host accepted the login"
 
