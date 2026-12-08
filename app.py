@@ -15772,6 +15772,16 @@ def resolve_global_domain(domain: str, rdap_country: Optional[str] = None,
 #      left alone and finishes on the old pool, which is why a swap can still
 #      never lose a result.
 #
+# v13.86 FIX KW-VALID-ONLY-1: AND THE NEW PICKER COULD NOT CALL ITS OWN ENGINE.
+# The valid-only controls are drawn at module level near the top of this sub,
+# but kw_scan_resubmit(), kw_pending(), _kw_trace() and kw_drain() are all
+# DEFINED further down the same sub - and a script run executes top to bottom,
+# so a module-level call to any of them is unbound on EVERY run, not only the
+# first. The picker therefore keeps its position and its widgets and hands the
+# work to the tail at @@SUB 087.6: the button only records the picked combos in
+# _kw_valid_fire, and the tail - which runs after every definition - queues
+# them, reports into the placeholder the picker created, and pumps.
+#
 # ---- single BUCKET table (was RESULT_INSPECT + RESULT_ACTION_MODES duplicated) ----
 PREFILTER_LABELS = [
     "Ready to Check", "Resume Unfinished", "Disposables", "Typos",
@@ -16855,10 +16865,10 @@ def _render_kw_export_slot(lines=None, body=True):
 # v13.86 FIX KW-CLEAR-GUARD-1: the safety toggle and both arm stamps go with
 # them too, and the toggle is re-seeded from the new user's own state file.
 #
-# v13.86 FIX KW-VALID-ONLY-1: and the valid-only switch, its source and its pick
-# list go with them - the picks are combos from the previous user's buckets, so
-# they must not survive an unlock. The pump stamp goes too, or the next user's
-# first render would think a scan of theirs was already running.
+# v13.86 FIX KW-VALID-ONLY-1: and the valid-only switch, its source, its pick
+# list and its fire flag go with them - the picks are combos from the previous
+# user's buckets, so they must not survive an unlock. The pump stamp goes too, or
+# the next user's first render would think a scan of theirs was already running.
 _kw_run_owner = _cache_owner()
 if str_lit.session_state.get("_kw_run_owner") != _kw_run_owner:
     for _k in ("bb_kw_trace_show", "_kw_rehydrated_stamp", "_kw_flash",
@@ -16874,7 +16884,7 @@ if str_lit.session_state.get("_kw_run_owner") != _kw_run_owner:
                "_kw_painted", "_kw_export_seq", "_kw_paint_ts", "_kw_export_ts",
                "bb_kw_clear_guard", "_kw_arm_hits", "_kw_arm_trace",
                "bb_kw_valid_on", "bb_kw_valid_src", "bb_kw_valid_pick",
-               "_kw_only_t0"):
+               "_kw_valid_fire", "_kw_only_t0"):
         str_lit.session_state.pop(_k, None)
     str_lit.session_state["_kw_run_owner"] = _kw_run_owner
 
@@ -17083,7 +17093,14 @@ if _kw_run_on or _kw_valid_on:
     # rows, and pruned against the current options on every render - Streamlit
     # refuses a multiselect whose session value holds a name that is no longer
     # on offer.
+    #
+    # THE BUTTON DOES NOT SUBMIT. kw_scan_resubmit(), kw_pending() and
+    # kw_drain() are all defined further down this same sub, so a call to any of
+    # them here is unbound on every run. The button only records the picks in
+    # _kw_valid_fire; the tail at @@SUB 087.6 does the queueing and the pump, and
+    # paints into the placeholder created here.
     # -----------------------------------------------------------------------
+    _kw_valid_status = None
     if _kw_valid_on:
         str_lit.markdown("##### 🔁 Scan already-valid mail - no credential re-check")
         str_lit.caption(
@@ -17103,7 +17120,7 @@ if _kw_run_on or _kw_valid_on:
                      "the two and removes duplicates.")
         with _kwv2:
             str_lit.caption("")
-            str_lit.caption(f"Worker pool and skip list above apply here as well.")
+            str_lit.caption("Worker pool and skip list above apply here as well.")
 
         _kw_pool_now = _kw_valid_pool(_kw_valid_src)
         if not _kw_pool_now:
@@ -17151,45 +17168,12 @@ if _kw_run_on or _kw_valid_on:
                          "rewritten.")
             if not _kw_words_now:
                 str_lit.caption("Type at least one keyword above before scanning.")
-
             if _kw_go:
-                _kw_sub, _kw_ref = 0, 0
-                for _kw_combo in _kw_pick:
-                    if kw_scan_resubmit(_kw_combo, None, force=True):
-                        _kw_sub += 1
-                    else:
-                        _kw_ref += 1
-                str_lit.session_state["_kw_only_t0"] = time.time()
-                if _kw_sub:
-                    _kw_trace("INFO", "validonly",
-                              "%d account(s) queued for a keyword-only scan "
-                              "(no re-check)" % _kw_sub)
-                    str_lit.success(f"{_kw_sub} account(s) queued. The pass runs in "
-                                    f"the background and hits land in the 🔎 Keyword "
-                                    f"Hits bucket as they arrive.")
-                if _kw_ref:
-                    str_lit.warning(f"{_kw_ref} account(s) could not be queued - the "
-                                    f"pool refused them.")
+                str_lit.session_state["_kw_valid_fire"] = list(_kw_pick)
 
-            _kw_left = kw_pending()
-            if _kw_left:
-                try:
-                    _kw_t0 = float(str_lit.session_state.get("_kw_only_t0") or 0.0)
-                except Exception:
-                    _kw_t0 = 0.0
-                if _kw_t0 and (time.time() - _kw_t0) <= KW_ONLY_BUDGET:
-                    str_lit.caption(f"**{_kw_left}** account(s) still being read - "
-                                    f"the page refreshes itself until the queue "
-                                    f"clears.")
-                    _kw_only_pump()
-                else:
-                    str_lit.caption(f"**{_kw_left}** account(s) are still being read "
-                                    f"in the background. Press refresh, or reload the "
-                                    f"page, to collect them.")
-                    if str_lit.button("🔄 Refresh hits now", key="bb_kw_valid_refresh",
-                                      width="stretch"):
-                        kw_drain(0.0)
-                        str_lit.rerun()
+            # Painted by the tail at 087.6, which runs after every definition the
+            # queue needs. It sits here so the status appears under the button.
+            _kw_valid_status = str_lit.empty()
 
 # ---- the gate, the clear buttons, the trace gate, the restore ----
 _kw_flash = str_lit.session_state.pop("_kw_flash", None)
@@ -18293,7 +18277,7 @@ def kw_scan_resubmit(combo, entry=None, force=False):
     one is set, and a full queue returns False so the caller can say so.
 
     v13.86 FIX KW-VALID-ONLY-1: `force` is the same bypass as the submit above -
-    this is the function the valid-only button actually calls, because "scan
+    this is the function the valid-only button actually reaches, because "scan
     only" is exactly what it already does.
     """
     if not force and not keyword_hits_wanted():
@@ -18551,6 +18535,67 @@ def kw_drain(wait=0.0):
             except Exception:
                 pass
     return moved
+
+# @@SUB 087.6 KW_VALID_ONLY_TAIL
+# v13.86 FIX KW-VALID-ONLY-1: THE TAIL OF THE VALID-ONLY PATH.
+#
+# Everything above is now defined, which is the whole reason this block exists:
+# kw_scan_resubmit(), kw_pending(), _kw_trace() and kw_drain() all live further
+# up this same sub, and the picker is drawn before them. The picker's button only
+# records the ticked combos in _kw_valid_fire; the queueing, the reporting and
+# the pump happen here.
+#
+# The report paints into the placeholder the picker created, so it still appears
+# directly under the button rather than at the foot of the page. The fire flag is
+# popped, so one press is one submit and a later rerun does not re-queue it.
+#
+# Every account goes through kw_scan_resubmit() with force=True: scan only, no
+# verdict, no re-check - and the run-switch test is skipped, which is the point
+# of the mode.
+if _kw_valid_on and _kw_valid_status is not None:
+    _kw_fire = str_lit.session_state.pop("_kw_valid_fire", None)
+    if _kw_fire:
+        _kw_sub, _kw_ref = 0, 0
+        for _kw_combo in list(_kw_fire):
+            if kw_scan_resubmit(_kw_combo, None, force=True):
+                _kw_sub += 1
+            else:
+                _kw_ref += 1
+        str_lit.session_state["_kw_only_t0"] = time.time()
+        if _kw_sub:
+            _kw_trace("INFO", "validonly",
+                      "%d account(s) queued for a keyword-only scan (no re-check)"
+                      % _kw_sub)
+            _kw_valid_status.success(
+                f"{_kw_sub} account(s) queued. The pass runs in the background "
+                f"and hits land in the 🔎 Keyword Hits bucket as they arrive.")
+        if _kw_ref:
+            _kw_valid_status.warning(
+                f"{_kw_ref} account(s) could not be queued - the pool refused "
+                f"them.")
+
+    _kw_left = kw_pending()
+    if _kw_left:
+        try:
+            _kw_t0 = float(str_lit.session_state.get("_kw_only_t0") or 0.0)
+        except Exception:
+            _kw_t0 = 0.0
+        if _kw_t0 and (time.time() - _kw_t0) <= KW_ONLY_BUDGET:
+            _kw_valid_status.caption(
+                f"**{_kw_left}** account(s) still being read - the page refreshes "
+                f"itself until the queue clears.")
+            _kw_only_pump()
+        else:
+            _kw_valid_status.caption(
+                f"**{_kw_left}** account(s) are still being read in the "
+                f"background. Press refresh, or reload the page, to collect them.")
+            if _kw_valid_status.button("🔄 Refresh hits now",
+                                       key="bb_kw_valid_refresh", width="stretch"):
+                kw_drain(0.0)
+                str_lit.rerun()
+    elif not _kw_fire:
+        _kw_valid_status.empty()
+# @@ENDSUB 087.6
 # @@ENDSUB 087.P2
 
 # @@SUB 087.P3 CREDENTIALS_SORTER
