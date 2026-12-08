@@ -24798,7 +24798,8 @@ def _kw_hits_html(rows, counts):
                    + ", the box scrolls. The Keyword Hits bucket and the ZIP "
                    "carry every line.</div>")
 # @@SUB 105.2 KW_HITS_NO_ROWS_GUARD
-    elif not _unsc_n and not _pend_n and not _left_n and not _empty_n:
+    elif (not _unsc_n and not _pend_n and not _left_n and not _empty_n
+          and len(str_lit.session_state.get("kw_hits_results") or [])):
 # @@ENDSUB 105.2
         _n = len(str_lit.session_state.get("kw_hits_results") or [])
         out.append("<div style='font-size:11.5px;opacity:.8'>" + str(_n)
@@ -25485,8 +25486,23 @@ def render_kw_panel():
         except Exception:
             pass
 
-    if (not counts and not rows and not unsc_n and not trace and not pend_n
-            and not empty_n):
+    # v13.86 FIX KW-EMPTY-2: ONE PREDICATE FOR BOTH GUARDS. The guard here and the
+    # paint gate below used to be two different truthiness tests, and neither of
+    # them looked at kw_cleared_n or kw_skipped_n - so a run that was scanning
+    # perfectly and coming back clean painted the "no hit row yet" line with no
+    # cards and no figures at all. Whatever makes this guard pass now also makes
+    # the cards draw.
+    try:
+        _clear_n_g = int(str_lit.session_state.get("kw_cleared_n") or 0)
+    except Exception:
+        _clear_n_g = 0
+    try:
+        _skip_n_g = int(str_lit.session_state.get("kw_skipped_n") or 0)
+    except Exception:
+        _skip_n_g = 0
+    _has_any = bool(counts or rows or unsc_n or pend_n or empty_n
+                    or _clear_n_g or _skip_n_g or trace)
+    if not _has_any:
         row_target.caption(
             "No keyword scan yet this run. Hits appear here as they land, with "
             "the account, folder, date, count and headers, and the account and "
@@ -25532,9 +25548,35 @@ def render_kw_panel():
     # KW-ACCT-2: distinct mailboxes behind the rows, not messages and not hits.
     _acct_hit_n = len({str(_r.get("email") or "").strip()
                        for _r in _frows if str(_r.get("email") or "").strip()})
+    # v13.86 FIX KW-EMPTY-2: the clean, empty and skipped figures, and the number
+    # of mailboxes actually read. The read figure is what proves the scan is
+    # alive on a run that has found nothing yet.
+    try:
+        _clear_n = int(str_lit.session_state.get("kw_cleared_n") or 0)
+    except Exception:
+        _clear_n = 0
+    try:
+        _skip_n = int(str_lit.session_state.get("kw_skipped_n") or 0)
+    except Exception:
+        _skip_n = 0
+    try:
+        _scanned_n = int(str_lit.session_state.get("kw_scanned_n") or 0)
+    except Exception:
+        _scanned_n = 0
+    try:
+        _settled = bool(str_lit.session_state.get("kw_scan_settled"))
+    except Exception:
+        _settled = False
+    _read_n = _clear_n + _scanned_n
+    _has_any = bool(counts or rows or unsc_n or pend_n or empty_n
+                    or _clear_n or _skip_n or trace)
+    try:
+        _trace_on = bool(str_lit.session_state.get("bb_kw_trace_show", True))
+    except Exception:
+        _trace_on = True
 
     # REPLACE one HTML block - do not open `with row_target` and append.
-    if counts or rows or unsc_n or pend_n or empty_n:
+    if _has_any:
         _html = (
             "<div style='display:flex;gap:10px;margin:6px 0 10px 0;flex-wrap:wrap'>"
             "<div style='flex:1;min-width:104px;background:rgba(139,92,246,.12);"
@@ -25555,24 +25597,58 @@ def render_kw_panel():
             + str(_acct_hit_n) + "</div>"
             "<div style='font-size:12px;opacity:.75;margin-top:4px'>Accounts hit</div>"
             "</div>"
-            # v13.86 FIX KW-EMPTY-1: the fourth card. An empty mailbox is a
-            # finished account, so it is counted, but it is not a verdict about
-            # the keywords - it sits beside the three volume figures, not inside
-            # the clean figure.
+            # v13.86 FIX KW-EMPTY-2: the two figures that move on a run that has
+            # found nothing. Clean beside empty, so "it is reading mailboxes and
+            # the words are not there" is visible instead of a screen of zeros.
+            "<div style='flex:1;min-width:104px;background:rgba(148,163,184,.10);"
+            "border:1px solid rgba(148,163,184,.35);border-radius:12px;padding:12px 14px'>"
+            "<div style='font-size:26px;font-weight:800;line-height:1'>"
+            + str(max(0, _clear_n - empty_n)) + "</div>"
+            "<div style='font-size:12px;opacity:.75;margin-top:4px'>Scanned clean</div>"
+            "</div>"
             "<div style='flex:1;min-width:104px;background:rgba(56,189,248,.10);"
             "border:1px solid rgba(56,189,248,.35);border-radius:12px;padding:12px 14px'>"
             "<div style='font-size:26px;font-weight:800;line-height:1'>"
             + str(empty_n) + "</div>"
             "<div style='font-size:12px;opacity:.75;margin-top:4px'>Scanned, empty mailbox</div>"
             "</div></div>"
-            + _kw_hits_html(_frows, _fcounts or counts)
         )
-        if rows and not _frows:
+        # v13.86 FIX KW-EMPTY-2: NO ROWS IS NOT "NOTHING HAPPENED". This used to
+        # be a bare "no hit row yet" line, which is what a healthy clean run looks
+        # like - so the panel read as broken while it was working. The number of
+        # mailboxes read is printed instead, with the state the run is in.
+        if not rows:
+            _tail_note = ""
+            if _trace_on:
+                _tail_note = (" The trace below is the scan's own log, so every "
+                              "mailbox it opens and every folder it reads is there.")
+            else:
+                _tail_note = (" Turn on 📜 Show the live scan trace log to watch it "
+                              "step.")
+            if pend_n:
+                _html += (
+                    "<div style='font-size:12px;opacity:.85;margin:0 0 6px 0'>"
+                    "<b>Scanning</b> - <b>" + str(_read_n) + "</b> mailbox(es) read "
+                    "so far, no hit yet, <b>" + str(pend_n) + "</b> still queued."
+                    + _tail_note + "</div>")
+            elif _settled:
+                _html += (
+                    "<div style='font-size:12px;opacity:.85;margin:0 0 6px 0'>"
+                    "The run is finished. <b>" + str(_read_n) + "</b> mailbox(es) "
+                    "were read and none produced a hit row - see the trace for what "
+                    "each scan did.</div>")
+            else:
+                _html += (
+                    "<div style='font-size:12px;opacity:.85;margin:0 0 6px 0'>"
+                    "<b>" + str(_read_n) + "</b> mailbox(es) read so far, no hit yet."
+                    + _tail_note + "</div>")
+        elif not _frows:
             _html += (
                 "<div style='font-size:12px;opacity:.8;margin-top:6px'>"
                 "No rows match the current filters. Use Select all, or clear a "
                 "filter to see every hit again.</div>"
             )
+        _html += _kw_hits_html(_frows, _fcounts or counts)
         row_target.markdown(_html, unsafe_allow_html=True)
     else:
         row_target.markdown(
