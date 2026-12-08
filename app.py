@@ -13416,6 +13416,32 @@ def process_accounts(text, previous_valid, progress=None):
 # @@END 086 PROCESS_ACCOUNTS
 
 # @@BLOCK 087 INPUT_UI deps=019,034,035,039,055,082,083,085,086
+# v13.86 FIX KW-VALID-ONLY-1: THE SCAN CAN RUN WITHOUT A CHECK, ON MAIL THAT IS
+# ALREADY VALID. Until now a keyword pass only ever happened INSIDE a run: the
+# words were typed, the engine was started, and every account was re-verified on
+# the way past - so asking a second question of thirty accounts already known to
+# be good cost thirty more logins and a second chance to be told WRONG.
+#
+# bb_kw_valid_on is a second switch beside the run switch. It keeps the whole
+# keyword control set available with the run switch OFF, and it opens a picker
+# built from THIS user's own valid buckets - ✅ Valid Found, 🔐 App Password
+# Found, or both. The picked combos go straight to kw_scan_resubmit(), which
+# already existed for exactly this reason: scan only, no verdict, no re-check.
+# The proven endpoint still rides in the job and is tried first, so a scan starts
+# on the host that already worked, and a failure is reported as `unscanned` and
+# leaves the account where it is - nothing here can demote a good account.
+#
+# Two things had to move for it. keyword_hits_wanted() reads the run switch, so
+# both submitters take a `force` flag that skips that test (the run path is
+# untouched: block 106 still calls kw_scan_submit(combo, entry) and still gets
+# the switch). And a standalone scan has no run loop behind it to drain, so
+# _kw_only_pump() drains, repaints and reruns while the queue is live - bounded
+# by KW_ONLY_BUDGET, and handing over to a manual refresh past it so a wedged
+# host can never spin the browser.
+#
+# The picker is per user: the bucket is read through session_state after the
+# owner gate has already dropped the previous user's copies, and every key the
+# picker owns is popped in that gate like the rest of the keyword leftovers.
 # v13.95.7 KW-SETTINGS-1: every keyword control now saves itself. The six run
 # widgets carry on_change=_kw_settings_save, and the panel gate - which already
 # owned a callback - goes through _kw_gate_and_save so both files are written
@@ -16093,6 +16119,20 @@ KW_EXPORT_MIN_INTERVAL = 4.0   # seconds between full-log export repaints
 # armed. See the handlers below.
 KW_CLEAR_CONFIRM_SECS = 8.0
 
+# v13.86 FIX KW-VALID-ONLY-1: the valid-only path. Three sources, a seed cap so a
+# 900-account bucket does not open with 900 ticked rows, an option cap so the
+# widget itself stays drawable on a phone, and the two pump budgets - how long
+# one refresh pass waits for results, and how long the automatic refresh is
+# allowed to keep going before it hands over to a manual button.
+KW_VALID_VALID = "✅ Valid Found only"
+KW_VALID_APP = "🔐 App Password Found only"
+KW_VALID_BOTH = "Both"
+KW_VALID_SOURCES = (KW_VALID_VALID, KW_VALID_APP, KW_VALID_BOTH)
+KW_VALID_SEED_MAX = 400
+KW_VALID_OPT_MAX = 2000
+KW_ONLY_DRAIN = 18.0
+KW_ONLY_BUDGET = 90.0
+
 # v13.86 FIX KW-SKIP-PRESET-1: a starting point for the skip list, not a policy.
 # These are the markers that make a keyword scan usable - the machine and
 # marketing mail that carries any word you search for without being a real hit.
@@ -16110,8 +16150,81 @@ KW_STATE_CLEAR = "clear"
 KW_STATE_EMPTY = "empty"
 KW_STATE_UNSCANNED = "unscanned"
 
+# v13.86 FIX KW-VALID-ONLY-1: the three helpers the valid-only picker needs, all
+# defined here because the controls below are drawn at module level and cannot
+# call anything that is defined further down the sub.
+#
+# _kw_valid_pool() reads THIS user's own valid buckets after the owner gate has
+# already dropped the previous user's copies, cuts each line at "|" and keys the
+# de-duplication on the address, so the same account sitting in both buckets is
+# offered once. _kw_valid_set() is the Select all / Clear callback - it assigns
+# the widget key on the rerun before the widget exists, which is the only legal
+# place to do it. _kw_only_pump() is the refresh loop: a standalone scan has no
+# run behind it to drain, so it drains, repaints and reruns itself while the
+# queue is live, and stops at the budget rather than spinning on a wedged host.
+def _kw_valid_pool(source):
+    """Combo lines from this user's own valid buckets, de-duplicated. Never raises."""
+    keys = []
+    if source in (KW_VALID_VALID, KW_VALID_BOTH):
+        keys.append("valid_results")
+    if source in (KW_VALID_APP, KW_VALID_BOTH):
+        keys.append("need_app_results")
+    out, seen = [], set()
+    for _k in keys:
+        try:
+            rows = list(str_lit.session_state.get(_k) or [])
+        except Exception:
+            rows = []
+        for _row in rows:
+            _combo = _combo_only(_row)
+            if ":" not in _combo:
+                continue
+            _em = _combo.split(":", 1)[0].strip().lower()
+            if not _em or _em in seen:
+                continue
+            seen.add(_em)
+            out.append(_combo)
+    return out
+
+def _kw_valid_set(values):
+    """Select all / Clear: assign the picker key before the widget is drawn."""
+    try:
+        str_lit.session_state["bb_kw_valid_pick"] = [str(x) for x in (values or [])]
+    except Exception:
+        pass
+
+def _kw_only_pump():
+    """Drain what has landed, repaint, and keep the page moving while scans run.
+
+    The scans are pool threads, so they survive a rerun - the rerun is only how
+    the page collects them. Bounded by KW_ONLY_BUDGET so a wedged host cannot
+    spin the browser for ever; past the budget the panel offers a manual
+    refresh instead and the workers finish on their own.
+    """
+    try:
+        _t0 = float(str_lit.session_state.get("_kw_only_t0") or 0.0)
+    except Exception:
+        _t0 = 0.0
+    if not _t0:
+        _t0 = time.time()
+        str_lit.session_state["_kw_only_t0"] = _t0
+    _elapsed = time.time() - _t0
+    if kw_pending() <= 0:
+        str_lit.session_state["_kw_only_t0"] = 0.0
+        kw_drain(0.0)
+        return
+    if _elapsed > KW_ONLY_BUDGET:
+        kw_drain(0.0)
+        return
+    kw_drain(min(KW_ONLY_DRAIN, max(1.0, KW_ONLY_BUDGET - _elapsed)))
+    if kw_pending() > 0:
+        str_lit.rerun()
+    else:
+        str_lit.session_state["_kw_only_t0"] = 0.0
+
 section_title("🔎", "Keyword Hits",
-              "find words you care about in every valid inbox, as the run goes")
+              "find words you care about in every valid inbox - as the run goes, "
+              "or on mail that is already valid")
 
 # ---------------------------------------------------------------------------
 # v13.86 FIX KW-PANEL-1 - THE PANEL GATE, ITS CLEAR BUTTON, AND THE REHYDRATE
@@ -16741,6 +16854,11 @@ def _render_kw_export_slot(lines=None, body=True):
 #
 # v13.86 FIX KW-CLEAR-GUARD-1: the safety toggle and both arm stamps go with
 # them too, and the toggle is re-seeded from the new user's own state file.
+#
+# v13.86 FIX KW-VALID-ONLY-1: and the valid-only switch, its source and its pick
+# list go with them - the picks are combos from the previous user's buckets, so
+# they must not survive an unlock. The pump stamp goes too, or the next user's
+# first render would think a scan of theirs was already running.
 _kw_run_owner = _cache_owner()
 if str_lit.session_state.get("_kw_run_owner") != _kw_run_owner:
     for _k in ("bb_kw_trace_show", "_kw_rehydrated_stamp", "_kw_flash",
@@ -16754,7 +16872,9 @@ if str_lit.session_state.get("_kw_run_owner") != _kw_run_owner:
                "_kw_rescan_flash",
                "kw_filter_accounts", "kw_filter_keywords",
                "_kw_painted", "_kw_export_seq", "_kw_paint_ts", "_kw_export_ts",
-               "bb_kw_clear_guard", "_kw_arm_hits", "_kw_arm_trace"):
+               "bb_kw_clear_guard", "_kw_arm_hits", "_kw_arm_trace",
+               "bb_kw_valid_on", "bb_kw_valid_src", "bb_kw_valid_pick",
+               "_kw_only_t0"):
         str_lit.session_state.pop(_k, None)
     str_lit.session_state["_kw_run_owner"] = _kw_run_owner
 
@@ -16842,6 +16962,19 @@ if isinstance(_kw_fields_now, str):
 _kw_fields_saved = [f for f in (_kw_fields_now or []) if f in KW_FIELD_LABELS]
 str_lit.session_state["bb_kw_run_fields"] = _kw_fields_saved or list(KW_FIELD_LABELS)
 
+# v13.86 FIX KW-VALID-ONLY-1: the switch that lets the whole keyword panel work
+# with no engine run behind it. It sits ABOVE the run switch because it changes
+# what the run switch is for: on, the controls stay available and a picker
+# appears; off, everything is exactly as it was.
+_kw_valid_on = str_lit.checkbox(
+    "🔁 Also scan already-valid mail, without re-checking it",
+    key="bb_kw_valid_on",
+    help="On: the keyword controls below stay available with the run switch off, "
+         "and a picker appears that takes accounts straight out of your own valid "
+         "buckets. The scan opens the mailbox read-only and never re-verifies the "
+         "login, so a good account cannot be demoted by it - a failed open is "
+         "reported as unscanned and the account stays in its bucket.")
+
 _kw_run_on = str_lit.checkbox("Find keyword hits while the engine runs",
                               key="bb_kw_run_on",
                               on_change=_kw_settings_save,
@@ -16851,7 +16984,7 @@ _kw_run_on = str_lit.checkbox("Find keyword hits while the engine runs",
                                    "The scans run in the background, so they no longer "
                                    "slow the checking down. Nothing is marked seen.")
 
-if _kw_run_on:
+if _kw_run_on or _kw_valid_on:
     _kwr1, _kwr2 = str_lit.columns([0.58, 0.42])
     with _kwr1:
         str_lit.text_input("Keywords (commas separate them)", key="bb_kw_run_words",
@@ -16936,6 +17069,127 @@ if _kw_run_on:
         str_lit.caption("Skipping: " + ", ".join(_kw_skip_now[:12])
                         + (" …" if len(_kw_skip_now) > 12 else "")
                         + " - matched against subject, sender, recipient and body.")
+
+    # -----------------------------------------------------------------------
+    # v13.86 FIX KW-VALID-ONLY-1: THE VALID-ONLY PICKER.
+    #
+    # The list is this user's own valid buckets, read after the owner gate has
+    # already dropped the previous user's copies. It is offered only while the
+    # switch is on, and every combo is cut at "|" so a stored verdict line
+    # ("email:pass | VALID ...") becomes the bare combo the scanner wants.
+    #
+    # The pick list is seeded to everything in the bucket, capped at
+    # KW_VALID_SEED_MAX so a large bucket does not open with hundreds of ticked
+    # rows, and pruned against the current options on every render - Streamlit
+    # refuses a multiselect whose session value holds a name that is no longer
+    # on offer.
+    # -----------------------------------------------------------------------
+    if _kw_valid_on:
+        str_lit.markdown("##### 🔁 Scan already-valid mail - no credential re-check")
+        str_lit.caption(
+            "Runs the keyword pass over accounts you already have. Nothing is "
+            "verified again and no verdict is written back, so the scan cannot "
+            "demote a good account. It starts on the endpoint that already "
+            "worked for that account where one is known. A failed open is "
+            "counted as unscanned and the account stays in its bucket.")
+        _kwv1, _kwv2 = str_lit.columns([0.5, 0.5])
+        with _kwv1:
+            _kw_valid_src = str_lit.selectbox(
+                "Take accounts from", list(KW_VALID_SOURCES),
+                key="bb_kw_valid_src",
+                help="✅ Valid Found is the ordinary valid bucket. 🔐 App Password "
+                     "Found holds accounts that only log in with an app password - "
+                     "they scan the same way, so they are offered too. Both merges "
+                     "the two and removes duplicates.")
+        with _kwv2:
+            str_lit.caption("")
+            str_lit.caption(f"Worker pool and skip list above apply here as well.")
+
+        _kw_pool_now = _kw_valid_pool(_kw_valid_src)
+        if not _kw_pool_now:
+            str_lit.info("That bucket is empty for this user. Run the engine first, "
+                         "or pick the other source.")
+        else:
+            _kw_opts = _kw_pool_now[:KW_VALID_OPT_MAX]
+            if "bb_kw_valid_pick" not in str_lit.session_state:
+                str_lit.session_state["bb_kw_valid_pick"] = _kw_opts[:KW_VALID_SEED_MAX]
+            _kw_keep = [c for c in (str_lit.session_state.get("bb_kw_valid_pick") or [])
+                        if c in _kw_opts]
+            if _kw_keep != list(str_lit.session_state.get("bb_kw_valid_pick") or []):
+                str_lit.session_state["bb_kw_valid_pick"] = _kw_keep
+
+            _kw_pick = str_lit.multiselect(
+                f"Accounts to scan ({len(_kw_opts)} available)",
+                _kw_opts, key="bb_kw_valid_pick",
+                format_func=lambda _c: _c.split(":", 1)[0],
+                help="Only the address is shown. The password travels with the "
+                     "combo and is never re-tested. Everything in the bucket is "
+                     "ticked by default - untick anything you do not want read.")
+            if len(_kw_pool_now) > len(_kw_opts):
+                str_lit.caption(f"Showing the first {len(_kw_opts)} of "
+                                f"{len(_kw_pool_now)} account(s) in that bucket.")
+            if not _kw_pick:
+                str_lit.caption("Nothing ticked - tick at least one account, or use "
+                                "Select all.")
+
+            _kw_words_now = str(
+                str_lit.session_state.get("bb_kw_run_words") or "").strip()
+            _kwb1, _kwb2, _kwb3 = str_lit.columns([0.28, 0.2, 0.52])
+            with _kwb1:
+                str_lit.button("Select all", key="bb_kw_valid_all", width="stretch",
+                               on_click=_kw_valid_set, args=(list(_kw_opts),))
+            with _kwb2:
+                str_lit.button("Clear", key="bb_kw_valid_none", width="stretch",
+                               on_click=_kw_valid_set, args=([],))
+            with _kwb3:
+                _kw_go = str_lit.button(
+                    f"▶ Scan {len(_kw_pick)} account(s) - no re-check",
+                    key="bb_kw_valid_go", width="stretch", type="primary",
+                    disabled=not _kw_pick or not _kw_words_now,
+                    help="Queues exactly the ticked accounts for the keyword pass "
+                         "only. No login is verified and no result bucket is "
+                         "rewritten.")
+            if not _kw_words_now:
+                str_lit.caption("Type at least one keyword above before scanning.")
+
+            if _kw_go:
+                _kw_sub, _kw_ref = 0, 0
+                for _kw_combo in _kw_pick:
+                    if kw_scan_resubmit(_kw_combo, None, force=True):
+                        _kw_sub += 1
+                    else:
+                        _kw_ref += 1
+                str_lit.session_state["_kw_only_t0"] = time.time()
+                if _kw_sub:
+                    _kw_trace("INFO", "validonly",
+                              "%d account(s) queued for a keyword-only scan "
+                              "(no re-check)" % _kw_sub)
+                    str_lit.success(f"{_kw_sub} account(s) queued. The pass runs in "
+                                    f"the background and hits land in the 🔎 Keyword "
+                                    f"Hits bucket as they arrive.")
+                if _kw_ref:
+                    str_lit.warning(f"{_kw_ref} account(s) could not be queued - the "
+                                    f"pool refused them.")
+
+            _kw_left = kw_pending()
+            if _kw_left:
+                try:
+                    _kw_t0 = float(str_lit.session_state.get("_kw_only_t0") or 0.0)
+                except Exception:
+                    _kw_t0 = 0.0
+                if _kw_t0 and (time.time() - _kw_t0) <= KW_ONLY_BUDGET:
+                    str_lit.caption(f"**{_kw_left}** account(s) still being read - "
+                                    f"the page refreshes itself until the queue "
+                                    f"clears.")
+                    _kw_only_pump()
+                else:
+                    str_lit.caption(f"**{_kw_left}** account(s) are still being read "
+                                    f"in the background. Press refresh, or reload the "
+                                    f"page, to collect them.")
+                    if str_lit.button("🔄 Refresh hits now", key="bb_kw_valid_refresh",
+                                      width="stretch"):
+                        kw_drain(0.0)
+                        str_lit.rerun()
 
 # ---- the gate, the clear buttons, the trace gate, the restore ----
 _kw_flash = str_lit.session_state.pop("_kw_flash", None)
@@ -17984,8 +18238,16 @@ def _kw_scan_cfg():
         "proven": dict(str_lit.session_state.get("kw_proven") or {}),
     }
 
-def kw_scan_submit(combo, entry=None):
-    if not keyword_hits_wanted():
+def kw_scan_submit(combo, entry=None, force=False):
+    """Queue one account for the scan from the run loop.
+
+    v13.86 FIX KW-VALID-ONLY-1: `force` skips the run-switch test, so the
+    valid-only button can scan with no run behind it. Block 106 keeps calling
+    this with two arguments and still gets the switch.
+    """
+    if not force and not keyword_hits_wanted():
+        return False
+    if mailsearch is None:
         return False
     scope = _kw_scope()
     _mark = str(str_lit.session_state.get("start_timestamp") or "")
@@ -18021,7 +18283,7 @@ def kw_scan_submit(combo, entry=None):
         return False
     return True
 
-def kw_scan_resubmit(combo, entry=None):
+def kw_scan_resubmit(combo, entry=None, force=False):
     """Re-queue ONE account for the scan only - no re-check, no new verdict.
 
     v13.86 FIX KW-RESCAN-1: the unscanned list is only useful if it can be
@@ -18029,8 +18291,14 @@ def kw_scan_resubmit(combo, entry=None):
     verdict is already known. The per-run marker is NOT touched, so a re-scan
     does not clear the other queued results; the queue ceiling still applies when
     one is set, and a full queue returns False so the caller can say so.
+
+    v13.86 FIX KW-VALID-ONLY-1: `force` is the same bypass as the submit above -
+    this is the function the valid-only button actually calls, because "scan
+    only" is exactly what it already does.
     """
-    if not keyword_hits_wanted():
+    if not force and not keyword_hits_wanted():
+        return False
+    if mailsearch is None:
         return False
     scope = _kw_scope()
     with _kw_lock:
