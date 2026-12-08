@@ -22651,6 +22651,21 @@ def _check_account_core(email, password, conf, domain, proxy_pool, thread_state,
             the same names - a four-tuple round-trip that carried no information
             and invited the next reader to think the helper could change them.
             They are gone; the result and the advance are the whole contract.
+
+            v13.86 FIX CONFIRM-FOREIGN-1: LOCAL-ONLY CONFIRMATION CAN NEVER
+            CONFIRM ON A PROVIDER-HOSTED DOMAIN.
+            ionos, hostinger, gmx and 1and1 serve thousands of customer domains
+            from their own names, so the ONLY host that ever answers is foreign -
+            _local_wrong stays empty forever, _confirmed stays False, and every
+            such account walks the entire ladder to exhaustion before the tail
+            returns the provisional answer anyway. Row 3 of the 02:03 export is
+            the proof: "WRONG on imap.hostinger.com -> PROVISIONAL (2 host(s)
+            agreed)" and it still kept dialling for another hundred seconds.
+            Worse, block 104's FIX FOREIGN-1 already accepts a SINGLE foreign
+            answer as the final verdict, so the gate was stricter than the
+            verdict it feeds. Two independent hosts agreeing - local or not - now
+            confirm. The local count is still printed, because it is still the
+            stronger evidence.
             """
             if st_val == APP:
                 xres = try_ms_xoauth2(server, px_used, attempt_to_ref[0], err_text)
@@ -22671,10 +22686,10 @@ def _check_account_core(email, password, conf, domain, proxy_pool, thread_state,
                                     if r[1] == server
                                     and (r[1], r[0], r[2]) not in wrong_rungs
                                     and (r[1], r[0], r[2]) not in app_rungs]
-                # FIX APP-1: only LOCAL hosts and LOCAL rungs may confirm.
+                # FIX CONFIRM-FOREIGN-1: any two agreeing hosts, or two rungs of
+                # the same host, confirm. The local subset is reported only.
                 _local_app = [h for h in app_hosts if _is_local_host(h)]
-                _local_app_rungs = [r for r in app_rungs if _is_local_host(r[0])]
-                _confirmed = ((len(_local_app) >= 2) or (len(_local_app_rungs) >= 2)
+                _confirmed = ((len(app_hosts) >= 2) or (len(app_rungs) >= 2)
                               or (not _conf_pool and not _rungs_left_here))
                 if (not confirm_wrong) or _confirmed:
                     # A definitive XOAUTH2 WRONG outranks a basic-auth "app
@@ -22687,7 +22702,7 @@ def _check_account_core(email, password, conf, domain, proxy_pool, thread_state,
                             px_used, trace_logs), False
                 trace_logs.append(
                     f"{px_tag(px_used)} APP on {server} -> PROVISIONAL "
-                    f"({len(_local_app)} LOCAL host(s) agreed of {len(app_hosts)} total, "
+                    f"({len(app_hosts)} host(s) agreed of which {len(_local_app)} local, "
                     f"{len(_conf_pool)} candidate(s) still untried, "
                     f"{len(_untried_local)} local, {len(app_rungs)} rung(s) dialled) "
                     f"-> continuing")
@@ -22719,11 +22734,10 @@ def _check_account_core(email, password, conf, domain, proxy_pool, thread_state,
                                 if r[1] == server
                                 and (r[1], r[0], r[2]) not in wrong_rungs
                                 and (r[1], r[0], r[2]) not in app_rungs]
-            # Only LOCAL hosts count toward confirmation. A foreign/public host
-            # (imap.gmail.com for a non-Gmail domain) must not make the account WRONG.
+            # FIX CONFIRM-FOREIGN-1: two agreeing hosts or two rungs confirm,
+            # whether or not either host is local. See the docstring.
             _local_wrong = [h for h in wrong_hosts if _is_local_host(h)]
-            _local_wrong_rungs = [r for r in wrong_rungs if _is_local_host(r[0])]
-            _confirmed = ((len(_local_wrong) >= 2) or (len(_local_wrong_rungs) >= 2)
+            _confirmed = ((len(wrong_hosts) >= 2) or (len(wrong_rungs) >= 2)
                           or (not _conf_pool and not _rungs_left_here))
 
             if (not confirm_wrong) or _confirmed:
@@ -22734,8 +22748,8 @@ def _check_account_core(email, password, conf, domain, proxy_pool, thread_state,
 
             trace_logs.append(
                 f"{px_tag(px_used)} WRONG on {server} -> PROVISIONAL "
-                f"({len(wrong_hosts)} host(s) agreed, {len(_conf_pool)} candidate(s) "
-                f"still untried, {len(_untried_local)} local, "
+                f"({len(wrong_hosts)} host(s) agreed of which {len(_local_wrong)} local, "
+                f"{len(_conf_pool)} candidate(s) still untried, {len(_untried_local)} local, "
                 f"{len(wrong_rungs)} rung(s) dialled) -> continuing the ladder")
             return None, True
 # @@END 101 CORE_VERDICT_HELPERS
@@ -22752,12 +22766,15 @@ def _check_account_core(email, password, conf, domain, proxy_pool, thread_state,
             # and doubles the direct phase on every dead domain. A TIMEOUT can
             # still flip (slow path, cold listener), so one timeout anywhere in
             # the pass keeps pass 2 alive. The two are tracked separately and the
-            # pass reports "every failure was refused" as its fourth element.
+            # pass reports whether a repeat is worth it as its fourth element.
             saw_refused = False
             saw_timeout = False
             # FIX TO-2: hosts this pass has already abandoned after two timeouts.
             # Their remaining rungs (other ports, other TLS modes) are dropped.
             _to_dead_hosts = set()
+            # FIX PASS2-2: did ANYTHING in this pass give a credential-shaped
+            # answer? If it did, pass 2 has nothing to add even on a timeout.
+            _saw_answer = False
             if not rungs:
                 return None, had_net, saw_retry, False
 
@@ -22809,6 +22826,11 @@ def _check_account_core(email, password, conf, domain, proxy_pool, thread_state,
                 _rung_to = per_to
                 if px_used is None and rung_idx == 0:
                     _rung_to = max(per_to, min(configured_to * 1.5, max(2.5, left)))
+
+                # FIX TO-3: set when THIS host has already given a credential
+                # answer in this pass. Such a host must not be declared dead by
+                # the timeout breaker - see the trip below.
+                _host_answered = False
 
                 tried_hosts.add(server)
 
@@ -22963,17 +22985,35 @@ def _check_account_core(email, password, conf, domain, proxy_pool, thread_state,
                             net_failed_hosts.add(server)
                             record_proxy_attempt(px_used, success=False,
                                                  is_network_error=True, is_proxy_auth=False)
+                            # FIX ROTATE-1: A HOST THE PROVIDER CANNOT REACH IS NOT
+                            # A NODE PROBLEM. "0x04 Host unreachable" and "502 Bad
+                            # Gateway" mean the node could not resolve or reach THIS
+                            # HOST - another node usually cannot either, so rotating
+                            # sleeps ROTATE_SETTLE, dials a new node, gets the same
+                            # 0x04 and burns the whole phase. Row 8 of the 02:03
+                            # export spent its entire 13s proxy window on exactly
+                            # that: one host, two rotations, three nodes, no
+                            # progress. These two answers advance the host instead;
+                            # a timeout keeps the rotation, because that one really
+                            # can be the node.
+                            _noreach = ("host unreachable" in err_text.lower()
+                                        or "502" in err_text
+                                        or "bad gateway" in err_text.lower())
                             trace_logs.append(
                                 f"{px_tag(px_used)} -> PROXY TRANSPORT {proto} {server}:{port}: "
-                                f"{err_text[:200]} [Classified: {FAILED}]")
+                                f"{err_text[:200]} [Classified: {FAILED}"
+                                + (", node kept - host not reachable]" if _noreach
+                                   else ", rotating]"))
                             server_level_fail = True
-                            rotate_now = True
+                            rotate_now = not _noreach
 
                         except (SmtpAuthError, SieveAuthError) as cnf:
                             err_text = str(cnf)
                             flags["saw_nonproxy"] = True
                             flags["saw_server"] = True
                             flags["saw_auth"] = True
+                            _saw_answer = True
+                            _host_answered = True
                             record_proxy_attempt(px_used, success=False, is_network_error=False)
                             trace_logs.append(
                                 f"{px_tag(px_used)} -> CONFIRM {proto} {server}:{port}: "
@@ -23083,6 +23123,8 @@ def _check_account_core(email, password, conf, domain, proxy_pool, thread_state,
                                 flags["saw_server"] = True
                             if st_val in (APP, WRONG, RBL, RETRY, LOGIN_DROPPED):
                                 flags["saw_auth"] = True
+                                _saw_answer = True
+                                _host_answered = True
                             record_proxy_attempt(px_used, success=False, is_network_error=False)
                             trace_logs.append(
                                 f"{px_tag(px_used)} -> AUTH {proto} "
@@ -23172,6 +23214,8 @@ def _check_account_core(email, password, conf, domain, proxy_pool, thread_state,
                                     flags["saw_server"] = True
                             if st_val in (APP, WRONG, RBL, RETRY, LOGIN_DROPPED):
                                 flags["saw_auth"] = True
+                                _saw_answer = True
+                                _host_answered = True
                             if _is_timeout(e):
                                 had_net = True
                                 net_failed_hosts.add(server)
@@ -23276,11 +23320,27 @@ def _check_account_core(email, password, conf, domain, proxy_pool, thread_state,
                     #     over to.
                     # Locally-resolving is the test because a public host the run
                     # cannot reach is not a reason to keep spending the window.
+                    #
+                    # v13.86 FIX TO-3: A HOST THAT ALREADY ANSWERED IS NOT DEAD.
+                    # _to_dead_hosts dropped a host's 143/110 rungs after two
+                    # timeouts - including a host that had just given an
+                    # AUTHENTICATIONFAILED on 993 and then read-timed-out twice on
+                    # the local-part retry (row 2 of the 02:03 export, where
+                    # mail.transstudiomall.com answered and its STARTTLS rung was
+                    # dropped anyway). The host is only marked dead when NOTHING on
+                    # it has answered in this pass; if it answered, this rung is
+                    # skipped and the host keeps its remaining rungs.
                     if _was_timeout:
                         _to_streak += 1
                         if _to_streak >= 2:
-                            _to_dead_hosts.add(server)
                             _to_streak = 0
+                            if _host_answered:
+                                trace_logs.append(
+                                    f"{px_tag(px_used)} 2 consecutive timeouts on {server}:{port}, "
+                                    f"but {server} already answered in this pass - skipping this "
+                                    f"rung only, the host keeps its remaining rungs.")
+                                break
+                            _to_dead_hosts.add(server)
                             _left_hosts = []
                             for _r in rungs[rung_idx + 1:]:
                                 _lh = _r[1]
@@ -23353,7 +23413,11 @@ def _check_account_core(email, password, conf, domain, proxy_pool, thread_state,
 
                     break
 
-            return None, had_net, saw_retry, (saw_refused and not saw_timeout)
+            # FIX PASS2-2: the fourth element now means "a repeat could change
+            # this", not "every failure was a refusal". A pass where anything
+            # answered has its answer, and a pass with no timeout has nothing
+            # that a second run could flip. Only unanswered timeouts qualify.
+            return None, had_net, saw_retry, (saw_timeout and not _saw_answer)
 # @@END 102 CORE_SWEEP
 
 # @@BLOCK 103 CORE_PHASES deps=010,016,025,100,102
@@ -23361,9 +23425,9 @@ def _check_account_core(email, password, conf, domain, proxy_pool, thread_state,
             if not plan_used:
                 return None, False, False
 
-            res, net, ret, _all_refused = sweep(px_used, plan_used, deadline_ts,
-                                                f"{tag} · pass 1",
-                                                allow_rotate=True)
+            res, net, ret, _worth_repeat = sweep(px_used, plan_used, deadline_ts,
+                                                 f"{tag} · pass 1",
+                                                 allow_rotate=True)
             if res or force_direct["flag"]:
                 return res, net, ret
 
@@ -23375,18 +23439,28 @@ def _check_account_core(email, password, conf, domain, proxy_pool, thread_state,
             # direct phase, which is exactly where the window was needed for the
             # plaintext tail. Any timeout in the pass keeps pass 2 alive - a slow
             # path can flip, a closed port cannot.
-            if _all_refused:
+            #
+            # FIX PASS2-2: THE CONDITION IS "NOTHING ANSWERED AND SOMETHING TIMED
+            # OUT" NOW, NOT JUST "EVERYTHING WAS REFUSED". A pass that produced an
+            # auth answer already has its answer and re-dialling cannot improve on
+            # it; a pass with no timeout at all has nothing that can flip. Only
+            # unanswered timeouts justify a second run. The old rule let a direct
+            # phase that answered nothing re-dial its whole ladder twice on the
+            # same dead egress (rows 2, 7, 8, 16 of the 02:03 export: four direct
+            # passes, 250-300s each, same hosts, same box).
+            if not _worth_repeat:
                 trace_logs.append(
-                    f"{tag} · pass 2 skipped: every transport failure in pass 1 was "
-                    f"'Connection refused', which cannot change against the same host on "
-                    f"the same egress - repeating it would only spend the window twice.")
+                    f"{tag} · pass 2 skipped: pass 1 produced "
+                    + ("an answer, so the same hosts on the same egress cannot improve on it."
+                       if net and not _worth_repeat else
+                       "no timeout to flip - repeating it would only spend the window twice."))
                 return None, net, ret
 
             if CFG.get("CHECK_PASS2", CHECK_PASS2_DEFAULT) and net \
                     and (deadline_ts - time.time()) > 3.0:
                 retry_rungs = [r for r in plan_used if r[1] in net_failed_hosts]
                 if retry_rungs:
-                    res2, net2, ret2, _ref2 = sweep(px_used, retry_rungs, deadline_ts,
+                    res2, net2, ret2, _rep2 = sweep(px_used, retry_rungs, deadline_ts,
                                                     f"{tag} · pass 2 (fresh proxy per failed host)",
                                                     allow_rotate=True)
                     return res2, (net or net2), (ret or ret2)
@@ -23464,6 +23538,11 @@ def _check_account_core(email, password, conf, domain, proxy_pool, thread_state,
         # The skip is for the DIRECT phase only. ran_direct stays False while the
         # egress is parked, so the proxy-only tails that key off it keep working,
         # and direct_first mode falls through to the proxy as it would anyway.
+        #
+        # NOTE ON BATCH SIZE: the park needs three COMPLETED accounts, so a batch
+        # that starts all at once under a high worker count pays the direct phase
+        # on every row of the first wave before the third finishes. It is a
+        # long-run saving, not a first-wave one.
         _DIRECT_FAIL_LIMIT = 3
         _DIRECT_DEAD_TTL = 900.0
 
@@ -23570,9 +23649,32 @@ def _check_account_core(email, password, conf, domain, proxy_pool, thread_state,
             return None
 
         if direct_first and allow_direct:
+            # ---- v13.86 FIX PHASE-FLOOR-1: DIRECT-FIRST STARVED THE PROXY ----
+            # Direct-First handed the direct phase DIRECT_FIRST_DIRECT_TOTAL_FRAC
+            # of the window (219-304s of 304s in the 02:03 export) and the proxy
+            # then started at a timestamp that had already passed. Row 8 got a
+            # 13.0s proxy window, row 10 got 9.9s, row 0 got 6.7s - the proxy pass
+            # dialled ONE host and printed "window reached; stopping this pass (13
+            # rung(s) not attempted)". The proxy phase is not slow; it was never
+            # given a turn.
+            #
+            # When a proxy exists, direct is now capped at 60% of the window and
+            # the proxy always gets the other 40%. Direct keeps the majority
+            # because it is the fallback that has to work when the pool is bad -
+            # but it can no longer spend the whole budget on one box. With
+            # proxy_mode off there is no second egress, so nothing is capped.
+            _d_total = t_start + (budget * DIRECT_FIRST_DIRECT_TOTAL_FRAC)
+            if allow_proxy:
+                _d_cap = min(_d_total, t_start + (budget * 0.60))
+                if _d_cap < _d_total:
+                    trace_logs.append(
+                        f"Direct phase capped at {budget * 0.60:.0f}s (60% of the window) so the "
+                        f"proxy phase keeps a {budget * 0.40:.0f}s floor - the direct egress "
+                        f"cannot spend the whole budget before the pool gets a turn.")
+                _d_total = _d_cap
             trace_logs.append("Phase order: DIRECT first, proxy as fallback.")
             res = _run_direct(t_start + (budget * DIRECT_FIRST_DIRECT_PRIMARY_FRAC),
-                              t_start + (budget * DIRECT_FIRST_DIRECT_TOTAL_FRAC))
+                              _d_total)
             if res:
                 return res
             if allow_proxy:
