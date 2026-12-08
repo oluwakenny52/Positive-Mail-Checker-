@@ -22730,6 +22730,9 @@ def _check_account_core(email, password, conf, domain, proxy_pool, thread_state,
             # pass reports "every failure was refused" as its fourth element.
             saw_refused = False
             saw_timeout = False
+            # FIX TO-2: hosts this pass has already abandoned after two timeouts.
+            # Their remaining rungs (other ports, other TLS modes) are dropped.
+            _to_dead_hosts = set()
             if not rungs:
                 return None, had_net, saw_retry, False
 
@@ -22764,6 +22767,14 @@ def _check_account_core(email, password, conf, domain, proxy_pool, thread_state,
                     trace_logs.append(f"{label}: window reached; stopping this pass "
                                       f"({len(rungs) - rung_idx} rung(s) not attempted).")
                     break
+
+                # FIX TO-2: this host already burned two rungs on timeouts. Its
+                # 143 / 110 / other-mode rungs answer identically on a path that
+                # is not answering, so they are dropped rather than dialled.
+                if server in _to_dead_hosts:
+                    trace_logs.append(f"{label}: skipping {server}:{port} - {server} already "
+                                      f"timed out twice on this pass, remaining rungs dropped.")
+                    continue
 
                 tried_hosts.add(server)
 
@@ -23196,26 +23207,65 @@ def _check_account_core(email, password, conf, domain, proxy_pool, thread_state,
                         if server_level_fail:
                             break
 
-                    # FIX TO-1 (v13.75): TWO CONSECUTIVE TIMEOUTS MEAN THE PATH IS
-                    # GONE, NOT THAT THE RUNG NEEDS ANOTHER GO.
+                    # FIX TO-1 (v13.75): TWO CONSECUTIVE TIMEOUTS MEAN THE PATH
+                    # TO THIS HOST IS GONE, NOT THAT THE RUNG NEEDS ANOTHER GO.
                     # Each timed-out rung was spending its own timeout, then a
                     # rotation, then an in-place retry - so on a dead path the
                     # ladder walked the whole host list at 5-8s per rung, ran out
                     # of window, and the account ended on "all hosts unreachable
                     # (timeouts/refused)" having never left the proxy egress. Two
-                    # in a row now abandon the pass and trip the same breaker a 407
-                    # storm uses, so the DIRECT sweep runs while there is still
-                    # window left to dial it. A non-timeout answer resets the count,
-                    # so an alternating answer/timeout host is unaffected.
+                    # in a row abandon the HOST now, and a non-timeout answer
+                    # resets the count, so an alternating answer/timeout host is
+                    # unaffected.
+                    #
+                    # v13.86 FIX TO-2: IT USED TO ABANDON THE WHOLE PASS.
+                    # force_direct["flag"] = True and return, from inside sweep().
+                    # That is right for the proxy pass - DIRECT is the next
+                    # egress - but it fired IDENTICALLY inside the DIRECT pass,
+                    # where there is no next egress: the direct sweep ended after
+                    # two hosts out of a 29-rung ladder and the account landed on
+                    # FAILED having dialled two. The three cases are separated now:
+                    #   * other hosts left to dial  -> drop this host's remaining
+                    #     rungs and CONTINUE the pass (break out of the rotation
+                    #     loop; the next rung of this host is skipped at the top);
+                    #   * proxy pass, nothing left locally -> hand to DIRECT, which
+                    #     is the one case the original breaker was written for;
+                    #   * DIRECT pass, nothing left      -> keep going to the window
+                    #     or the end of the ladder, since there is nothing to hand
+                    #     over to.
+                    # Locally-resolving is the test because a public host the run
+                    # cannot reach is not a reason to keep spending the window.
                     if _was_timeout:
                         _to_streak += 1
                         if _to_streak >= 2:
+                            _to_dead_hosts.add(server)
+                            _to_streak = 0
+                            _left_hosts = []
+                            for _r in rungs[rung_idx + 1:]:
+                                _lh = _r[1]
+                                if _lh != server and _lh not in _to_dead_hosts \
+                                        and _lh not in _left_hosts:
+                                    _left_hosts.append(_lh)
+                            _left_live = [h for h in _left_hosts if fast_fail_dns_check(h)]
+                            if _left_live:
+                                trace_logs.append(
+                                    f"{px_tag(px_used)} 2 consecutive timeouts on {server} - the "
+                                    f"path to THIS host is not answering; its remaining rungs are "
+                                    f"dropped and the pass continues ({len(_left_live)} host(s) "
+                                    f"still to dial: {_left_live[:3]})")
+                                break
+                            if px_used:
+                                trace_logs.append(
+                                    f"{px_tag(px_used)} 2 consecutive timeouts on {server} and no "
+                                    f"other host on this pass resolves locally - abandoning the "
+                                    f"rest of the pass and handing the account to DIRECT.")
+                                force_direct["flag"] = True
+                                return None, had_net, saw_retry, False
                             trace_logs.append(
-                                f"{px_tag(px_used)} {_to_streak} consecutive timeouts - the "
-                                f"path is not answering; abandoning this pass and handing "
-                                f"the account to DIRECT.")
-                            force_direct["flag"] = True
-                            return None, had_net, saw_retry, False
+                                f"2 consecutive timeouts on {server} and no other host left on "
+                                f"the DIRECT pass either - carrying on to the window, since there "
+                                f"is no further egress to hand the account to.")
+                            break
                     else:
                         _to_streak = 0
 
