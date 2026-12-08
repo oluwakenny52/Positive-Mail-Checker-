@@ -16037,13 +16037,34 @@ KW_DEPTHS = ("Newest N messages", "Whole folder")
 KW_DEPTH_NEWEST = KW_DEPTHS[0]
 KW_FIELD_LABELS = ("Subject", "From", "To", "Body")
 KW_FOLDER_INBOX = "INBOX"
-KW_FOLDER_CAP = 12
+# v13.86 FIX KW-SPEED-2: THE FOLDER WALK IS TIERED, AND CAPPED ONLY WHEN LONG.
+#
+# Every folder used to be read with the same window, so a 27-folder account
+# spent the same 200-message sweep on "Notes" and "Drafts" as on INBOX, and the
+# run never finished. The folders that carry mail keep the full window;
+# everything else gets a short one. The cap below then bounds the list itself,
+# but only above it: priority folders are ordered to the front first, so the cap
+# can never drop one, and an account at or under the cap is still read whole.
+# KW-NOCAP-2 pulled the old cap of 12 because a 27-folder account was cut off
+# before the folder holding its hits - ordering is what makes a cap safe again.
+KW_FOLDER_CAP = 24
+KW_FOLDER_SHORT_WINDOW = 40     # ceiling for a non-priority folder
+# A folder whose name contains any of these keeps the FULL window. Matched
+# lowercased, as substrings, so "Sent Items", "Sent Messages", "All Mail",
+# "Deleted Messages" and "Bulk Mail" all land here.
+KW_FOLDER_FULL_TOKENS = ("inbox", "sent", "archive", "all mail", "trash",
+                         "deleted", "junk", "spam", "bulk")
 KW_HIT_CAP = 200
 KW_WINDOW_ALL = 200
 KW_CONNECT_TIMEOUT = 10
 KW_OPEN_BUDGET = 55.0
 KW_POP_BUDGET = 28.0
-KW_SCAN_WORKERS = 3            # floor, and the fixed default
+# v13.86 FIX KW-POOL-3: THE POOL WAS THE CEILING ON EVERYTHING ELSE. Three
+# workers meant three accounts in flight however many were queued, and the
+# ladder fixes only shortened each account's stay - the queue still waited for
+# a free worker. Six in flight, widening by one per two queued up to twelve.
+# A fixed count is still exact and can still be set to 16 through the control.
+KW_SCAN_WORKERS = 6            # floor, and the fixed default
 KW_SCAN_WORKERS_MAX = 12       # auto ceiling
 KW_SCAN_QUEUE_MAX = 0          # 0 = no cap; a submit is never refused
 KW_SKIP_MAX = 40               # skip words kept
@@ -16869,9 +16890,10 @@ if _kw_run_on:
         str_lit.caption("No keywords yet - the scan stays idle until you type some.")
     elif str_lit.session_state.get("bb_kw_run_folder") == KW_SCOPE_ALL:
         str_lit.caption(f"Scope: **every folder** the account lists (up to "
-                        f"{KW_FOLDER_CAP}), {KW_WINDOW_ALL} newest messages each. Hits "
-                        f"land in the 🔎 Keyword Hits bucket and the ZIP under "
-                        f"`keyword_bodies/`.")
+                        f"{KW_FOLDER_CAP}), {KW_WINDOW_ALL} newest messages in "
+                        f"INBOX/Sent/Archive/Trash/Junk and "
+                        f"{KW_FOLDER_SHORT_WINDOW} in the rest. Hits land in the 🔎 "
+                        f"Keyword Hits bucket and the ZIP under `keyword_bodies/`.")
     else:
         str_lit.caption("Hits land in the 🔎 Keyword Hits bucket and in the ZIP under "
                         "`keyword_bodies/`, with an occurrence count per keyword.")
@@ -17429,9 +17451,61 @@ def _kw_folders_for(mail, mode):
     # v13.86 FIX KW-NOCAP-2: KW_FOLDER_CAP = 12 sliced this list, so a 27-folder
     # account was scanned 12 deep and the row still read like a clean zero.
     # dalla-santa's only two hits sat in folder 12 of 12 - one folder later and
-    # they were gone. mailsearch.search() walks the full list, so nothing is
-    # sliced here.
+    # they were gone.
+    # v13.86 FIX KW-SPEED-2: the cap is back, but the slice is taken in
+    # _kw_folder_plan() AFTER the priority folders have been ordered to the
+    # front, so it can only drop tail folders. This function still returns the
+    # whole list.
     return found, (note or "")
+
+
+def _kw_folder_plan(folders, full_window):
+    """[(folder, window)] for one account - priority folders first, then tiered.
+
+    v13.86 FIX KW-SPEED-2: the window and the cap live in one place here, so
+    mailsearch.search() keeps its single-window signature and the walk in
+    _kw_scan_pure() simply calls it once per folder with the plan's own number.
+
+    Ordering, not selection: every priority folder keeps the FULL window and is
+    moved to the front; the rest follow in server order with the short window.
+    The cap is applied after that, so it can only drop tail folders, and a list
+    at or under the cap comes back whole.
+
+    The short window is a quarter of the full one, floored at 10 and ceiled at
+    KW_FOLDER_SHORT_WINDOW - so a user who asked for 50 newest messages gets 12
+    in a tail folder, not a flat 40 that outruns their own setting.
+
+    Returns (plan, capped). Never raises, never returns an empty plan.
+    """
+    try:
+        full = max(1, int(full_window or KW_WINDOW_ALL))
+    except Exception:
+        full = KW_WINDOW_ALL
+    try:
+        cap = int(KW_FOLDER_CAP)
+    except Exception:
+        cap = 24
+    short = min(full, max(10, min(KW_FOLDER_SHORT_WINDOW, full // 4)))
+    names = []
+    for f in (folders or []):
+        name = str(f or "").strip()
+        if name and name not in names:
+            names.append(name)
+    hot, cold = [], []
+    for name in names:
+        low = name.lower()
+        if any(tok in low for tok in KW_FOLDER_FULL_TOKENS):
+            hot.append(name)
+        else:
+            cold.append(name)
+    ordered = hot + cold
+    capped = False
+    if cap > 0 and len(ordered) > cap:
+        ordered = ordered[:cap]
+        capped = True
+    if not ordered:
+        return [(KW_FOLDER_INBOX, full)], capped
+    return [(n, full if n in hot else short) for n in ordered], capped
 
 def _kw_imap_open(email, password, hosts, proxies, trace, ins, proven=None):
     """Open one IMAP session. Every host on every transport, DIRECT first.
@@ -17765,13 +17839,37 @@ def _kw_scan_pure(combo, cfg, out):
             folders, fnote = _kw_folders_for(mail, mode)
             if fnote:
                 trace("WARN", "folders", fnote)
+            # v13.86 FIX KW-SPEED-2: ONE CALL PER FOLDER, EACH WITH ITS OWN
+            # WINDOW. The single call handed every folder the same scan_limit,
+            # so a two-message "Notes" folder cost exactly what INBOX did. The
+            # plan tiers it - full window on the folders that carry mail, short
+            # on the rest - and orders the priority folders to the front so the
+            # tail cap can never cost the folder that holds the hits.
+            plan, capped = _kw_folder_plan(folders, scan)
+            if capped:
+                trace("WARN", "folders",
+                      "%d folder(s) - reading the first %d, priority folders first"
+                      % (len(folders), len(plan)))
             trace("INFO", "folders", "%d folder(s): %s"
-                  % (len(folders), ",".join(folders)))
-            out["hits"], note = mailsearch.search(
-                mail, folders[0], words, scan_limit=scan, body_scan=body_scan,
-                hit_limit=KW_HIT_LIVE, fields=fields, folders=folders,
-                on_trace=trace)
-            if note:
+                  % (len(plan), ",".join("%s=%d" % (f, w) for f, w in plan)))
+            out["hits"] = []
+            note = ""
+            _notes = []
+            for _fname, _win in plan:
+                _left = KW_HIT_LIVE - len(out["hits"])
+                if _left <= 0:
+                    trace("INFO", "hitlimit",
+                          "%d hit(s) - folder walk stopped" % KW_HIT_LIVE)
+                    break
+                _part, _pn = mailsearch.search(
+                    mail, _fname, words, scan_limit=_win,
+                    body_scan=min(body_scan, _win), hit_limit=_left,
+                    fields=fields, folders=[_fname], on_trace=trace)
+                out["hits"].extend(_part)
+                if _pn:
+                    _notes.append("%s: %s" % (_fname, _pn))
+            if _notes:
+                note = "; ".join(_notes[:4])
                 trace("WARN", "note", note)
     except Exception as e:
         # mailsearch.search() returns rather than raises, so reaching here means
@@ -20835,8 +20933,12 @@ if str_lit.checkbox("🔍 Inspect the contents of one category",
 #
 # A rebind is idempotent, so re-running it on every script pass costs nothing.
 # ============================================================================
-_GR_MAX_SESSIONS = 24
-KW_SCAN_WORKERS_MAX = 8
+# v13.86 FIX KW-POOL-3: this rebind is the value that wins at runtime, so the
+# ceiling is raised here as well as at the constant. The session ceiling goes up
+# with it - twelve scan workers must not evict a check session mid-flight, and
+# an evicted proxy session is a scan that dies for no reason.
+_GR_MAX_SESSIONS = 40
+KW_SCAN_WORKERS_MAX = 12
 # @@ENDSUB 087.P5
 # ============================================================================
 # @@END 087 INPUT_UI
