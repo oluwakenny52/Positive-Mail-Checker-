@@ -15775,34 +15775,30 @@ def resolve_global_domain(domain: str, rdap_country: Optional[str] = None,
 # v13.86 FIX KW-VALID-ONLY-1: THE VALID-ONLY PICKER. It takes accounts from this
 # user's own valid buckets and scans them with no re-check and no verdict.
 #
-# v13.86 FIX KW-VALID-2: AND IT SAYS WHERE EACH ACCOUNT IS. The sorter's own
-# label - flag and ISO code - is reproduced, because a bare address list is the
-# one place in the app with no country on it.
+# v13.86 FIX KW-VALID-2: AND IT SAYS WHERE EACH ACCOUNT IS.
 #
-# v13.86 FIX KW-VALID-4: THE PICKER NOW LIVES AT THE TAIL, AND A FINISHED BATCH
-# IS DRAINED AT ONCE.
+# v13.86 FIX KW-VALID-6: THE LABEL NO LONGER DEPENDS ON P3/P4. _cs_country_of,
+# _cs_flag and _cs_code are defined BELOW this sub, so at the picker they are not
+# reliably present and the label kept falling back to a bare address. The country
+# now comes from data that is already above the picker - the sorter's own stored
+# files, then a built-in ISP table for the consumer domains that carry no country
+# code, then the TLD table from block 052 - and the flag is built here from a
+# name-to-code table. The sorter's functions are still tried first if they happen
+# to be loaded; nothing depends on that.
 #
-# Moving it fixes the blank labels. _cs_country_of, _cs_flag and _cs_code are
-# defined in P3 and P4, which run AFTER this sub - so at the picker's old
-# position they existed only as leftovers from the previous run and the first
-# render after a redeploy had none. At the tail they are live in the same pass,
-# and the label also reads the session's own cs_map before it touches a file.
-# The button can call kw_scan_resubmit() directly now, so the fire flag is gone.
+# v13.86 FIX KW-VALID-7: AND A FAILED BATCH NOW SAYS WHY. Four US consumer ISP
+# accounts - Comcast, AT&T/SBC, NetZero, Windstream - came back unscanned one
+# after another with nothing on screen to explain it. Two causes: none of those
+# families are in the bundled host table, and three of them are app-password
+# providers whose real endpoints are nothing like imap.<domain>. KW_ISP_HOSTS
+# carries the real endpoints for those families and is consulted before any
+# synthetic guess. After a drain the tail also prints the failing trace line for
+# the first account that did not open, so the reason is on the page instead of
+# hidden behind a switch.
 #
-# The drain is the other half. Three picked ISP accounts came back instantly -
-# get_servers() knows nothing about wi.rr.com, cfl.rr.com or optimum.net, so
-# both host lists stayed empty, the opener had nothing to dial and each account
-# was unscanned in milliseconds. Pending therefore hit zero before the tail read
-# it, the pump never started, and the instant results sat in the done deque with
-# nothing to collect them until the next stray tap - which reads as "nothing
-# happened". The tail now always drains, so a batch that finishes in the same
-# pass is on the page in the same pass.
-#
-# v13.86 FIX KW-VALID-5: AND NOTHING DISCOVERED NO LONGER MEANS NOTHING TRIED.
-# When discovery and the parent lookup both come back empty, imap.<root>,
-# mail.<root> and pop.<root> are synthesised as a last resort and traced. It is
-# a guess, but a guess the ladder can actually dial beats an account that dies
-# before the first socket.
+# v13.86 FIX KW-VALID-4: AND A FINISHED BATCH IS DRAINED AT ONCE, so an account
+# that fails in the same pass is on the page in the same pass instead of sitting
+# in the done deque until the next stray tap.
 #
 # ---- single BUCKET table (was RESULT_INSPECT + RESULT_ACTION_MODES duplicated) ----
 PREFILTER_LABELS = [
@@ -16173,6 +16169,85 @@ KW_VALID_COUNTRY_FILES = (
     ("domain_countries.json", None),
 )
 
+# v13.86 FIX KW-VALID-6: THE LABEL TABLES. These exist because the sorter's own
+# functions are defined below this sub. KW_ISP_COUNTRY answers the consumer
+# domains that carry no country code and that nobody has taught; KW_FLAG_CODES
+# turns the answer into a flag here rather than reaching for _cs_flag.
+KW_ISP_COUNTRY = {
+    "rr.com": "United States", "twc.com": "United States",
+    "roadrunner.com": "United States", "charter.net": "United States",
+    "comcast.net": "United States", "cox.net": "United States",
+    "att.net": "United States", "sbcglobal.net": "United States",
+    "ameritech.net": "United States", "bellsouth.net": "United States",
+    "pacbell.net": "United States", "swbell.net": "United States",
+    "prodigy.net": "United States", "flash.net": "United States",
+    "verizon.net": "United States", "optonline.net": "United States",
+    "optimum.net": "United States", "windstream.net": "United States",
+    "suddenlink.net": "United States", "mchsi.com": "United States",
+    "rcn.com": "United States", "netzero.net": "United States",
+    "netzero.com": "United States", "juno.com": "United States",
+    "earthlink.net": "United States", "frontiernet.net": "United States",
+    "btinternet.com": "United Kingdom", "virginmedia.com": "United Kingdom",
+    "sky.com": "United Kingdom", "ntlworld.com": "United Kingdom",
+    "t-online.de": "Germany", "web.de": "Germany", "gmx.net": "Germany",
+    "free.fr": "France", "orange.fr": "France", "laposte.net": "France",
+    "libero.it": "Italy", "virgilio.it": "Italy", "mclink.it": "Italy",
+    "wp.pl": "Poland", "onet.pl": "Poland", "interia.pl": "Poland",
+    "seznam.cz": "Czechia", "naver.com": "South Korea",
+    "rediffmail.com": "India", "qq.com": "China", "163.com": "China",
+}
+KW_FLAG_CODES = {
+    "United States": "US", "United Kingdom": "GB", "Germany": "DE",
+    "France": "FR", "Italy": "IT", "Spain": "ES", "Netherlands": "NL",
+    "Switzerland": "CH", "Sweden": "SE", "Norway": "NO", "Denmark": "DK",
+    "Poland": "PL", "Czechia": "CZ", "Portugal": "PT", "Croatia": "HR",
+    "Ireland": "IE", "Austria": "AT", "Belgium": "BE", "Finland": "FI",
+    "Canada": "CA", "Australia": "AU", "New Zealand": "NZ",
+    "Brazil": "BR", "Mexico": "MX", "Argentina": "AR", "Chile": "CL",
+    "India": "IN", "China": "CN", "Hong Kong": "HK", "Japan": "JP",
+    "South Korea": "KR", "Taiwan": "TW", "Singapore": "SG",
+    "Malaysia": "MY", "Philippines": "PH", "Thailand": "TH",
+    "Vietnam": "VN", "Indonesia": "ID", "Pakistan": "PK",
+    "Bangladesh": "BD", "Nigeria": "NG", "Ghana": "GH", "Kenya": "KE",
+    "South Africa": "ZA", "Egypt": "EG", "Morocco": "MA", "Tunisia": "TN",
+    "Turkey": "TR", "Israel": "IL", "Iran": "IR", "Russia": "RU",
+    "Ukraine": "UA", "Kazakhstan": "KZ", "United Arab Emirates": "AE",
+    "Saudi Arabia": "SA", "Qatar": "QA", "Kuwait": "KW", "Jordan": "JO",
+    "Lebanon": "LB", "Global": "GL", "Global providers": "GL",
+}
+
+# v13.86 FIX KW-VALID-7: THE REAL ENDPOINTS FOR THE FAMILIES THE BUNDLED TABLE
+# DOES NOT CARRY. These are the hosts the providers themselves publish; they are
+# consulted only after discovery and the parent lookup both come back empty, and
+# before any synthetic imap./pop. guess.
+KW_ISP_HOSTS = {
+    "rr.com": (["mobile.charter.net", "imap.rr.com"], ["mail.twc.com", "pop.rr.com"]),
+    "twc.com": (["mobile.charter.net", "imap.twc.com"], ["mail.twc.com"]),
+    "roadrunner.com": (["mobile.charter.net"], ["mail.twc.com"]),
+    "charter.net": (["mobile.charter.net"], ["mobile.charter.net"]),
+    "comcast.net": (["imap.comcast.net"], ["pop.comcast.net"]),
+    "cox.net": (["imap.cox.net"], ["pop.cox.net"]),
+    "att.net": (["imap.mail.att.net"], ["pop.mail.att.net"]),
+    "sbcglobal.net": (["imap.mail.att.net"], ["pop.mail.att.net"]),
+    "ameritech.net": (["imap.mail.att.net"], ["pop.mail.att.net"]),
+    "bellsouth.net": (["imap.mail.att.net"], ["pop.mail.att.net"]),
+    "pacbell.net": (["imap.mail.att.net"], ["pop.mail.att.net"]),
+    "swbell.net": (["imap.mail.att.net"], ["pop.mail.att.net"]),
+    "prodigy.net": (["imap.mail.att.net"], ["pop.mail.att.net"]),
+    "flash.net": (["imap.mail.att.net"], ["pop.mail.att.net"]),
+    "verizon.net": (["imap.aol.com"], ["pop.verizon.net"]),
+    "optonline.net": (["mail.optonline.net"], ["mail.optonline.net"]),
+    "optimum.net": (["mail.optimum.net"], ["mail.optimum.net"]),
+    "windstream.net": (["imap.windstream.net"], ["pop.windstream.net"]),
+    "suddenlink.net": (["imap.suddenlink.net"], ["pop.suddenlink.net"]),
+    "mchsi.com": (["mail.mchsi.com"], ["mail.mchsi.com"]),
+    "rcn.com": (["mail.rcn.com"], ["mail.rcn.com"]),
+    "netzero.net": (["imap.netzero.net"], ["pop.netzero.net"]),
+    "netzero.com": (["imap.netzero.net"], ["pop.netzero.net"]),
+    "juno.com": (["imap.netzero.net"], ["pop.netzero.net"]),
+    "earthlink.net": (["imap.earthlink.net"], ["pop.earthlink.net"]),
+}
+
 # v13.86 FIX KW-SKIP-PRESET-1: a starting point for the skip list, not a policy.
 # These are the markers that make a keyword scan usable - the machine and
 # marketing mail that carries any word you search for without being a real hit.
@@ -16231,9 +16306,9 @@ def _kw_valid_set(values):
     except Exception:
         pass
 
-# v13.86 FIX KW-VALID-5: the registrable root of a domain, honouring the
-# multi-label suffixes the sorter already carries. Used by the discovery
-# fallbacks so an ISP subdomain still has a host to dial.
+# v13.86 FIX KW-VALID-7: the registrable root of a domain, honouring the
+# multi-label suffixes the sorter already carries. Used by the host and country
+# fallbacks so an ISP subdomain still answers.
 def _kw_reg_root(domain):
     """Registrable root of a domain. Never raises, never returns the input."""
     labels = [p for p in str(domain or "").lower().strip().strip(".").split(".") if p]
@@ -16244,9 +16319,10 @@ def _kw_reg_root(domain):
         return ".".join(labels[-3:])
     return ".".join(labels[-2:])
 
-# v13.86 FIX KW-VALID-2: the label the picker shows. The sorter's own answer is
-# used when its functions are loaded - which, at the tail, they are - and the
-# session's live map is consulted before any file is opened.
+# v13.86 FIX KW-VALID-6: the country and flag for one domain, from data that is
+# already above this sub. The sorter's own answer is used when its function
+# happens to be loaded; otherwise the stored files, the ISP table and the TLD
+# table answer, in that order.
 def _kw_country_map():
     """domain -> country. The live session map first, then the sorter's files."""
     out = {}
@@ -16281,37 +16357,63 @@ def _kw_country_map():
                 out[_k] = _v
     return out
 
+def _kw_country_for(domain, cmap):
+    """Best-known country for a domain, or "". Never raises."""
+    _d = str(domain or "").lower().strip()
+    if not _d:
+        return ""
+    _fn = globals().get("_cs_country_of")
+    if callable(_fn):
+        try:
+            _hit = str(_fn(_d, cmap) or "")
+            if _hit:
+                return _hit
+        except Exception:
+            pass
+    _root = _kw_reg_root(_d)
+    for _k in (_d, _root):
+        _hit = (cmap or {}).get(_k) or KW_ISP_COUNTRY.get(_k)
+        if _hit:
+            return _hit
+    _tld = _d.rsplit(".", 1)[-1]
+    _table = globals().get("TLD_COUNTRY") or {}
+    _hit = _table.get(_tld)
+    return str(_hit) if _hit else ""
+
+def _kw_flag_of(country):
+    """Regional-indicator flag for a country name. Never raises."""
+    _code = KW_FLAG_CODES.get(str(country or "").strip())
+    if not _code:
+        _fn = globals().get("_cs_flag")
+        if callable(_fn):
+            try:
+                return str(_fn(country) or "")
+            except Exception:
+                return ""
+        return ""
+    try:
+        return "".join(chr(0x1F1E6 + ord(_c) - 65) for _c in _code)
+    except Exception:
+        return ""
+
 def _kw_valid_label(combo, cmap):
     """`email · 🇺🇸 US` for one combo, exactly as the Inspector draws it."""
     _email = str(combo or "").split(":", 1)[0]
     _dom = _email.split("@")[-1].strip().lower()
     if not _dom:
         return _email
-    _country = ""
-    _fn = globals().get("_cs_country_of")
-    if callable(_fn):
-        try:
-            _country = str(_fn(_dom, cmap) or "")
-        except Exception:
-            _country = ""
-    if not _country:
-        _country = (cmap.get(_dom) or cmap.get(_kw_reg_root(_dom)) or "")
+    _country = _kw_country_for(_dom, cmap)
     if not _country:
         return _email
-    _flag, _code = "", _country
-    _ffn = globals().get("_cs_flag")
-    if callable(_ffn):
-        try:
-            _flag = str(_ffn(_country) or "")
-        except Exception:
-            _flag = ""
-    _cfn = globals().get("_cs_code")
-    if callable(_cfn):
-        try:
-            _code = str(_cfn(_country) or _country)
-        except Exception:
-            _code = _country
-    return ("%s · %s %s" % (_email, _flag, _code)).replace("  ", " ").strip()
+    _code = KW_FLAG_CODES.get(_country, "")
+    if not _code:
+        _cfn = globals().get("_cs_code")
+        if callable(_cfn):
+            try:
+                _code = str(_cfn(_country) or "")
+            except Exception:
+                _code = ""
+    return ("%s · %s %s" % (_email, _kw_flag_of(_country), _code or _country)).strip()
 
 def _kw_only_pump():
     """Drain what has landed, repaint, and keep the page moving while scans run.
@@ -17965,14 +18067,13 @@ def _kw_scan_pure(combo, cfg, out):
     opened. Every scan died at the same line, which is why all nine VALID
     accounts in one run came back "unscanned" with an identical two-line trace.
 
-    v13.86 FIX KW-VALID-5: AND NOTHING DISCOVERED IS NO LONGER NOTHING TRIED.
-    wi.rr.com and cfl.rr.com are subdomains of a mail domain get_servers() does
-    not key, so discovery answered nothing, both lists stayed empty and the
-    opener had no host to dial - a fast, silent unscanned that reached the done
-    deque before anything was watching. The registrable root is asked through
-    host_conf() first, and if that is empty too imap./mail./pop.<root> are
-    synthesised. A guess the ladder can dial beats an account that dies before
-    the first socket, and every step is traced.
+    v13.86 FIX KW-VALID-7: AND THE CONSUMER ISP FAMILIES GET THEIR REAL HOSTS.
+    wi.rr.com, cfl.rr.com, optimum.net, rcn.com, att.net, mchsi.com, comcast.net,
+    sbcglobal.net, netzero.net and windstream.net all came back unscanned with
+    nothing attempted: none of them are in the bundled host table, so discovery
+    answered nothing and the ladder had no host. The registrable root is asked
+    first, then KW_ISP_HOSTS - the endpoints the providers themselves publish -
+    and only then the synthetic imap./mail./pop. guess.
     """
     def trace(level, step, detail=""):
         out["trace"].append(_kw_fmt(level, step, detail))
@@ -18024,9 +18125,8 @@ def _kw_scan_pure(combo, cfg, out):
     imap_hosts = [h for h in (conf.get("imap") or []) if h]
     pop_hosts = [h for h in ((conf.get("pop") or []) + (conf.get("pop3") or [])) if h]
     pop_hosts = list(dict.fromkeys(pop_hosts))
-    # v13.86 FIX KW-VALID-5: nothing discovered - ask the registrable root, then
-    # synthesise the usual names. host_conf() is the domain-keyed lookup and is
-    # already imported by block 002.
+    # v13.86 FIX KW-VALID-7: nothing discovered - ask the registrable root, then
+    # the published ISP endpoints, then guess.
     if not imap_hosts and not pop_hosts:
         _kw_dom = email.split("@")[-1].strip().lower()
         _kw_root = _kw_reg_root(_kw_dom)
@@ -18041,11 +18141,19 @@ def _kw_scan_pure(combo, cfg, out):
             if imap_hosts or pop_hosts:
                 trace("WARN", "hosts",
                       "no host for %s - parent %s used" % (_kw_dom, _kw_root))
+        if not imap_hosts and not pop_hosts:
+            for _k in (_kw_dom, _kw_root):
+                _isp = KW_ISP_HOSTS.get(_k)
+                if _isp:
+                    imap_hosts = list(_isp[0])
+                    pop_hosts = list(_isp[1])
+                    trace("WARN", "hosts", "published hosts used for %s" % _k)
+                    break
         if not imap_hosts and not pop_hosts and _kw_root:
             imap_hosts = ["imap." + _kw_root, "mail." + _kw_root]
             pop_hosts = ["pop." + _kw_root, "mail." + _kw_root]
             trace("WARN", "hosts",
-                  "nothing discovered - guessing imap./mail./pop.%s" % _kw_root)
+                  "nothing published - guessing imap./mail./pop.%s" % _kw_root)
     # v13.86 FIX KW-OPEN-1: pin the verdict host to the front of the ladder so
     # the base open (after a proven miss) still starts on the endpoint that
     # already worked for this account.
@@ -18584,17 +18692,16 @@ def kw_drain(wait=0.0):
 # @@SUB 087.6 KW_VALID_ONLY_TAIL
 # v13.86 FIX KW-VALID-4: THE VALID-ONLY PICKER, AT THE TAIL.
 #
-# It lives here because everything it calls is defined above: kw_scan_resubmit(),
-# kw_pending(), _kw_trace(), kw_drain() and - the reason the labels were blank -
-# _cs_country_of / _cs_flag / _cs_code, which are defined in P3 and P4 and are
-# therefore live in this same pass only from here down. The button submits
+# It lives here because everything it calls is defined above. The button submits
 # directly; there is no fire flag.
 #
-# The drain at the bottom is the other half of KW-VALID-4. An account with no
-# discovered host is unscanned in milliseconds, so the queue can be empty before
-# this block reads it; without a drain those instant results sat in the done
-# deque until the next stray tap, which reads as "nothing happened". Draining
-# here puts a same-pass batch on the page in the same pass.
+# The drain at the bottom is the other half. An account with no usable host is
+# unscanned in milliseconds, so the queue can already be empty by the time this
+# block reads it; without a drain those instant results sat in the done deque
+# until the next stray tap, which reads as "nothing happened". Draining here puts
+# a same-pass batch on the page in the same pass - and v13.86 FIX KW-VALID-7 then
+# names the reason for the first one that did not open, so the next attempt is
+# diagnosable from the screen alone.
 if _kw_valid_on:
     str_lit.markdown("##### 🔁 Scan already-valid mail - no credential re-check")
     str_lit.caption(
@@ -18629,7 +18736,7 @@ if _kw_valid_on:
         if _kw_keep != list(str_lit.session_state.get("bb_kw_valid_pick") or []):
             str_lit.session_state["bb_kw_valid_pick"] = _kw_keep
 
-        # v13.86 FIX KW-VALID-2: the country map is built once per render and
+        # v13.86 FIX KW-VALID-6: the country map is built once per render and
         # bound into the label, so the list reads like the Inspector's.
         _kw_cmap_now = _kw_country_map()
         _kw_pick = str_lit.multiselect(
@@ -18715,6 +18822,22 @@ if _kw_valid_on:
             # v13.86 FIX KW-VALID-4: a batch that finished in the same pass is
             # collected here, so an instant unscanned still shows up at once.
             kw_drain(0.0)
+            # v13.86 FIX KW-VALID-7: and the reason for the first failure is put
+            # on the screen instead of staying behind the trace switch.
+            _kw_un_now = set(str_lit.session_state.get("kw_unscanned") or [])
+            _kw_failed = [c for c in _kw_pick if c in _kw_un_now]
+            if _kw_failed:
+                _kw_em = _kw_failed[0].split(":", 1)[0]
+                _kw_why = ""
+                for _ln in reversed(list(str_lit.session_state.get("kw_trace_full")
+                                         or [])[-120:]):
+                    if _kw_em in _ln:
+                        _kw_why = _ln.strip()
+                        break
+                str_lit.warning(
+                    f"{len(_kw_failed)} of {len(_kw_pick)} could not be opened and "
+                    f"are listed as unscanned. First: {_kw_em}"
+                    + (f" — {_kw_why}" if _kw_why else " — no reason traced."))
 # @@ENDSUB 087.6
 # @@ENDSUB 087.P2
 
