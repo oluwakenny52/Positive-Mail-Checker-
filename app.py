@@ -23327,11 +23327,14 @@ def _check_account_core(email, password, conf, domain, proxy_pool, thread_state,
                     # rung is skipped and the host keeps its remaining rungs.
                     #
                     # FIX GATE-1: the wording of the first line is PINNED by
-                    # pages/5_Blocks.py as the needle "consecutive timeouts - the".
-                    # It read "...consecutive timeouts - the path is not answering"
-                    # and the TO-2 rewrite put the host name between the two, so the
-                    # pin stopped matching and the fix-check gate went red. The host
-                    # name now follows the pinned fragment instead of splitting it.
+                    # pages/5_Blocks.py. The pin is the words "consecutive
+                    # timeouts" followed by " - the path", and the ONE occurrence
+                    # of it left in this file is the trace line just below. It
+                    # used to read "...consecutive timeouts" then " - the path is
+                    # not answering", and the TO-2 rewrite put the host name
+                    # between the two, so the pin stopped matching and the
+                    # fix-check gate went red. The host name now follows the
+                    # pinned fragment instead of splitting it.
                     if _was_timeout:
                         _to_streak += 1
                         if _to_streak >= 2:
@@ -25119,12 +25122,12 @@ def _kw_hits_html(rows, counts):
                    "overflow-x:hidden;max-width:100%'>"
                    + "".join(_kw_hit_html(r) for r in _drawn) + "</div>")
     out.append("<div style='font-size:11px;opacity:.72;margin-top:4px'>"
-               + str(len(_drawn)) + " hit row(s)"
-               + ("" if len(_drawn) >= len(rows)
-                  else " - the newest " + str(len(_drawn)) + " of "
-                  + str(len(rows)))
-               + ", the box scrolls. The Keyword Hits bucket and the ZIP "
-               "carry every line.</div>")
+                   + str(len(_drawn)) + " hit row(s)"
+                   + ("" if len(_drawn) >= len(rows)
+                      else " - the newest " + str(len(_drawn)) + " of "
+                      + str(len(rows)))
+                   + ", the box scrolls. The Keyword Hits bucket and the ZIP "
+                   "carry every line.</div>")
     # @@SUB 105.2 KW_HITS_NO_ROWS_GUARD
     elif (not _unsc_n and not _pend_n and not _left_n and not _empty_n
           and len(str_lit.session_state.get("kw_hits_results") or [])):
