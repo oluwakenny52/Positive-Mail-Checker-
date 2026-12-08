@@ -244,18 +244,31 @@ def pick_verdict(results):
 
     Order of authority:
       1. any hard WRONG on the domain's OWN host   -> WRONG
-      2. any VALID                                 -> VALID
-      3. any APP / NEED_APP_PASSWORD               -> APP
-      4. any RBL                                   -> RBL
-      5. otherwise the most decisive transport/retry status
+      2. any hard WRONG on any OTHER host dialled  -> WRONG
+      3. any VALID                                 -> VALID
+      4. any APP / NEED_APP_PASSWORD               -> APP
+      5. any RBL                                   -> RBL
+      6. otherwise the most decisive transport/retry status
 
-    A WRONG from a FOREIGN host does not decide the account. app.py block 104
-    discards a retained verdict whose host is not local for the domain, so an
-    aggregator that accepted one answered WRONG for an account app.py had
-    already refused to condemn. wrong_hosts / wrong_rungs still carry the
-    foreign hits as forensics - they are only barred from picking the verdict,
-    and they are skipped in the tail too, or the tail would just re-elect the
-    same foreign WRONG one line later.
+    v13.86 FIX FOREIGN-1: A DIALED HOST IS EVIDENCE, LOCAL OR NOT.
+
+    This aggregator used to bar a WRONG from a FOREIGN host from ever picking
+    the verdict, mirroring app.py block 104 - which discarded the whole retained
+    verdict in that case. Providers routinely serve a domain from a host on a
+    different registrable domain (ewetel.net is served by imap.ewe.net, the
+    Office365-hosted domains by outlook.office365.com), so "foreign" describes
+    the NAME, not the reliability of the answer. Block 104 now keeps a verdict
+    from any host the ladder actually dialled; this module now agrees.
+
+    The guard has no work to do here at all: a RungResult exists only because
+    probe_once() ran against that rung, so every result in `results` is by
+    definition a host that was dialled. There is no undialled case to exclude.
+
+    A LOCAL rejection still outranks a foreign one, because a host under the
+    domain's own name is the most direct evidence about that domain. The foreign
+    hits stay listed separately as forensics, and the most-decisive tail no
+    longer skips them - skipping them would just re-elect the transport status
+    the wrong answer had already beaten.
     """
     wrong_hosts = set()
     wrong_rungs = []
@@ -278,11 +291,13 @@ def pick_verdict(results):
             domain_local_hosts.add(host)
 
     wrong_local = [r for r in wrong_rungs if _local_to(r.target.domain, r.host)]
-    _foreign_wrong = {id(r) for r in wrong_rungs
-                      if not _local_to(r.target.domain, r.host)}
+    _foreign_wrong = [r for r in wrong_rungs
+                      if not _local_to(r.target.domain, r.host)]
 
     if wrong_local:
         verdict = WRONG if any(r.status == WRONG for r in wrong_local) else WRONG_PASSWORD
+    elif _foreign_wrong:
+        verdict = WRONG if any(r.status == WRONG for r in _foreign_wrong) else WRONG_PASSWORD
     elif valid_rungs:
         verdict = VALID
     elif app_rungs:
@@ -291,10 +306,10 @@ def pick_verdict(results):
         # Seed with None, not UNKNOWN: SKIP ranks 5 and UNKNOWN ranks 10, so
         # seeding with UNKNOWN made a SKIP-only result answer UNKNOWN - the same
         # defect worse_of() was fixed for.
+        # FIX FOREIGN-1: no foreign skip here any more. Every result was dialled,
+        # so a foreign answer competes on its priority like any other.
         verdict = None
         for r in results or ():
-            if id(r) in _foreign_wrong:
-                continue
             if verdict is None or _prio(r.status) > _prio(verdict):
                 verdict = r.status
         if verdict is None:
@@ -303,6 +318,7 @@ def pick_verdict(results):
     return {
         "status": verdict,
         "wrong_hosts": sorted(wrong_hosts),
+        "foreign_wrong_hosts": sorted({r.host for r in _foreign_wrong if r.host}),
         "wrong_rungs": wrong_rungs,
         "app_rungs": app_rungs,
         "valid_rungs": valid_rungs,
