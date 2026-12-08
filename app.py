@@ -22990,12 +22990,9 @@ def _check_account_core(email, password, conf, domain, proxy_pool, thread_state,
                             # Gateway" mean the node could not resolve or reach THIS
                             # HOST - another node usually cannot either, so rotating
                             # sleeps ROTATE_SETTLE, dials a new node, gets the same
-                            # 0x04 and burns the whole phase. Row 8 of the 02:03
-                            # export spent its entire 13s proxy window on exactly
-                            # that: one host, two rotations, three nodes, no
-                            # progress. These two answers advance the host instead;
-                            # a timeout keeps the rotation, because that one really
-                            # can be the node.
+                            # 0x04 and burns the whole phase. These two answers
+                            # advance the host instead; a timeout keeps the rotation,
+                            # because that one really can be the node.
                             _noreach = ("host unreachable" in err_text.lower()
                                         or "502" in err_text
                                         or "bad gateway" in err_text.lower())
@@ -23325,11 +23322,16 @@ def _check_account_core(email, password, conf, domain, proxy_pool, thread_state,
                     # _to_dead_hosts dropped a host's 143/110 rungs after two
                     # timeouts - including a host that had just given an
                     # AUTHENTICATIONFAILED on 993 and then read-timed-out twice on
-                    # the local-part retry (row 2 of the 02:03 export, where
-                    # mail.transstudiomall.com answered and its STARTTLS rung was
-                    # dropped anyway). The host is only marked dead when NOTHING on
-                    # it has answered in this pass; if it answered, this rung is
-                    # skipped and the host keeps its remaining rungs.
+                    # the local-part retry. The host is only marked dead when
+                    # NOTHING on it has answered in this pass; if it answered, this
+                    # rung is skipped and the host keeps its remaining rungs.
+                    #
+                    # FIX GATE-1: the wording of the first line is PINNED by
+                    # pages/5_Blocks.py as the needle "consecutive timeouts - the".
+                    # It read "...consecutive timeouts - the path is not answering"
+                    # and the TO-2 rewrite put the host name between the two, so the
+                    # pin stopped matching and the fix-check gate went red. The host
+                    # name now follows the pinned fragment instead of splitting it.
                     if _was_timeout:
                         _to_streak += 1
                         if _to_streak >= 2:
@@ -23350,8 +23352,8 @@ def _check_account_core(email, password, conf, domain, proxy_pool, thread_state,
                             _left_live = [h for h in _left_hosts if fast_fail_dns_check(h)]
                             if _left_live:
                                 trace_logs.append(
-                                    f"{px_tag(px_used)} 2 consecutive timeouts on {server} - the "
-                                    f"path to THIS host is not answering; its remaining rungs are "
+                                    f"{px_tag(px_used)} 2 consecutive timeouts - the path to "
+                                    f"{server} is not answering; its remaining rungs are "
                                     f"dropped and the pass continues ({len(_left_live)} host(s) "
                                     f"still to dial: {_left_live[:3]})")
                                 break
@@ -23444,10 +23446,7 @@ def _check_account_core(email, password, conf, domain, proxy_pool, thread_state,
             # OUT" NOW, NOT JUST "EVERYTHING WAS REFUSED". A pass that produced an
             # auth answer already has its answer and re-dialling cannot improve on
             # it; a pass with no timeout at all has nothing that can flip. Only
-            # unanswered timeouts justify a second run. The old rule let a direct
-            # phase that answered nothing re-dial its whole ladder twice on the
-            # same dead egress (rows 2, 7, 8, 16 of the 02:03 export: four direct
-            # passes, 250-300s each, same hosts, same box).
+            # unanswered timeouts justify a second run.
             if not _worth_repeat:
                 trace_logs.append(
                     f"{tag} · pass 2 skipped: pass 1 produced "
@@ -23651,30 +23650,32 @@ def _check_account_core(email, password, conf, domain, proxy_pool, thread_state,
         if direct_first and allow_direct:
             # ---- v13.86 FIX PHASE-FLOOR-1: DIRECT-FIRST STARVED THE PROXY ----
             # Direct-First handed the direct phase DIRECT_FIRST_DIRECT_TOTAL_FRAC
-            # of the window (219-304s of 304s in the 02:03 export) and the proxy
-            # then started at a timestamp that had already passed. Row 8 got a
-            # 13.0s proxy window, row 10 got 9.9s, row 0 got 6.7s - the proxy pass
-            # dialled ONE host and printed "window reached; stopping this pass (13
-            # rung(s) not attempted)". The proxy phase is not slow; it was never
-            # given a turn.
+            # of the window (219-304s of 304s) and the proxy then started at a
+            # timestamp that had already passed. Row 8 got a 13.0s proxy window,
+            # row 10 got 9.9s - the proxy pass dialled ONE host and printed
+            # "window reached". The proxy phase is not slow; it was never given a
+            # turn.
             #
-            # When a proxy exists, direct is now capped at 60% of the window and
-            # the proxy always gets the other 40%. Direct keeps the majority
-            # because it is the fallback that has to work when the pool is bad -
-            # but it can no longer spend the whole budget on one box. With
-            # proxy_mode off there is no second egress, so nothing is capped.
+            # FIX EGRESS-2: THE CAP DID NOT BIND, FOR TWO REASONS. The line only
+            # printed when the cap was lower than the total, so a silent no-op
+            # looked exactly like a working cap in the trace; and - the real bug -
+            # only _d_total was clamped. _d_primary stayed at
+            # DIRECT_FIRST_DIRECT_PRIMARY_FRAC (0.72), sweep honours the PRIMARY
+            # deadline, and 0.72 x budget is already past a 0.60 cap, so direct
+            # took its full 219s regardless. Both deadlines are clamped now, the
+            # cap is 0.50, and the line prints UNCONDITIONALLY whenever a proxy
+            # exists so its presence in a trace is proof rather than a guess.
             _d_total = t_start + (budget * DIRECT_FIRST_DIRECT_TOTAL_FRAC)
+            _d_primary = t_start + (budget * DIRECT_FIRST_DIRECT_PRIMARY_FRAC)
             if allow_proxy:
-                _d_cap = min(_d_total, t_start + (budget * 0.60))
-                if _d_cap < _d_total:
-                    trace_logs.append(
-                        f"Direct phase capped at {budget * 0.60:.0f}s (60% of the window) so the "
-                        f"proxy phase keeps a {budget * 0.40:.0f}s floor - the direct egress "
-                        f"cannot spend the whole budget before the pool gets a turn.")
-                _d_total = _d_cap
+                _d_total = min(_d_total, t_start + (budget * 0.50))
+                _d_primary = min(_d_primary, _d_total)
+                trace_logs.append(
+                    f"Direct phase capped at {max(0.0, _d_total - t_start):.0f}s "
+                    f"(50% of the {budget:.0f}s window); the proxy phase keeps the other "
+                    f"{max(0.0, budget - (_d_total - t_start)):.0f}s.")
             trace_logs.append("Phase order: DIRECT first, proxy as fallback.")
-            res = _run_direct(t_start + (budget * DIRECT_FIRST_DIRECT_PRIMARY_FRAC),
-                              _d_total)
+            res = _run_direct(_d_primary, _d_total)
             if res:
                 return res
             if allow_proxy:
