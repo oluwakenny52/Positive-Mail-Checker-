@@ -15782,6 +15782,27 @@ def resolve_global_domain(domain: str, rdap_country: Optional[str] = None,
 # _kw_valid_fire, and the tail - which runs after every definition - queues
 # them, reports into the placeholder the picker created, and pumps.
 #
+# v13.86 FIX KW-VALID-2: AND THE PICKER NOW SAYS WHERE EACH ACCOUNT IS.
+# It showed a bare address, so the picker was the one place in the app with no
+# country on it. The sorter's own label is reproduced - flag, ISO code, exactly
+# as the Inspector draws it. _cs_country_of / _cs_flag / _cs_code all live in
+# P3 and P4, BELOW this sub, so they are reached through globals() and only
+# once they exist; on the first render after a redeploy, and on any render
+# where they are still missing, the same answer is read straight out of the
+# sorter's own stored files (manual overrides, verified HQ records, then the
+# taught map) and the label degrades to the bare address if nothing is known.
+# Nothing here writes to those files.
+#
+# v13.86 FIX KW-VALID-3: AND A SUBDOMAIN NO LONGER KILLS ITS OWN SCAN. Six
+# picked accounts - wi.rr.com, cfl.rr.com, rcn.com, optimum.net, att.net,
+# mchsi.com - came back unscanned with no connection attempted at all. The
+# first two are ISP SUBDOMAINS: get_servers() keys on the registrable domain,
+# so it answered nothing, both host lists stayed empty and the opener had
+# nothing to dial. When discovery comes back empty the registrable root is
+# asked instead (host_conf, honouring multi-label suffixes), and the swap is
+# traced. A batch submit now also logs a preflight line naming the count and
+# how many carry a proven endpoint, so the next failure is readable.
+#
 # ---- single BUCKET table (was RESULT_INSPECT + RESULT_ACTION_MODES duplicated) ----
 PREFILTER_LABELS = [
     "Ready to Check", "Resume Unfinished", "Disposables", "Typos",
@@ -16142,6 +16163,14 @@ KW_VALID_SEED_MAX = 400
 KW_VALID_OPT_MAX = 2000
 KW_ONLY_DRAIN = 18.0
 KW_ONLY_BUDGET = 90.0
+# v13.86 FIX KW-VALID-2: the sorter files the labels are read from, in
+# precedence order - manual override first, then a verified HQ record, then the
+# taught map. Read only; the sorter owns them.
+KW_VALID_COUNTRY_FILES = (
+    ("domain_country_manual_overrides.json", None),
+    ("global_country_details_v2.json", "company_country"),
+    ("domain_countries.json", None),
+)
 
 # v13.86 FIX KW-SKIP-PRESET-1: a starting point for the skip list, not a policy.
 # These are the markers that make a keyword scan usable - the machine and
@@ -16160,7 +16189,7 @@ KW_STATE_CLEAR = "clear"
 KW_STATE_EMPTY = "empty"
 KW_STATE_UNSCANNED = "unscanned"
 
-# v13.86 FIX KW-VALID-ONLY-1: the three helpers the valid-only picker needs, all
+# v13.86 FIX KW-VALID-ONLY-1: the helpers the valid-only picker needs, all
 # defined here because the controls below are drawn at module level and cannot
 # call anything that is defined further down the sub.
 #
@@ -16202,6 +16231,79 @@ def _kw_valid_set(values):
         str_lit.session_state["bb_kw_valid_pick"] = [str(x) for x in (values or [])]
     except Exception:
         pass
+
+# v13.86 FIX KW-VALID-3: the registrable root of a domain, honouring the
+# multi-label suffixes the sorter already carries. Used only as a discovery
+# fallback, so an ISP subdomain still has a host to dial.
+def _kw_reg_root(domain):
+    """Registrable root of a domain. Never raises, never returns the input."""
+    labels = [p for p in str(domain or "").lower().strip().strip(".").split(".") if p]
+    if len(labels) < 3:
+        return ".".join(labels)
+    suffix = globals().get("_CS_MULTI_SUFFIX") or frozenset()
+    if ".".join(labels[-2:]) in suffix:
+        return ".".join(labels[-3:])
+    return ".".join(labels[-2:])
+
+# v13.86 FIX KW-VALID-2: the label the picker shows. The sorter's own answer is
+# used when its functions are loaded; otherwise the same answer is read from the
+# files it wrote. A domain with nothing known keeps its bare address.
+def _kw_country_map():
+    """domain -> country, from the sorter's own files, lowest precedence first."""
+    out = {}
+    for _name, _key in reversed(KW_VALID_COUNTRY_FILES):
+        try:
+            _path = user_file(_name)
+            if not os.path.exists(_path):
+                continue
+            with open(_path, encoding="utf-8") as _fh:
+                _data = json.load(_fh)
+        except Exception:
+            continue
+        if not isinstance(_data, dict):
+            continue
+        for _d, _v in _data.items():
+            _k = str(_d or "").lower().strip()
+            if not _k:
+                continue
+            if _key:
+                if isinstance(_v, dict) and _v.get(_key):
+                    out[_k] = str(_v[_key])
+            elif isinstance(_v, str) and _v:
+                out[_k] = _v
+    return out
+
+def _kw_valid_label(combo, cmap):
+    """`email · 🌐 GL` for one combo, exactly as the Inspector draws it."""
+    _email = str(combo or "").split(":", 1)[0]
+    _dom = _email.split("@")[-1].strip().lower()
+    if not _dom:
+        return _email
+    _country = ""
+    _fn = globals().get("_cs_country_of")
+    if callable(_fn):
+        try:
+            _country = str(_fn(_dom, cmap) or "")
+        except Exception:
+            _country = ""
+    if not _country:
+        _country = (cmap.get(_dom) or cmap.get(_kw_reg_root(_dom)) or "")
+    if not _country:
+        return _email
+    _flag, _code = "", _country
+    _ffn = globals().get("_cs_flag")
+    if callable(_ffn):
+        try:
+            _flag = str(_ffn(_country) or "")
+        except Exception:
+            _flag = ""
+    _cfn = globals().get("_cs_code")
+    if callable(_cfn):
+        try:
+            _code = str(_cfn(_country) or _country)
+        except Exception:
+            _code = _country
+    return ("%s · %s %s" % (_email, _flag, _code)).replace("  ", " ").strip()
 
 def _kw_only_pump():
     """Drain what has landed, repaint, and keep the page moving while scans run.
@@ -17135,12 +17237,16 @@ if _kw_run_on or _kw_valid_on:
             if _kw_keep != list(str_lit.session_state.get("bb_kw_valid_pick") or []):
                 str_lit.session_state["bb_kw_valid_pick"] = _kw_keep
 
+            # v13.86 FIX KW-VALID-2: the country map is built once per render and
+            # bound into the label, so the option list reads like the Inspector.
+            _kw_cmap_now = _kw_country_map()
             _kw_pick = str_lit.multiselect(
                 f"Accounts to scan ({len(_kw_opts)} available)",
                 _kw_opts, key="bb_kw_valid_pick",
-                format_func=lambda _c: _c.split(":", 1)[0],
-                help="Only the address is shown. The password travels with the "
-                     "combo and is never re-tested. Everything in the bucket is "
+                format_func=lambda _c, _m=_kw_cmap_now: _kw_valid_label(_c, _m),
+                help="Address, then its country flag and code where one is known - "
+                     "the same label the Inspector uses. The password travels with "
+                     "the combo and is never re-tested. Everything in the bucket is "
                      "ticked by default - untick anything you do not want read.")
             if len(_kw_pool_now) > len(_kw_opts):
                 str_lit.caption(f"Showing the first {len(_kw_opts)} of "
@@ -17950,6 +18056,13 @@ def _kw_scan_pure(combo, cfg, out):
     next statement that read it raised UnboundLocalError before a socket was
     opened. Every scan died at the same line, which is why all nine VALID
     accounts in one run came back "unscanned" with an identical two-line trace.
+
+    v13.86 FIX KW-VALID-3: AND AN ISP SUBDOMAIN NO LONGER KILLS ITS OWN SCAN.
+    wi.rr.com and cfl.rr.com are subdomains of a mail domain get_servers() does
+    not key, so discovery answered nothing, both lists stayed empty and the
+    opener had no host to dial - a fast, silent unscanned. When discovery comes
+    back empty the registrable root is asked through host_conf(), and the swap
+    is traced so it is visible.
     """
     def trace(level, step, detail=""):
         out["trace"].append(_kw_fmt(level, step, detail))
@@ -18001,6 +18114,27 @@ def _kw_scan_pure(combo, cfg, out):
     imap_hosts = [h for h in (conf.get("imap") or []) if h]
     pop_hosts = [h for h in ((conf.get("pop") or []) + (conf.get("pop3") or [])) if h]
     pop_hosts = list(dict.fromkeys(pop_hosts))
+    # v13.86 FIX KW-VALID-3: nothing discovered - ask the registrable root, which
+    # is what an ISP subdomain needs. host_conf() is the domain-keyed lookup and
+    # is already imported by block 002; a failure here just leaves the lists
+    # empty and the account unscanned, exactly as before.
+    if not imap_hosts and not pop_hosts:
+        _kw_dom = email.split("@")[-1].strip().lower()
+        _kw_root = _kw_reg_root(_kw_dom)
+        if _kw_root and _kw_root != _kw_dom:
+            try:
+                _pconf = host_conf(_kw_root) or {}
+            except Exception:
+                _pconf = {}
+            imap_hosts = [h for h in (_pconf.get("imap") or []) if h]
+            pop_hosts = [h for h in ((_pconf.get("pop") or []) + (_pconf.get("pop3") or [])) if h]
+            pop_hosts = list(dict.fromkeys(pop_hosts))
+            if imap_hosts or pop_hosts:
+                trace("WARN", "hosts",
+                      "no host for %s - parent %s used" % (_kw_dom, _kw_root))
+            else:
+                trace("WARN", "hosts",
+                      "no host for %s or its parent %s" % (_kw_dom, _kw_root))
     # v13.86 FIX KW-OPEN-1: pin the verdict host to the front of the ladder so
     # the base open (after a proven miss) still starts on the endpoint that
     # already worked for this account.
@@ -18552,9 +18686,20 @@ def kw_drain(wait=0.0):
 # Every account goes through kw_scan_resubmit() with force=True: scan only, no
 # verdict, no re-check - and the run-switch test is skipped, which is the point
 # of the mode.
+#
+# v13.86 FIX KW-VALID-3: AND THE BATCH IS LOGGED BEFORE IT IS QUEUED, so a run
+# of unscanned accounts leaves evidence of what it was given instead of a bare
+# count. The line names how many carry a proven endpoint, which is the thing
+# that decides whether a re-scan can be expected to open at all.
 if _kw_valid_on and _kw_valid_status is not None:
     _kw_fire = str_lit.session_state.pop("_kw_valid_fire", None)
     if _kw_fire:
+        _kw_proven_now = dict(str_lit.session_state.get("kw_proven") or {})
+        _kw_trace("INFO", "preflight",
+                  "%d account(s) picked, %d with a proven endpoint"
+                  % (len(_kw_fire),
+                     sum(1 for _c in _kw_fire
+                         if _c.split(":", 1)[0].strip().lower() in _kw_proven_now)))
         _kw_sub, _kw_ref = 0, 0
         for _kw_combo in list(_kw_fire):
             if kw_scan_resubmit(_kw_combo, None, force=True):
