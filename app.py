@@ -15772,36 +15772,37 @@ def resolve_global_domain(domain: str, rdap_country: Optional[str] = None,
 #      left alone and finishes on the old pool, which is why a swap can still
 #      never lose a result.
 #
-# v13.86 FIX KW-VALID-ONLY-1: AND THE NEW PICKER COULD NOT CALL ITS OWN ENGINE.
-# The valid-only controls are drawn at module level near the top of this sub,
-# but kw_scan_resubmit(), kw_pending(), _kw_trace() and kw_drain() are all
-# DEFINED further down the same sub - and a script run executes top to bottom,
-# so a module-level call to any of them is unbound on EVERY run, not only the
-# first. The picker therefore keeps its position and its widgets and hands the
-# work to the tail at @@SUB 087.6: the button only records the picked combos in
-# _kw_valid_fire, and the tail - which runs after every definition - queues
-# them, reports into the placeholder the picker created, and pumps.
+# v13.86 FIX KW-VALID-ONLY-1: THE VALID-ONLY PICKER. It takes accounts from this
+# user's own valid buckets and scans them with no re-check and no verdict.
 #
-# v13.86 FIX KW-VALID-2: AND THE PICKER NOW SAYS WHERE EACH ACCOUNT IS.
-# It showed a bare address, so the picker was the one place in the app with no
-# country on it. The sorter's own label is reproduced - flag, ISO code, exactly
-# as the Inspector draws it. _cs_country_of / _cs_flag / _cs_code all live in
-# P3 and P4, BELOW this sub, so they are reached through globals() and only
-# once they exist; on the first render after a redeploy, and on any render
-# where they are still missing, the same answer is read straight out of the
-# sorter's own stored files (manual overrides, verified HQ records, then the
-# taught map) and the label degrades to the bare address if nothing is known.
-# Nothing here writes to those files.
+# v13.86 FIX KW-VALID-2: AND IT SAYS WHERE EACH ACCOUNT IS. The sorter's own
+# label - flag and ISO code - is reproduced, because a bare address list is the
+# one place in the app with no country on it.
 #
-# v13.86 FIX KW-VALID-3: AND A SUBDOMAIN NO LONGER KILLS ITS OWN SCAN. Six
-# picked accounts - wi.rr.com, cfl.rr.com, rcn.com, optimum.net, att.net,
-# mchsi.com - came back unscanned with no connection attempted at all. The
-# first two are ISP SUBDOMAINS: get_servers() keys on the registrable domain,
-# so it answered nothing, both host lists stayed empty and the opener had
-# nothing to dial. When discovery comes back empty the registrable root is
-# asked instead (host_conf, honouring multi-label suffixes), and the swap is
-# traced. A batch submit now also logs a preflight line naming the count and
-# how many carry a proven endpoint, so the next failure is readable.
+# v13.86 FIX KW-VALID-4: THE PICKER NOW LIVES AT THE TAIL, AND A FINISHED BATCH
+# IS DRAINED AT ONCE.
+#
+# Moving it fixes the blank labels. _cs_country_of, _cs_flag and _cs_code are
+# defined in P3 and P4, which run AFTER this sub - so at the picker's old
+# position they existed only as leftovers from the previous run and the first
+# render after a redeploy had none. At the tail they are live in the same pass,
+# and the label also reads the session's own cs_map before it touches a file.
+# The button can call kw_scan_resubmit() directly now, so the fire flag is gone.
+#
+# The drain is the other half. Three picked ISP accounts came back instantly -
+# get_servers() knows nothing about wi.rr.com, cfl.rr.com or optimum.net, so
+# both host lists stayed empty, the opener had nothing to dial and each account
+# was unscanned in milliseconds. Pending therefore hit zero before the tail read
+# it, the pump never started, and the instant results sat in the done deque with
+# nothing to collect them until the next stray tap - which reads as "nothing
+# happened". The tail now always drains, so a batch that finishes in the same
+# pass is on the page in the same pass.
+#
+# v13.86 FIX KW-VALID-5: AND NOTHING DISCOVERED NO LONGER MEANS NOTHING TRIED.
+# When discovery and the parent lookup both come back empty, imap.<root>,
+# mail.<root> and pop.<root> are synthesised as a last resort and traced. It is
+# a guess, but a guess the ladder can actually dial beats an account that dies
+# before the first socket.
 #
 # ---- single BUCKET table (was RESULT_INSPECT + RESULT_ACTION_MODES duplicated) ----
 PREFILTER_LABELS = [
@@ -16189,9 +16190,7 @@ KW_STATE_CLEAR = "clear"
 KW_STATE_EMPTY = "empty"
 KW_STATE_UNSCANNED = "unscanned"
 
-# v13.86 FIX KW-VALID-ONLY-1: the helpers the valid-only picker needs, all
-# defined here because the controls below are drawn at module level and cannot
-# call anything that is defined further down the sub.
+# v13.86 FIX KW-VALID-ONLY-1: the helpers the valid-only picker needs.
 #
 # _kw_valid_pool() reads THIS user's own valid buckets after the owner gate has
 # already dropped the previous user's copies, cuts each line at "|" and keys the
@@ -16232,9 +16231,9 @@ def _kw_valid_set(values):
     except Exception:
         pass
 
-# v13.86 FIX KW-VALID-3: the registrable root of a domain, honouring the
-# multi-label suffixes the sorter already carries. Used only as a discovery
-# fallback, so an ISP subdomain still has a host to dial.
+# v13.86 FIX KW-VALID-5: the registrable root of a domain, honouring the
+# multi-label suffixes the sorter already carries. Used by the discovery
+# fallbacks so an ISP subdomain still has a host to dial.
 def _kw_reg_root(domain):
     """Registrable root of a domain. Never raises, never returns the input."""
     labels = [p for p in str(domain or "").lower().strip().strip(".").split(".") if p]
@@ -16246,11 +16245,20 @@ def _kw_reg_root(domain):
     return ".".join(labels[-2:])
 
 # v13.86 FIX KW-VALID-2: the label the picker shows. The sorter's own answer is
-# used when its functions are loaded; otherwise the same answer is read from the
-# files it wrote. A domain with nothing known keeps its bare address.
+# used when its functions are loaded - which, at the tail, they are - and the
+# session's live map is consulted before any file is opened.
 def _kw_country_map():
-    """domain -> country, from the sorter's own files, lowest precedence first."""
+    """domain -> country. The live session map first, then the sorter's files."""
     out = {}
+    try:
+        live = str_lit.session_state.get("cs_map")
+        if isinstance(live, dict):
+            for _d, _v in live.items():
+                _k = str(_d or "").lower().strip()
+                if _k and isinstance(_v, str) and _v:
+                    out[_k] = _v
+    except Exception:
+        pass
     for _name, _key in reversed(KW_VALID_COUNTRY_FILES):
         try:
             _path = user_file(_name)
@@ -16274,7 +16282,7 @@ def _kw_country_map():
     return out
 
 def _kw_valid_label(combo, cmap):
-    """`email · 🌐 GL` for one combo, exactly as the Inspector draws it."""
+    """`email · 🇺🇸 US` for one combo, exactly as the Inspector draws it."""
     _email = str(combo or "").split(":", 1)[0]
     _dom = _email.split("@")[-1].strip().lower()
     if not _dom:
@@ -16968,9 +16976,8 @@ def _render_kw_export_slot(lines=None, body=True):
 # them too, and the toggle is re-seeded from the new user's own state file.
 #
 # v13.86 FIX KW-VALID-ONLY-1: and the valid-only switch, its source, its pick
-# list and its fire flag go with them - the picks are combos from the previous
-# user's buckets, so they must not survive an unlock. The pump stamp goes too, or
-# the next user's first render would think a scan of theirs was already running.
+# list and the pump stamp go with them - the picks are combos from the previous
+# user's buckets, so they must not survive an unlock.
 _kw_run_owner = _cache_owner()
 if str_lit.session_state.get("_kw_run_owner") != _kw_run_owner:
     for _k in ("bb_kw_trace_show", "_kw_rehydrated_stamp", "_kw_flash",
@@ -17181,105 +17188,6 @@ if _kw_run_on or _kw_valid_on:
         str_lit.caption("Skipping: " + ", ".join(_kw_skip_now[:12])
                         + (" …" if len(_kw_skip_now) > 12 else "")
                         + " - matched against subject, sender, recipient and body.")
-
-    # -----------------------------------------------------------------------
-    # v13.86 FIX KW-VALID-ONLY-1: THE VALID-ONLY PICKER.
-    #
-    # The list is this user's own valid buckets, read after the owner gate has
-    # already dropped the previous user's copies. It is offered only while the
-    # switch is on, and every combo is cut at "|" so a stored verdict line
-    # ("email:pass | VALID ...") becomes the bare combo the scanner wants.
-    #
-    # The pick list is seeded to everything in the bucket, capped at
-    # KW_VALID_SEED_MAX so a large bucket does not open with hundreds of ticked
-    # rows, and pruned against the current options on every render - Streamlit
-    # refuses a multiselect whose session value holds a name that is no longer
-    # on offer.
-    #
-    # THE BUTTON DOES NOT SUBMIT. kw_scan_resubmit(), kw_pending() and
-    # kw_drain() are all defined further down this same sub, so a call to any of
-    # them here is unbound on every run. The button only records the picks in
-    # _kw_valid_fire; the tail at @@SUB 087.6 does the queueing and the pump, and
-    # paints into the placeholder created here.
-    # -----------------------------------------------------------------------
-    _kw_valid_status = None
-    if _kw_valid_on:
-        str_lit.markdown("##### 🔁 Scan already-valid mail - no credential re-check")
-        str_lit.caption(
-            "Runs the keyword pass over accounts you already have. Nothing is "
-            "verified again and no verdict is written back, so the scan cannot "
-            "demote a good account. It starts on the endpoint that already "
-            "worked for that account where one is known. A failed open is "
-            "counted as unscanned and the account stays in its bucket.")
-        _kwv1, _kwv2 = str_lit.columns([0.5, 0.5])
-        with _kwv1:
-            _kw_valid_src = str_lit.selectbox(
-                "Take accounts from", list(KW_VALID_SOURCES),
-                key="bb_kw_valid_src",
-                help="✅ Valid Found is the ordinary valid bucket. 🔐 App Password "
-                     "Found holds accounts that only log in with an app password - "
-                     "they scan the same way, so they are offered too. Both merges "
-                     "the two and removes duplicates.")
-        with _kwv2:
-            str_lit.caption("")
-            str_lit.caption("Worker pool and skip list above apply here as well.")
-
-        _kw_pool_now = _kw_valid_pool(_kw_valid_src)
-        if not _kw_pool_now:
-            str_lit.info("That bucket is empty for this user. Run the engine first, "
-                         "or pick the other source.")
-        else:
-            _kw_opts = _kw_pool_now[:KW_VALID_OPT_MAX]
-            if "bb_kw_valid_pick" not in str_lit.session_state:
-                str_lit.session_state["bb_kw_valid_pick"] = _kw_opts[:KW_VALID_SEED_MAX]
-            _kw_keep = [c for c in (str_lit.session_state.get("bb_kw_valid_pick") or [])
-                        if c in _kw_opts]
-            if _kw_keep != list(str_lit.session_state.get("bb_kw_valid_pick") or []):
-                str_lit.session_state["bb_kw_valid_pick"] = _kw_keep
-
-            # v13.86 FIX KW-VALID-2: the country map is built once per render and
-            # bound into the label, so the option list reads like the Inspector.
-            _kw_cmap_now = _kw_country_map()
-            _kw_pick = str_lit.multiselect(
-                f"Accounts to scan ({len(_kw_opts)} available)",
-                _kw_opts, key="bb_kw_valid_pick",
-                format_func=lambda _c, _m=_kw_cmap_now: _kw_valid_label(_c, _m),
-                help="Address, then its country flag and code where one is known - "
-                     "the same label the Inspector uses. The password travels with "
-                     "the combo and is never re-tested. Everything in the bucket is "
-                     "ticked by default - untick anything you do not want read.")
-            if len(_kw_pool_now) > len(_kw_opts):
-                str_lit.caption(f"Showing the first {len(_kw_opts)} of "
-                                f"{len(_kw_pool_now)} account(s) in that bucket.")
-            if not _kw_pick:
-                str_lit.caption("Nothing ticked - tick at least one account, or use "
-                                "Select all.")
-
-            _kw_words_now = str(
-                str_lit.session_state.get("bb_kw_run_words") or "").strip()
-            _kwb1, _kwb2, _kwb3 = str_lit.columns([0.28, 0.2, 0.52])
-            with _kwb1:
-                str_lit.button("Select all", key="bb_kw_valid_all", width="stretch",
-                               on_click=_kw_valid_set, args=(list(_kw_opts),))
-            with _kwb2:
-                str_lit.button("Clear", key="bb_kw_valid_none", width="stretch",
-                               on_click=_kw_valid_set, args=([],))
-            with _kwb3:
-                _kw_go = str_lit.button(
-                    f"▶ Scan {len(_kw_pick)} account(s) - no re-check",
-                    key="bb_kw_valid_go", width="stretch", type="primary",
-                    disabled=not _kw_pick or not _kw_words_now,
-                    help="Queues exactly the ticked accounts for the keyword pass "
-                         "only. No login is verified and no result bucket is "
-                         "rewritten.")
-            if not _kw_words_now:
-                str_lit.caption("Type at least one keyword above before scanning.")
-            if _kw_go:
-                str_lit.session_state["_kw_valid_fire"] = list(_kw_pick)
-
-            # Painted by the tail at 087.6, which runs after every definition the
-            # queue needs. It sits here so the status appears under the button.
-            _kw_valid_status = str_lit.empty()
 
 # ---- the gate, the clear buttons, the trace gate, the restore ----
 _kw_flash = str_lit.session_state.pop("_kw_flash", None)
@@ -18057,12 +17965,14 @@ def _kw_scan_pure(combo, cfg, out):
     opened. Every scan died at the same line, which is why all nine VALID
     accounts in one run came back "unscanned" with an identical two-line trace.
 
-    v13.86 FIX KW-VALID-3: AND AN ISP SUBDOMAIN NO LONGER KILLS ITS OWN SCAN.
+    v13.86 FIX KW-VALID-5: AND NOTHING DISCOVERED IS NO LONGER NOTHING TRIED.
     wi.rr.com and cfl.rr.com are subdomains of a mail domain get_servers() does
     not key, so discovery answered nothing, both lists stayed empty and the
-    opener had no host to dial - a fast, silent unscanned. When discovery comes
-    back empty the registrable root is asked through host_conf(), and the swap
-    is traced so it is visible.
+    opener had no host to dial - a fast, silent unscanned that reached the done
+    deque before anything was watching. The registrable root is asked through
+    host_conf() first, and if that is empty too imap./mail./pop.<root> are
+    synthesised. A guess the ladder can dial beats an account that dies before
+    the first socket, and every step is traced.
     """
     def trace(level, step, detail=""):
         out["trace"].append(_kw_fmt(level, step, detail))
@@ -18114,10 +18024,9 @@ def _kw_scan_pure(combo, cfg, out):
     imap_hosts = [h for h in (conf.get("imap") or []) if h]
     pop_hosts = [h for h in ((conf.get("pop") or []) + (conf.get("pop3") or [])) if h]
     pop_hosts = list(dict.fromkeys(pop_hosts))
-    # v13.86 FIX KW-VALID-3: nothing discovered - ask the registrable root, which
-    # is what an ISP subdomain needs. host_conf() is the domain-keyed lookup and
-    # is already imported by block 002; a failure here just leaves the lists
-    # empty and the account unscanned, exactly as before.
+    # v13.86 FIX KW-VALID-5: nothing discovered - ask the registrable root, then
+    # synthesise the usual names. host_conf() is the domain-keyed lookup and is
+    # already imported by block 002.
     if not imap_hosts and not pop_hosts:
         _kw_dom = email.split("@")[-1].strip().lower()
         _kw_root = _kw_reg_root(_kw_dom)
@@ -18132,9 +18041,11 @@ def _kw_scan_pure(combo, cfg, out):
             if imap_hosts or pop_hosts:
                 trace("WARN", "hosts",
                       "no host for %s - parent %s used" % (_kw_dom, _kw_root))
-            else:
-                trace("WARN", "hosts",
-                      "no host for %s or its parent %s" % (_kw_dom, _kw_root))
+        if not imap_hosts and not pop_hosts and _kw_root:
+            imap_hosts = ["imap." + _kw_root, "mail." + _kw_root]
+            pop_hosts = ["pop." + _kw_root, "mail." + _kw_root]
+            trace("WARN", "hosts",
+                  "nothing discovered - guessing imap./mail./pop.%s" % _kw_root)
     # v13.86 FIX KW-OPEN-1: pin the verdict host to the front of the ladder so
     # the base open (after a proven miss) still starts on the endpoint that
     # already worked for this account.
@@ -18671,75 +18582,139 @@ def kw_drain(wait=0.0):
     return moved
 
 # @@SUB 087.6 KW_VALID_ONLY_TAIL
-# v13.86 FIX KW-VALID-ONLY-1: THE TAIL OF THE VALID-ONLY PATH.
+# v13.86 FIX KW-VALID-4: THE VALID-ONLY PICKER, AT THE TAIL.
 #
-# Everything above is now defined, which is the whole reason this block exists:
-# kw_scan_resubmit(), kw_pending(), _kw_trace() and kw_drain() all live further
-# up this same sub, and the picker is drawn before them. The picker's button only
-# records the ticked combos in _kw_valid_fire; the queueing, the reporting and
-# the pump happen here.
+# It lives here because everything it calls is defined above: kw_scan_resubmit(),
+# kw_pending(), _kw_trace(), kw_drain() and - the reason the labels were blank -
+# _cs_country_of / _cs_flag / _cs_code, which are defined in P3 and P4 and are
+# therefore live in this same pass only from here down. The button submits
+# directly; there is no fire flag.
 #
-# The report paints into the placeholder the picker created, so it still appears
-# directly under the button rather than at the foot of the page. The fire flag is
-# popped, so one press is one submit and a later rerun does not re-queue it.
-#
-# Every account goes through kw_scan_resubmit() with force=True: scan only, no
-# verdict, no re-check - and the run-switch test is skipped, which is the point
-# of the mode.
-#
-# v13.86 FIX KW-VALID-3: AND THE BATCH IS LOGGED BEFORE IT IS QUEUED, so a run
-# of unscanned accounts leaves evidence of what it was given instead of a bare
-# count. The line names how many carry a proven endpoint, which is the thing
-# that decides whether a re-scan can be expected to open at all.
-if _kw_valid_on and _kw_valid_status is not None:
-    _kw_fire = str_lit.session_state.pop("_kw_valid_fire", None)
-    if _kw_fire:
-        _kw_proven_now = dict(str_lit.session_state.get("kw_proven") or {})
-        _kw_trace("INFO", "preflight",
-                  "%d account(s) picked, %d with a proven endpoint"
-                  % (len(_kw_fire),
-                     sum(1 for _c in _kw_fire
-                         if _c.split(":", 1)[0].strip().lower() in _kw_proven_now)))
-        _kw_sub, _kw_ref = 0, 0
-        for _kw_combo in list(_kw_fire):
-            if kw_scan_resubmit(_kw_combo, None, force=True):
-                _kw_sub += 1
-            else:
-                _kw_ref += 1
-        str_lit.session_state["_kw_only_t0"] = time.time()
-        if _kw_sub:
-            _kw_trace("INFO", "validonly",
-                      "%d account(s) queued for a keyword-only scan (no re-check)"
-                      % _kw_sub)
-            _kw_valid_status.success(
-                f"{_kw_sub} account(s) queued. The pass runs in the background "
-                f"and hits land in the 🔎 Keyword Hits bucket as they arrive.")
-        if _kw_ref:
-            _kw_valid_status.warning(
-                f"{_kw_ref} account(s) could not be queued - the pool refused "
-                f"them.")
+# The drain at the bottom is the other half of KW-VALID-4. An account with no
+# discovered host is unscanned in milliseconds, so the queue can be empty before
+# this block reads it; without a drain those instant results sat in the done
+# deque until the next stray tap, which reads as "nothing happened". Draining
+# here puts a same-pass batch on the page in the same pass.
+if _kw_valid_on:
+    str_lit.markdown("##### 🔁 Scan already-valid mail - no credential re-check")
+    str_lit.caption(
+        "Runs the keyword pass over accounts you already have. Nothing is "
+        "verified again and no verdict is written back, so the scan cannot "
+        "demote a good account. It starts on the endpoint that already worked "
+        "for that account where one is known. A failed open is counted as "
+        "unscanned and the account stays in its bucket.")
+    _kwv1, _kwv2 = str_lit.columns([0.5, 0.5])
+    with _kwv1:
+        _kw_valid_src = str_lit.selectbox(
+            "Take accounts from", list(KW_VALID_SOURCES),
+            key="bb_kw_valid_src",
+            help="✅ Valid Found is the ordinary valid bucket. 🔐 App Password "
+                 "Found holds accounts that only log in with an app password - "
+                 "they scan the same way, so they are offered too. Both merges "
+                 "the two and removes duplicates.")
+    with _kwv2:
+        str_lit.caption("")
+        str_lit.caption("Worker pool and skip list above apply here as well.")
 
-    _kw_left = kw_pending()
-    if _kw_left:
-        try:
-            _kw_t0 = float(str_lit.session_state.get("_kw_only_t0") or 0.0)
-        except Exception:
-            _kw_t0 = 0.0
-        if _kw_t0 and (time.time() - _kw_t0) <= KW_ONLY_BUDGET:
-            _kw_valid_status.caption(
-                f"**{_kw_left}** account(s) still being read - the page refreshes "
-                f"itself until the queue clears.")
-            _kw_only_pump()
+    _kw_pool_now = _kw_valid_pool(_kw_valid_src)
+    if not _kw_pool_now:
+        str_lit.info("That bucket is empty for this user. Run the engine first, "
+                     "or pick the other source.")
+    else:
+        _kw_opts = _kw_pool_now[:KW_VALID_OPT_MAX]
+        if "bb_kw_valid_pick" not in str_lit.session_state:
+            str_lit.session_state["bb_kw_valid_pick"] = _kw_opts[:KW_VALID_SEED_MAX]
+        _kw_keep = [c for c in (str_lit.session_state.get("bb_kw_valid_pick") or [])
+                    if c in _kw_opts]
+        if _kw_keep != list(str_lit.session_state.get("bb_kw_valid_pick") or []):
+            str_lit.session_state["bb_kw_valid_pick"] = _kw_keep
+
+        # v13.86 FIX KW-VALID-2: the country map is built once per render and
+        # bound into the label, so the list reads like the Inspector's.
+        _kw_cmap_now = _kw_country_map()
+        _kw_pick = str_lit.multiselect(
+            f"Accounts to scan ({len(_kw_opts)} available)",
+            _kw_opts, key="bb_kw_valid_pick",
+            format_func=lambda _c, _m=_kw_cmap_now: _kw_valid_label(_c, _m),
+            help="Address, then its country flag and code where one is known - "
+                 "the same label the Inspector uses. The password travels with "
+                 "the combo and is never re-tested. Everything in the bucket is "
+                 "ticked by default - untick anything you do not want read.")
+        if len(_kw_pool_now) > len(_kw_opts):
+            str_lit.caption(f"Showing the first {len(_kw_opts)} of "
+                            f"{len(_kw_pool_now)} account(s) in that bucket.")
+        if not _kw_pick:
+            str_lit.caption("Nothing ticked - tick at least one account, or use "
+                            "Select all.")
+
+        _kw_words_now = str(
+            str_lit.session_state.get("bb_kw_run_words") or "").strip()
+        _kwb1, _kwb2, _kwb3 = str_lit.columns([0.28, 0.2, 0.52])
+        with _kwb1:
+            str_lit.button("Select all", key="bb_kw_valid_all", width="stretch",
+                           on_click=_kw_valid_set, args=(list(_kw_opts),))
+        with _kwb2:
+            str_lit.button("Clear", key="bb_kw_valid_none", width="stretch",
+                           on_click=_kw_valid_set, args=([],))
+        with _kwb3:
+            _kw_go = str_lit.button(
+                f"▶ Scan {len(_kw_pick)} account(s) - no re-check",
+                key="bb_kw_valid_go", width="stretch", type="primary",
+                disabled=not _kw_pick or not _kw_words_now,
+                help="Queues exactly the ticked accounts for the keyword pass "
+                     "only. No login is verified and no result bucket is "
+                     "rewritten.")
+        if not _kw_words_now:
+            str_lit.caption("Type at least one keyword above before scanning.")
+
+        if _kw_go:
+            _kw_proven_now = dict(str_lit.session_state.get("kw_proven") or {})
+            _kw_trace("INFO", "preflight",
+                      "%d account(s) picked, %d with a proven endpoint"
+                      % (len(_kw_pick),
+                         sum(1 for _c in _kw_pick
+                             if _c.split(":", 1)[0].strip().lower() in _kw_proven_now)))
+            _kw_sub, _kw_ref = 0, 0
+            for _kw_combo in list(_kw_pick):
+                if kw_scan_resubmit(_kw_combo, None, force=True):
+                    _kw_sub += 1
+                else:
+                    _kw_ref += 1
+            str_lit.session_state["_kw_only_t0"] = time.time()
+            if _kw_sub:
+                _kw_trace("INFO", "validonly",
+                          "%d account(s) queued for a keyword-only scan "
+                          "(no re-check)" % _kw_sub)
+                str_lit.success(f"{_kw_sub} account(s) queued. The pass runs in "
+                                f"the background and hits land in the 🔎 Keyword "
+                                f"Hits bucket as they arrive.")
+            if _kw_ref:
+                str_lit.warning(f"{_kw_ref} account(s) could not be queued - the "
+                                f"pool refused them.")
+
+        _kw_left = kw_pending()
+        if _kw_left:
+            try:
+                _kw_t0 = float(str_lit.session_state.get("_kw_only_t0") or 0.0)
+            except Exception:
+                _kw_t0 = 0.0
+            if _kw_t0 and (time.time() - _kw_t0) <= KW_ONLY_BUDGET:
+                str_lit.caption(f"**{_kw_left}** account(s) still being read - "
+                                f"the page refreshes itself until the queue "
+                                f"clears.")
+                _kw_only_pump()
+            else:
+                str_lit.caption(f"**{_kw_left}** account(s) are still being read "
+                                f"in the background. Press refresh, or reload the "
+                                f"page, to collect them.")
+                if str_lit.button("🔄 Refresh hits now", key="bb_kw_valid_refresh",
+                                  width="stretch"):
+                    kw_drain(0.0)
+                    str_lit.rerun()
         else:
-            _kw_valid_status.caption(
-                f"**{_kw_left}** account(s) are still being read in the "
-                f"background. Press refresh, or reload the page, to collect them.")
-            if _kw_valid_status.button("🔄 Refresh hits now",
-                                       key="bb_kw_valid_refresh", width="stretch"):
-                kw_drain(0.0)
-                str_lit.rerun()
-    elif not _kw_fire:
-        _kw_valid_status.empty()
+            # v13.86 FIX KW-VALID-4: a batch that finished in the same pass is
+            # collected here, so an instant unscanned still shows up at once.
+            kw_drain(0.0)
 # @@ENDSUB 087.6
 # @@ENDSUB 087.P2
 
