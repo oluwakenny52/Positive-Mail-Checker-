@@ -7427,7 +7427,11 @@ def _raw_http_connect(host, port, info, timeout):
         if code in (402, 429, 503):
             raise ProxyPlanError(f"provider refusing service (raw CONNECT {code}): {line[:140]}")
         if code == 403:
-            raise ProxyPortBlocked(f"proxy refused the destination (raw CONNECT 403): {line}")
+            # FIX PORT-2: the proxy answered, so ITS credential is proven. The
+            # tunnel never opened, so no mail credential was ever sent.
+            raise ProxyPortBlocked(
+                f"proxy refused the destination port (raw CONNECT 403 - proxy "
+                f"credential proven, mail credential NOT tested): {line}")
         raise ProxyTransportError(
             f"proxy answered {code or 'nothing'} to CONNECT: {line[:140]}")
     except (ProxyAuthError, ProxyPlanError, ProxyPortBlocked, ProxyTransportError):
@@ -7504,9 +7508,10 @@ def proxy_connect(host, port, proxy_str, timeout=None, remote_dns=True):
                 auth_schemes.add(ptype)
             elif _is_proxy_port_block(str(proxy_ex)):
                 # 403: the provider refuses this DESTINATION PORT by policy. The
-                # credential is proven good and the node is alive, so this is its
-                # own exception - rotating the proxy would burn a node for
-                # something no other node can fix either.
+                # PROXY credential is proven good and the node is alive; no mail
+                # credential has been sent yet, so this is its own exception -
+                # rotating the proxy would burn a node for something no other
+                # node can fix either.
                 port_blocked = True
 
     if plan_blocked:
@@ -7516,9 +7521,12 @@ def proxy_connect(host, port, proxy_str, timeout=None, remote_dns=True):
         raise ProxyAuthError(f"Proxy authentication required for {host}:{port}: {last_err}")
 
     if port_blocked:
+        # FIX PORT-2: "credential accepted" alone read as the MAILBOX password.
+        # The 403 proves the proxy's own credential and nothing else - the
+        # CONNECT was refused, so the mail server was never reached.
         raise ProxyPortBlocked(
-            f"proxy refused destination port {port} for {host} (403 - blocked port, "
-            f"credential accepted): {last_err}")
+            f"proxy refused destination port {port} for {host} (403 - blocked port; "
+            f"proxy credential proven, mail credential NOT tested): {last_err}")
 
     raise ProxyTransportError(f"Proxy tunnel transport failure for {host}:{port}: {last_err}")
 # @@END 060 PROXY_CONNECT
@@ -21846,6 +21854,18 @@ def read_mailbox_messages(email, password, server, proxy_str=None, limit=10, pag
 # The runner does not always arrive through check_account_sync(), and a gate on
 # only one path is a gate that can be walked around. Both entry points call
 # _dead_domain_gate() now, so no caller reaches the ladder with a dead domain.
+#
+# v13.86 FIX DEAD-DOMAIN-5: THE FINGERPRINT WAS ORDER-DEPENDENT AND KEPT
+# ANNIHILATING ITS OWN MARKS.
+# It took pool[0] and pool[-1]. The gate is reached on both entry points and the
+# trip passes the pool, so the comparison does happen - but the pool is not
+# handed over in a stable order: it is latency-sorted, re-sampled and rotated
+# between accounts. A different order meant a different "first" and "last", the
+# table was judged stale and emptied on the very next account, and the mark was
+# written and thrown away in the same breath. The ends are taken from a SORTED
+# list now: ordering no longer matters, while an added or removed node still
+# moves the count and one of the ends, so a genuine pool change still re-opens
+# the question exactly as FIX DEAD-DOMAIN-2 intends.
 # ==========================================================================
 _DEAD_DOMAIN_TTL = 1800.0
 _DEAD_DOMAIN_MAX = 400
@@ -21857,11 +21877,16 @@ _PLAIN_TAIL_HOSTS = 1
 
 
 def _dead_domain_sig(pool):
-    """(count, first, last) for a pool - cheap enough to take per account."""
+    """(count, lowest, highest) for a pool - ORDER-INSENSITIVE.
+
+    FIX DEAD-DOMAIN-5: the two ends come from a sorted list, so a pool handed
+    over in a different order keeps the same signature and its marks survive.
+    """
     if pool is None:
         return None
     try:
-        return "%d|%s|%s" % (len(pool), str(pool[0])[:40], str(pool[-1])[:40])
+        _s = sorted(str(x) for x in pool)
+        return "%d|%s|%s" % (len(_s), _s[0][:40], _s[-1][:40])
     except Exception:
         return ""
 
@@ -21953,8 +21978,8 @@ def _dead_domain_gate(domain, pool, trace_logs):
     trace_logs.append(
         f"Dead-domain cache: '{domain}' already failed at the transport level "
         f"{int(_dead_age)}s ago on this run and this pool - failing fast instead of "
-        f"paying the proxy ladder again. Same detail as the first account; the "
-        f"passwords are UNTESTED, not wrong.")
+        f"paying the proxy ladder again. A transport fact about the domain, so the "
+        f"passwords here are UNTESTED, not wrong.")
     return (None, FAILED,
             f"dead domain (cached this run {int(_dead_age)}s ago): no host on this "
             f"domain answered on the proxy OR the direct egress, so the password is "
@@ -22776,6 +22801,15 @@ def _check_account_core(email, password, conf, domain, proxy_pool, thread_state,
                                       f"timed out twice on this pass, remaining rungs dropped.")
                     continue
 
+                # FIX EGRESS-1: the DIRECT egress gets ONE longer opening rung.
+                # A box that answers nothing answers nothing on the short budget
+                # too, and that rung is the only thing that can tell a dead egress
+                # from a slow one - so it gets 1.5x the configured timeout, still
+                # clamped by what is left of the window.
+                _rung_to = per_to
+                if px_used is None and rung_idx == 0:
+                    _rung_to = max(per_to, min(configured_to * 1.5, max(2.5, left)))
+
                 tried_hosts.add(server)
 
                 if px_used and proxy_mode != "off" and proxy_is_quarantined(px_used):
@@ -22798,7 +22832,7 @@ def _check_account_core(email, password, conf, domain, proxy_pool, thread_state,
                     _rem = deadline_ts - time.time()
                     if _rem <= 1.0:
                         break
-                    attempt_to = max(2.5, min(per_to, _rem))
+                    attempt_to = max(2.5, min(_rung_to, _rem))
                     attempt_to_ref[0] = attempt_to
 
                     trace_logs.append(f"{px_tag(px_used)} Attempting {proto} "
@@ -22887,8 +22921,8 @@ def _check_account_core(email, password, conf, domain, proxy_pool, thread_state,
 
                         except ProxyPortBlocked as pblk:
                             # FIX 407-SCOPE: 403 means the provider refuses this
-                            # DESTINATION PORT by policy. The credential is proven
-                            # and the node is alive, so the node is credited a
+                            # DESTINATION PORT by policy. The node is alive and its
+                            # own credential is proven, so the node is credited a
                             # success and the ladder advances WITHOUT rotating -
                             # another node cannot fix a blocked port either.
                             #
@@ -22899,6 +22933,12 @@ def _check_account_core(email, password, conf, domain, proxy_pool, thread_state,
                             # at all. saw_server is now left alone; saw_port_block is
                             # its own flag, and had_net / net_failed_hosts are set so
                             # block 103's direct_reason sees a reason to run DIRECT
+                            #
+                            # FIX PORT-2: THE LINE CLAIMED A CREDENTIAL WAS ACCEPTED.
+                            # It is the PROXY credential, and no mail credential was
+                            # ever sent - the CONNECT was refused before the tunnel
+                            # existed. Both facts are now named, because "credential
+                            # accepted" beside a 403 read as the mailbox password.
                             err_text = str(pblk)
                             flags["saw_nonproxy"] = True
                             flags["saw_port_block"] = True
@@ -22909,7 +22949,8 @@ def _check_account_core(email, password, conf, domain, proxy_pool, thread_state,
                             trace_logs.append(
                                 f"{px_tag(px_used)} -> PORT BLOCKED {proto} {server}:{port}: "
                                 f"{err_text[:160]} [provider refuses this destination port - "
-                                f"advancing, node credited"
+                                f"advancing, node credited; proxy credential proven, mail "
+                                f"credential NOT tested"
                                 + (", permanently blocked on the plan" if _perm else "")
                                 + "]")
                             server_level_fail = True
@@ -23406,8 +23447,83 @@ def _check_account_core(email, password, conf, domain, proxy_pool, thread_state,
                        or flags["saw_407"])
         allow_direct = bool(direct_gate)
 
+        # ---- v13.86 FIX EGRESS-1: A DEAD DIRECT EGRESS STOPS BEING DIALED ----
+        # The direct egress (a GCP box in Oregon) answered NOTHING across all 20
+        # accounts: every direct attempt on every row was a timeout or a refusal,
+        # and each one cost 200-400s of the window. Nothing was learned between
+        # row 3 and row 19 - the egress was the constant - yet every account paid
+        # it again, and the proxy phase was starved of the time.
+        #
+        # Health is per EGRESS IP, per scope, so two users never share a verdict
+        # and a box that comes back gets a fresh look. The streak counts FAILED
+        # TRANSPORT OUTCOMES, not attempts: one count per account that produced no
+        # answer on direct at all, taken from the phase result rather than from
+        # inside the handlers, so a pass that was merely cut by the window does not
+        # count against the egress. A single success clears it.
+        #
+        # The skip is for the DIRECT phase only. ran_direct stays False while the
+        # egress is parked, so the proxy-only tails that key off it keep working,
+        # and direct_first mode falls through to the proxy as it would anyway.
+        _DIRECT_FAIL_LIMIT = 3
+        _DIRECT_DEAD_TTL = 900.0
+
+        def _direct_health():
+            """THIS scope's direct-egress record, pruned like the other tables."""
+            try:
+                who = _gate_scope()
+            except Exception:
+                who = "anon"
+            tbl = STATE.setdefault("direct_health", {})
+            rec = tbl.get(who)
+            if not isinstance(rec, dict):
+                rec = {}
+                tbl[who] = rec
+            if len(tbl) > 32:
+                for _k in [k for k in list(tbl) if k != who][:len(tbl) - 32]:
+                    tbl.pop(_k, None)
+            return rec
+
+        def _direct_note(ok, ip=""):
+            """Count one account's direct outcome against this egress."""
+            rec = _direct_health()
+            ip = ip or (direct_geo().get("ip") or "")
+            if not ip:
+                return rec
+            if rec.get("ip") != ip:
+                rec.clear()
+                rec["ip"] = ip
+            if ok:
+                rec["ok"] = int(rec.get("ok") or 0) + 1
+                rec["fail"] = 0
+                rec.pop("dead_until", None)
+            else:
+                rec["fail"] = int(rec.get("fail") or 0) + 1
+                if rec["fail"] >= _DIRECT_FAIL_LIMIT and not int(rec.get("ok") or 0):
+                    rec["dead_until"] = time.time() + _DIRECT_DEAD_TTL
+            return rec
+
+        def _direct_dead(ip=""):
+            """(True, record) while this egress is parked, else (False, record)."""
+            rec = _direct_health()
+            ip = ip or (direct_geo().get("ip") or "")
+            if not ip or rec.get("ip") != ip:
+                return False, rec
+            if float(rec.get("dead_until") or 0) > time.time():
+                return True, rec
+            return False, rec
+
         def _run_direct(primary_dl, hard_dl):
             nonlocal retryable
+            dgeo = direct_geo()
+            _dead, _rec = _direct_dead(dgeo.get("ip") or "")
+            if _dead:
+                _left = max(0, int(float(_rec.get("dead_until") or 0) - time.time()))
+                trace_logs.append(
+                    f"DIRECT phase skipped: egress {_rec.get('ip')} has produced no answer on "
+                    f"{_rec.get('fail')} account(s) this run with 0 successes - parked for "
+                    f"another {_left}s so the window goes to the proxy side instead of a dead "
+                    f"box. A success anywhere unparks it.")
+                return None
             # v13.73: RECORD THAT DIRECT RAN. The three proxy-hop tails in block
             # 104 outrank retryable / saw_server, so without this a 407 or 402 in
             # the proxy phase buried a real direct failure and a valid account was
@@ -23416,18 +23532,24 @@ def _check_account_core(email, password, conf, domain, proxy_pool, thread_state,
             flags["ran_direct"] = True
             dp = [r for r in primary_plan if fast_fail_dns_check(r[1])] or primary_plan
             df = [r for r in fallback_plan if fast_fail_dns_check(r[1])]
-            dgeo = direct_geo()
             trace_logs.append(f"direct | {dgeo['ip']} | {dgeo['region']} | "
                               f"{dgeo['country']} | {dgeo['vpn']}")
             trace_logs.append(f"DIRECT sweep over {len(dp)} locally-resolving host(s).")
+            _any_net = False
             res, _nf, ret = run_phase(None, dp, primary_dl, "direct")
             retryable = retryable or ret
+            _any_net = _any_net or _nf
             if res:
+                _direct_note(True, dgeo.get("ip") or "")
                 return res
             if (hard_dl - time.time()) > 4.0:
                 res, _nf2, _r = run_phase(None, df, hard_dl, "direct/legacy")
+                _any_net = _any_net or _nf2
                 if res:
+                    _direct_note(True, dgeo.get("ip") or "")
                     return res
+            if _any_net:
+                _direct_note(False, dgeo.get("ip") or "")
             return None
 
         def _run_proxy(primary_dl, hard_dl):
