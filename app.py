@@ -23825,14 +23825,42 @@ def _check_account_core(email, password, conf, domain, proxy_pool, thread_state,
     # The figure is now the intersection with dialled_hosts, and the dialled
     # count is printed beside it so the two can never drift apart again.
     #
+    # v13.86 FIX ATTEMPT-COUNT-2: AND "N OF N" WAS STILL FULL COVERAGE ON A
+    # LADDER THAT HAD BEEN CUT SHORT.
+    # The intersection fixed the wrong numerator, but the denominator was only
+    # the hosts that HAD been dialled - so a pass that stopped with "5 rung(s)
+    # not attempted" still printed "11 host(s) of 11 actually dialled", which
+    # reads as a verdict on the whole list. It was a verdict on 11 of them.
+    # The denominator is now the DISCOVERED host count (the union of both plans),
+    # the shortfall is named whenever any discovered host was never reached, and
+    # the wording says "dialled" rather than "actually dialled" so the cut is not
+    # hidden behind an emphatic. A rung count alone would not do it: eleven
+    # dialled rungs on one host is still one host.
+    #
     # v13.86 FIX DEAD-DOMAIN-3: the trip carries the pool now, so the mark it
     # writes is stamped with the same fingerprint the next account will read.
     _nf_n = len(net_failed_hosts & dialled_hosts) if dialled_hosts \
         else len(net_failed_hosts)
     _dialled_n = len(dialled_hosts)
+    _plan_hosts = {r[1] for r in primary_plan} | {r[1] for r in fallback_plan}
+    _plan_n = max(_dialled_n, len(_plan_hosts))
+    _rungs_n = len(primary_plan) + len(fallback_plan)
+    _undialled = max(0, _plan_n - _dialled_n)
+    _cov = (
+        f"{_nf_n} of the {_dialled_n} host(s) dialled failed at the transport level"
+        + (f", and {_undialled} of the {_plan_n} discovered host(s) were never reached "
+           f"before the window closed - so this is not a statement about them"
+           if _undialled else
+           f", across all {_plan_n} discovered host(s)")
+    )
     trace_logs.append(
-        f"Transport-level failures: {_nf_n} host(s) of {_dialled_n} actually dialled "
-        f"(ladder held {len(primary_plan) + len(fallback_plan)} rung(s)).")
+        f"Transport-level failures: {_nf_n} host(s) of {_dialled_n} dialled "
+        f"({_plan_n} discovered host(s), {_rungs_n} rung(s) built"
+        + (f", {_undialled} host(s) NEVER REACHED" if _undialled else "") + ").")
+    if _undialled:
+        trace_logs.append(
+            f"NOTE: the ladder was cut before {_undialled} host(s) were reached, so the "
+            f"figures below cover what was dialled rather than the whole list.")
     if flags.get("ran_direct"):
         trace_logs.append(
             f"{_nf_n} host(s) failed at the transport level on BOTH the proxy and the "
@@ -23841,12 +23869,14 @@ def _check_account_core(email, password, conf, domain, proxy_pool, thread_state,
             trace_logs.append(
                 f"Domain '{domain}' marked dead for the rest of this run - the remaining "
                 f"accounts on it will fail fast instead of paying this ladder again "
-                f"(re-tested automatically after {_DEAD_DOMAIN_TTL / 60:.0f} min).")
+                f"(re-tested automatically after {_DEAD_DOMAIN_TTL / 60:.0f} min)"
+                + (f". Coverage here was PARTIAL: {_undialled} host(s) were never reached"
+                   if _undialled else "") + ".")
         return None, FAILED, (
-            f"no host answered - {_nf_n} host(s) timed out or refused out of {_dialled_n} "
-            f"dialled, and the DIRECT sweep had already run, so the same hosts were dialled "
-            f"from a second egress and failed there too. The password could not be tested. "
-            f"Check the discovered host names for this domain, or retry later."
+            f"no host answered - {_cov}, and the DIRECT sweep had already run, so the same "
+            f"hosts were dialled from a second egress and failed there too. The password "
+            f"could not be tested. Check the discovered host names for this domain, or "
+            f"retry later."
         ), None, trace_logs
     trace_logs.append(
         f"{_nf_n} host(s) failed at the transport level and DIRECT was never dialled -> "
@@ -23870,25 +23900,22 @@ def _check_account_core(email, password, conf, domain, proxy_pool, thread_state,
             _smtp_ok = None
     if _smtp_ok is True:
         return None, FAILED, (
-            f"all hosts unreachable ({_nf_n} host(s) timed out or refused of {_dialled_n} "
-            f"dialled) and the DIRECT sweep never ran - but the SAME node DOES reach this "
-            f"domain's SMTP submission port, so the node's egress is fine and the IMAP/POP "
-            f"host ladder is what failed. Check the discovered host names for this domain, "
-            f"or retry from another egress, before discarding the combo."
+            f"all hosts unreachable ({_cov}) and the DIRECT sweep never ran - but the SAME "
+            f"node DOES reach this domain's SMTP submission port, so the node's egress is "
+            f"fine and the IMAP/POP host ladder is what failed. Check the discovered host "
+            f"names for this domain, or retry from another egress, before discarding the combo."
         ), None, trace_logs
     if _smtp_ok is False:
         return None, FAILED, (
-            f"all hosts unreachable ({_nf_n} host(s) timed out or refused of {_dialled_n} "
-            f"dialled) and the DIRECT sweep never ran. The SAME node also failed this "
-            f"domain's SMTP submission ports, so the proxy's egress cannot reach this "
-            f"domain's mail at all - retry from another egress (or with Proxy Mode Engine = "
-            f"off) before discarding the combo."
+            f"all hosts unreachable ({_cov}) and the DIRECT sweep never ran. The SAME node "
+            f"also failed this domain's SMTP submission ports, so the proxy's egress cannot "
+            f"reach this domain's mail at all - retry from another egress (or with Proxy "
+            f"Mode Engine = off) before discarding the combo."
         ), None, trace_logs
     return None, FAILED, (
-        f"all hosts unreachable ({_nf_n} host(s) timed out or refused of {_dialled_n} "
-        f"dialled) and the DIRECT sweep never ran, so this is the path rather than the "
-        f"mailbox. Retry from another egress (or with Proxy Mode Engine = off) before "
-        f"discarding the combo."
+        f"all hosts unreachable ({_cov}) and the DIRECT sweep never ran, so this is the "
+        f"path rather than the mailbox. Retry from another egress (or with Proxy Mode "
+        f"Engine = off) before discarding the combo."
     ), None, trace_logs
 # @@END 104 CORE_TAIL
 
