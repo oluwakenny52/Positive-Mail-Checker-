@@ -560,6 +560,19 @@ def _selftest():
                        RungResult(t, Rung(1, "a"), status=CONNECTION_FAILED)])
     add("verdict_most_decisive", v3["status"] == CONNECTION_FAILED)
 
+    # FIX FOREIGN-1: a foreign host's rejection answers WRONG now, and a local
+    # rejection still outranks it. Both results were dialled by definition.
+    _t2 = Target(domain="example.com", local="bob")
+    v4 = pick_verdict([
+        RungResult(_t2, Rung(0, "imap.elsewhere.net"), status=WRONG_PASSWORD),
+        RungResult(_t2, Rung(1, "mail.example.com"), status=CONNECTION_FAILED)])
+    add("foreign_wrong_counts", v4["status"] == WRONG_PASSWORD)
+    add("foreign_wrong_listed", v4["foreign_wrong_hosts"] == ["imap.elsewhere.net"])
+    add("local_outranks_foreign", pick_verdict([
+        RungResult(_t2, Rung(0, "imap.elsewhere.net"), status=WRONG_PASSWORD),
+        RungResult(_t2, Rung(1, "mail.example.com"), status=WRONG),
+    ])["status"] == WRONG)
+
     st = EngineState()
     st.total = 1
     st.bump()
