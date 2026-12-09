@@ -16438,6 +16438,24 @@ def _kw_only_pump():
     if _elapsed > KW_ONLY_BUDGET:
         kw_drain(0.0)
         return
+    # v13.86 FIX KW-RACE-2: A RERUN HERE ABORTS THE PASS AT 087, AND THE NAMES
+    # THE WORKERS ARE WAITING FOR ARE DEFINED BELOW IT.
+    #
+    # _kw_scan_pure() needs get_servers, host_conf, the two openers and the
+    # proven/endpoint helpers. Those live in blocks 093 and 105 - under this
+    # point - so while a pass dies here they are never bound. The pump used to
+    # rerun unconditionally, so every pass died here, and the gate in the worker
+    # burned its whole six seconds and gave up: that is the 14:38, 14:39 and
+    # 14:40 pattern, six seconds each, and it cannot be cured by waiting longer.
+    #
+    # So while any of them is missing this pass is NOT rerun. It runs on to the
+    # end of the file, binds all six, and 087.8 below - which sits under 105 -
+    # picks the queue back up from there. Once they exist the guard never fires
+    # again for the life of the process and the pump drives exactly as before.
+    if not all(n in globals() for n in (
+            "get_servers", "host_conf", "_kw_imap_open_proven",
+            "_kw_pop_open_proven", "_kw_proven_get", "_kw_endpoint_get")):
+        return
     kw_drain(min(KW_ONLY_DRAIN, max(1.0, KW_ONLY_BUDGET - _elapsed)))
     if kw_pending() > 0:
         str_lit.rerun()
@@ -26782,6 +26800,30 @@ _kw_imap_try = _kw_imap_try_armed
 _kw_pop_try = _kw_pop_try_armed
 # @@ENDSUB 087.7
 
+# @@SUB 087.8 KW_ONLY_HANDOVER
+# v13.86 FIX KW-RACE-2: THE OTHER HALF. THE PUMP NOW GIVES UP ITS PASS ONCE.
+#
+# 087.6 sits above blocks 093 and 105, so a pass that reruns from there never
+# defines the six names the scan needs and the gate in _kw_scan_pure expires
+# every time. _kw_only_pump() now returns instead of rerunning while any of them
+# is missing, and this sub is the handover: it lives under 105, so by the time
+# it runs the openers and get_servers exist and the pass has already bound them.
+#
+# It only does anything while a valid-only batch is armed and still queued. The
+# pass it launches gets past the pump guard, so from here on the pump drives the
+# batch normally and this sub is never reached again - every later pass is cut
+# short at 087.6 exactly as it always was.
+#
+# Bounded by the same KW_ONLY_BUDGET the pump uses, so a wedged host still ends
+# at the manual refresh instead of spinning the browser.
+if kw_pending() > 0:
+    try:
+        _kw_hand_t0 = float(str_lit.session_state.get("_kw_only_t0") or 0.0)
+    except Exception:
+        _kw_hand_t0 = 0.0
+    if _kw_hand_t0 and (time.time() - _kw_hand_t0) <= KW_ONLY_BUDGET:
+        str_lit.rerun()
+# @@ENDSUB 087.8
 
 def _kw_rescan_unscanned():
     """Re-queue every unscanned account for the SCAN only. Script thread.
