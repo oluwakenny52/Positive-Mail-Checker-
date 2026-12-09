@@ -18348,23 +18348,29 @@ def _kw_scan_pure(combo, cfg, out):
             pop_hosts = ["pop." + _kw_root, "mail." + _kw_root]
             trace("WARN", "hosts",
                   "nothing published - guessing imap./mail./pop.%s" % _kw_root)
-    # v13.86 FIX KW-OPEN-1: pin the verdict host to the front of the ladder so
-    # the base open (after a proven miss) still starts on the endpoint that
-    # already worked for this account.
+        # v13.86 FIX KW-OPEN-1 / KW-PROVEN-PATH-1: pin the verdict host and honour
+    # the protocol the checker actually won on. If proven is POP, open POP
+    # first - do not burn the open budget on dead IMAP the way Netzero did.
+    _pe = None
     try:
-        _pe = None
         if isinstance(proven, dict):
             _pe = proven.get(str(email or "").strip().lower())
         if not isinstance(_pe, dict):
             _pe = _kw_proven_get(email)
         if isinstance(_pe, dict) and _pe.get("host"):
             _ph = str(_pe["host"])
-            if str(_pe.get("proto") or "imap") == "pop":
+            _pproto = str(_pe.get("proto") or "imap").lower()
+            _pport = int(_pe.get("port") or 0)
+            _pmode = str(_pe.get("mode") or "")
+            if _pproto == "pop":
                 pop_hosts = [_ph] + [h for h in pop_hosts if h != _ph]
             else:
                 imap_hosts = [_ph] + [h for h in imap_hosts if h != _ph]
+            trace("INFO", "proven",
+                  "checker path %s:%s %s/%s - open this protocol first"
+                  % (_ph, _pport or "?", _pproto, _pmode or "-"))
     except Exception:
-        pass
+        _pe = None
     trace("INFO", "hosts", "IMAP %s | POP3 %s"
           % (",".join(imap_hosts[:6]) or "-", ",".join(pop_hosts[:4]) or "-"))
 
@@ -18387,25 +18393,48 @@ def _kw_scan_pure(combo, cfg, out):
     mail = None
     folders = [KW_FOLDER_INBOX]
     proto = "imap"
+    note = ""
+    _prefer_pop = bool(
+        isinstance(_pe, dict)
+        and str(_pe.get("proto") or "").lower() == "pop"
+        and pop_hosts
+    )
     try:
-        if imap_hosts:
-            mail, note = _kw_imap_open(email, password, imap_hosts, proxies,
-                                       trace, ins, proven)
-        else:
-            note = "no IMAP host discovered"
-            trace("WARN", "imap", note)
-        if mail is None:
-            trace("INFO", "fallback", "IMAP unavailable (%s) -> trying POP3" % note)
-            if pop_hosts:
-                mail, note = _kw_pop_open(email, password, pop_hosts, proxies,
-                                          trace, ins, proven)
+        if _prefer_pop:
+            # Same path the checker used for this account.
+            trace("INFO", "path", "proven POP - opening POP before IMAP")
+            mail, note = _kw_pop_open(email, password, pop_hosts, proxies,
+                                      trace, ins, proven)
+            if mail is not None:
                 proto = "pop"
             else:
-                trace("WARN", "pop", "no POP3 host discovered either")
+                trace("INFO", "fallback",
+                      "proven POP failed (%s) -> trying IMAP" % note)
+                if imap_hosts:
+                    mail, note = _kw_imap_open(
+                        email, password, imap_hosts, proxies, trace, ins, proven)
+                    proto = "imap"
+        else:
+            if imap_hosts:
+                mail, note = _kw_imap_open(
+                    email, password, imap_hosts, proxies, trace, ins, proven)
+            else:
+                note = "no IMAP host discovered"
+                trace("WARN", "imap", note)
+            if mail is None:
+                trace("INFO", "fallback",
+                      "IMAP unavailable (%s) -> trying POP3" % note)
+                if pop_hosts:
+                    mail, note = _kw_pop_open(
+                        email, password, pop_hosts, proxies, trace, ins, proven)
+                    proto = "pop"
+                else:
+                    trace("WARN", "pop", "no POP3 host discovered either")
         if mail is None:
-            # v13.86 FIX KW-UNSCANNED-1: THE ARM THAT USED TO SAY NOTHING.
-            trace("ERR", "connect", "%s could not be opened over IMAP or POP3" % email)
-            trace("WARN", "unscanned", "nothing was read - this is NOT a zero hit")
+            trace("ERR", "connect",
+                  "%s could not be opened over IMAP or POP3" % email)
+            trace("WARN", "unscanned",
+                  "nothing was read - this is NOT a zero hit")
             out["state"] = KW_STATE_UNSCANNED
             return
 
@@ -18558,8 +18587,14 @@ def _kw_scan_cfg():
     return {
         "words": str_lit.session_state.get("bb_kw_run_words") or "",
         "mode": str_lit.session_state.get("bb_kw_run_folder") or KW_SCOPE_INBOX,
-        "fields": [str(f).lower() for f in
-                   (str_lit.session_state.get("bb_kw_run_fields")
+                "fields": (
+            [str(f).lower() for f in
+             (str_lit.session_state.get("bb_kw_run_fields")
+              or list(KW_FIELD_LABELS))
+             if str(f) in KW_FIELD_LABELS
+             or str(f).lower() in ("subject", "from", "to", "body")]
+            or ["subject", "from", "to", "body"]
+        ),
                     or list(KW_FIELD_LABELS))],
         "scan": scan,
         "body_scan": max(10, min(scan, KW_BODY_SCAN_CAP)),
