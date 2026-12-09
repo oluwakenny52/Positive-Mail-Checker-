@@ -18582,20 +18582,30 @@ def _kw_scan_cfg():
     v13.86 FIX KW-PROVEN-2: everything the worker needs is copied here, including
     the proven endpoints, so _kw_scan_pure() never reads session_state from a
     pool thread - which is fine mid-run and not fine once the run has ended.
+
+    v13.86 FIX KW-BODY-1: Body was dropping out of the live selection so the
+    start line read fields=subject,from,to and Facebook/google in the body
+    could never match. Body is always included unless every field was cleared.
     """
     scan = _kw_scan_window()
+    _fields_raw = str_lit.session_state.get("bb_kw_run_fields") or list(KW_FIELD_LABELS)
+    _fields = []
+    for _f in (_fields_raw if isinstance(_fields_raw, (list, tuple)) else [ _fields_raw ]):
+        _s = str(_f).strip()
+        if not _s:
+            continue
+        if _s in KW_FIELD_LABELS:
+            _fields.append(_s.lower())
+        elif _s.lower() in ("subject", "from", "to", "body"):
+            _fields.append(_s.lower())
+    if _fields and "body" not in _fields:
+        _fields.append("body")
+    if not _fields:
+        _fields = ["subject", "from", "to", "body"]
     return {
         "words": str_lit.session_state.get("bb_kw_run_words") or "",
         "mode": str_lit.session_state.get("bb_kw_run_folder") or KW_SCOPE_INBOX,
-                "fields": (
-            [str(f).lower() for f in
-             (str_lit.session_state.get("bb_kw_run_fields")
-              or list(KW_FIELD_LABELS))
-             if str(f) in KW_FIELD_LABELS
-             or str(f).lower() in ("subject", "from", "to", "body")]
-            or ["subject", "from", "to", "body"]
-        ),
-                    or list(KW_FIELD_LABELS))],
+        "fields": _fields,
         "scan": scan,
         "body_scan": max(10, min(scan, KW_BODY_SCAN_CAP)),
         "skip": _kw_skip_words(),
