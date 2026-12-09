@@ -18692,7 +18692,9 @@ def _kw_apply(item):
     # v13.86 FIX KW-PROBE-1: the streamed copy is already on the page, so only
     # the lines past that count are appended here - no line is shown twice.
     _kw_sent_n = int(item.get("sent") or 0)
-    _kw_append_trace(lines[_kw_sent_n:] if _kw_sent_n < len(lines) else [])
+    _kw_append_fn = globals().get("_kw_append_trace")
+    if callable(_kw_append_fn):
+        _kw_append_fn(lines[_kw_sent_n:] if _kw_sent_n < len(lines) else [])
     _kw_note_outcome(item)
     if entry is not None and lines:
         try:
@@ -18782,7 +18784,11 @@ def kw_drain(wait=0.0):
     """
     scope = _kw_scope()
     deadline = time.time() + float(wait or 0)
-    moved = _kw_live_flush(scope)
+    # v13.86 FIX KW-PROBE-2: P7 DEFINES THE LIVE STREAM AND THIS FUNCTION IS
+    # CALLED AT 087.6, BEFORE P7 HAS RUN. The helpers are resolved late so the
+    # order of the sub in the file stops mattering.
+    _kw_flush_fn = globals().get("_kw_live_flush")
+    moved = _kw_flush_fn(scope) if callable(_kw_flush_fn) else 0
     while True:
         with _kw_lock:
             _d = _kw_done.get(scope)
