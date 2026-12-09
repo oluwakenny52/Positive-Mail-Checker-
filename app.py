@@ -15709,6 +15709,79 @@ def resolve_global_domain(domain: str, rdap_country: Optional[str] = None,
 # v13.93: search provider fallbacks, domain-alias evidence, cache fingerprinting and override refresh fixes.
 # @@ENDSUB 087.P1
 
+# @@SUB 087.P1B KW_VALID_STATE
+# v13.86 FIX KW-VALID-8: THE VALID-ONLY SWITCH AND THE PICKED ACCOUNTS DID NOT
+# SURVIVE A RELOAD.
+#
+# All three keys are popped by the owner gate above, and nothing re-seeded them -
+# so a browser refresh came back with the switch off, the source reset and the
+# picker re-ticked to the whole bucket, losing the account you had chosen. They
+# are ordinary per-user state like the skip list and the worker count, so they
+# get the same treatment: their own file under user_file(), written on every
+# change, re-read on load, and popped on an owner change so nothing crosses over.
+#
+# The file is read at the widget, not seeded into the session first, because the
+# switch is created above this sub and assigning a keyed widget's key after it
+# exists raises. `value=` and `index=` are only consulted when the key is absent,
+# which is exactly the reload case.
+KW_VALID_STATE_NAME = "kw_valid_state.json"
+
+def _kw_valid_state_path():
+    try:
+        return user_file(KW_VALID_STATE_NAME)
+    except Exception:
+        return KW_VALID_STATE_NAME
+
+def _kw_valid_state_load():
+    """This user's switch, source and picks. Never raises, always a dict."""
+    out = {}
+    try:
+        _p = _kw_valid_state_path()
+        if not os.path.exists(_p):
+            return out
+        with open(_p, encoding="utf-8") as _fh:
+            _data = json.load(_fh)
+        if isinstance(_data, dict):
+            out["on"] = bool(_data.get("on"))
+            _src = str(_data.get("src") or "")
+            out["src"] = _src if _src in KW_VALID_SOURCES else KW_VALID_VALID
+            if isinstance(_data.get("pick"), list):
+                out["pick"] = [str(_x) for _x in _data["pick"]][:KW_VALID_OPT_MAX]
+    except Exception:
+        return {}
+    return out
+
+def _kw_valid_state_save(on=None, src=None, pick=None):
+    """Merge one or more fields into this user's file and write it atomically."""
+    cur = _kw_valid_state_load()
+    if on is not None:
+        cur["on"] = bool(on)
+    if src is not None:
+        cur["src"] = src if src in KW_VALID_SOURCES else KW_VALID_VALID
+    if pick is not None:
+        cur["pick"] = [str(_x) for _x in pick][:KW_VALID_OPT_MAX]
+    _p = _kw_valid_state_path()
+    _tmp = _p + ".tmp"
+    try:
+        with file_write_lock:
+            with open(_tmp, "w", encoding="utf-8") as _fh:
+                json.dump(cur, _fh, indent=1)
+            os.replace(_tmp, _p)
+    except Exception:
+        pass
+    return cur
+
+def _kw_valid_save():
+    """The switch, the source or the picks moved: remember all three, this user only."""
+    try:
+        _kw_valid_state_save(
+            on=bool(str_lit.session_state.get("bb_kw_valid_on")),
+            src=str(str_lit.session_state.get("bb_kw_valid_src") or KW_VALID_VALID),
+            pick=list(str_lit.session_state.get("bb_kw_valid_pick") or []))
+    except Exception:
+        pass
+# @@ENDSUB 087.P1B
+
 # @@SUB 087.P2 ACCOUNTS_INPUT_AND_KEYWORD_HITS
 # v13.86 FIX KW-SCAN-DEAD-1: THE KEYWORD SCAN NEVER RAN ONCE, AND THE CAUSE WAS
 # TWO LINES, NOT A NETWORK PROBLEM.
@@ -16305,6 +16378,7 @@ def _kw_valid_set(values):
         str_lit.session_state["bb_kw_valid_pick"] = [str(x) for x in (values or [])]
     except Exception:
         pass
+    _kw_valid_save()
 
 # v13.86 FIX KW-VALID-7: the registrable root of a domain, honouring the
 # multi-label suffixes the sorter already carries. Used by the host and country
@@ -17208,6 +17282,8 @@ str_lit.session_state["bb_kw_run_fields"] = _kw_fields_saved or list(KW_FIELD_LA
 _kw_valid_on = str_lit.checkbox(
     "🔁 Also scan already-valid mail, without re-checking it",
     key="bb_kw_valid_on",
+    value=bool(_kw_valid_state_load().get("on")),
+    on_change=_kw_valid_save,
     help="On: the keyword controls below stay available with the run switch off, "
          "and a picker appears that takes accounts straight out of your own valid "
          "buckets. The scan opens the mailbox read-only and never re-verifies the "
@@ -18790,6 +18866,9 @@ if _kw_valid_on:
         _kw_valid_src = str_lit.selectbox(
             "Take accounts from", list(KW_VALID_SOURCES),
             key="bb_kw_valid_src",
+            index=(list(KW_VALID_SOURCES).index(_kw_valid_state_load()["src"])
+                   if _kw_valid_state_load().get("src") in KW_VALID_SOURCES else 0),
+            on_change=_kw_valid_save,
             help="✅ Valid Found is the ordinary valid bucket. 🔐 App Password "
                  "Found holds accounts that only log in with an app password - "
                  "they scan the same way, so they are offered too. Both merges "
@@ -18804,7 +18883,12 @@ if _kw_valid_on:
     else:
         _kw_opts = _kw_pool_now[:KW_VALID_OPT_MAX]
         if "bb_kw_valid_pick" not in str_lit.session_state:
-            str_lit.session_state["bb_kw_valid_pick"] = _kw_opts[:KW_VALID_SEED_MAX]
+            _kw_vs_now = _kw_valid_state_load()
+            if "pick" in _kw_vs_now:
+                str_lit.session_state["bb_kw_valid_pick"] = [
+                    _c for _c in (_kw_vs_now.get("pick") or []) if _c in _kw_opts]
+            else:
+                str_lit.session_state["bb_kw_valid_pick"] = _kw_opts[:KW_VALID_SEED_MAX]
         _kw_keep = [c for c in (str_lit.session_state.get("bb_kw_valid_pick") or [])
                     if c in _kw_opts]
         if _kw_keep != list(str_lit.session_state.get("bb_kw_valid_pick") or []):
@@ -18814,7 +18898,7 @@ if _kw_valid_on:
         _kw_cmap_now = _kw_country_map()
         _kw_pick = str_lit.multiselect(
             f"Accounts to scan ({len(_kw_opts)} available)",
-            _kw_opts, key="bb_kw_valid_pick",
+            _kw_opts, key="bb_kw_valid_pick", on_change=_kw_valid_save,
             format_func=lambda _c, _m=_kw_cmap_now: _kw_valid_label(_c, _m),
             help="Address, then its country flag and code where one is known - "
                  "the same label the Inspector uses. The password travels with "
@@ -27126,27 +27210,27 @@ _kw_pop_try = _kw_pop_try_armed
 # @@ENDSUB 087.7
 
 # @@SUB 087.8 KW_ONLY_HANDOVER
-# v13.86 FIX KW-RACE-2: THE OTHER HALF. THE PUMP NOW GIVES UP ITS PASS ONCE.
+# v13.86 FIX KW-RACE-3: ONLY HAND OVER WHEN ALL SIX NAMES REALLY EXIST.
+# This sub sits in the MIDDLE of block 105, and at least one of the six is
+# defined below it. Rerunning while one is still missing aborts the pass before
+# that def line, so the next pass finds it missing again and the pass can never
+# reach the bottom of the block - the guard at 087.6 never clears and the pump
+# never drains. That is the 16:33 pattern: preflight, validonly, nothing.
 #
-# 087.6 sits above blocks 093 and 105, so a pass that reruns from there never
-# defines the six names the scan needs and the gate in _kw_scan_pure expires
-# every time. _kw_only_pump() now returns instead of rerunning while any of them
-# is missing, and this sub is the handover: it lives under 105, so by the time
-# it runs the openers and get_servers exist and the pass has already bound them.
-#
-# It only does anything while a valid-only batch is armed and still queued. The
-# pass it launches gets past the pump guard, so from here on the pump drives the
-# batch normally and this sub is never reached again - every later pass is cut
-# short at 087.6 exactly as it always was.
-#
-# Bounded by the same KW_ONLY_BUDGET the pump uses, so a wedged host still ends
-# at the manual refresh instead of spinning the browser.
+# A pass that is short of a name is now allowed to run to the end of the file.
+# The workers are already waiting on it, so they get their names about a second
+# later and the scan runs on this very press. Once the names exist they stay
+# bound for the life of the process and the pump drives every later press.
 if kw_pending() > 0:
     try:
         _kw_hand_t0 = float(str_lit.session_state.get("_kw_only_t0") or 0.0)
     except Exception:
         _kw_hand_t0 = 0.0
-    if _kw_hand_t0 and (time.time() - _kw_hand_t0) <= KW_ONLY_BUDGET:
+    _kw_hand_need = [n for n in ("get_servers", "host_conf",
+                                 "_kw_imap_open_proven", "_kw_pop_open_proven",
+                                 "_kw_proven_get", "_kw_endpoint_get")
+                     if n not in globals()]
+    if not _kw_hand_need and _kw_hand_t0 and (time.time() - _kw_hand_t0) <= KW_ONLY_BUDGET:
         str_lit.rerun()
 # @@ENDSUB 087.8
 
