@@ -18049,6 +18049,39 @@ def _kw_pop_scan(mail, words, limit, fields, trace):
                 KW_STATE_CLEAR)
     return hits, "", KW_STATE_HIT
 
+def _kw_await_names(names, seconds=6.0):
+    """Wait for module globals a worker needs but the script has not defined yet.
+
+    v13.86 FIX KW-RACE-1: A SCAN IS SUBMITTED BEFORE ITS OWN DEPENDENCIES EXIST.
+    The valid-only button submits at block 087 and the pool thread starts
+    _kw_scan_pure immediately - while the script thread is still executing
+    blocks 088 onwards. get_servers and host_conf are defined in 093, and the two
+    PROVEN openers and the proven/endpoint helpers are installed in 105, all
+    AFTER the submit point. On a long-lived process those names survive from the
+    previous run, so the race is invisible; on the FIRST press after a deploy the
+    worker wins it and dies on
+
+        NameError: name 'get_servers' is not defined
+
+    before a single socket is opened, and every account comes back unscanned.
+    That is exactly the 12:42 and 14:18 runs.
+
+    The script thread only needs milliseconds to reach those blocks, so the wait
+    is short and only ever costs anything on the first press of a fresh process.
+    The PROVEN openers are waited for rather than the local ones, so the first
+    press gets the good ladder and not the plain one.
+    Returns (ok, missing-names).
+    """
+    end = time.time() + float(seconds)
+    while True:
+        missing = [str(n) for n in names if n not in globals()]
+        if not missing:
+            return True, ""
+        if time.time() >= end:
+            return False, ", ".join(missing)
+        time.sleep(0.05)
+
+
 def _kw_scan_pure(combo, cfg, out):
     """One keyword scan. Writes out["state"] on EVERY path.
 
@@ -18113,6 +18146,16 @@ def _kw_scan_pure(combo, cfg, out):
 
     trace("INFO", "start", "%s scope=%s window=%s body<=%s fields=%s skip=%d"
           % (email, mode, scan, body_scan, ",".join(fields) or "-", len(skip)))
+
+    # v13.86 FIX KW-RACE-1: everything below is defined UNDER the submit point,
+    # so on the first press after a deploy it does not exist yet.
+    _kw_ready, _kw_missing = _kw_await_names(
+        ("get_servers", "host_conf", "_kw_imap_open_proven",
+         "_kw_pop_open_proven", "_kw_proven_get", "_kw_endpoint_get"))
+    if not _kw_ready:
+        trace("ERR", "hosts", "not defined in this run yet: %s" % _kw_missing)
+        out["state"] = KW_STATE_UNSCANNED
+        return
 
     try:
         conf = get_servers(email) or {}
