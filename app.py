@@ -17529,10 +17529,30 @@ _kw_live = str_lit.empty()
 # a second module slot with the same fallback rule as the head and the trace.
 _kw_live_rescan = str_lit.empty()
 
-_kw_pool = None
-_kw_lock = threading.Lock()
-_kw_done = {}
-_KW_ST = {}
+# v13.86 FIX KW-PERSIST-1: THE QUEUE WAS REBUILT ON EVERY PASS, SO IT WAS ALWAYS
+# EMPTY BY THE TIME THE NEXT PASS LOOKED.
+#
+# This file is re-executed from block 000 on every rerun and these five names
+# were plain assignments, so each pass discarded the lock, the pool, the
+# outstanding counter and the finished deque. A worker still running from the
+# previous pass held the OLD lock and appended to the OLD deque, which nothing
+# read any more, while the new pass saw pending=0 and printed nothing. That is
+# why every press showed pending=2 inside its own pass and then nothing on the
+# next one, and why "0 mailbox(es) read so far" never moved.
+#
+# globals() survives a rerun - only the re-initialisation did not. Each name is
+# kept when it already exists, so the pool, the lock and the counters stay the
+# same objects the workers are holding.
+if not hasattr(globals().get("_kw_lock"), "acquire"):
+    _kw_lock = threading.Lock()
+if not isinstance(globals().get("_kw_pool"), ThreadPoolExecutor):
+    _kw_pool = None
+if not isinstance(globals().get("_kw_done"), dict):
+    _kw_done = {}
+if not isinstance(globals().get("_KW_ST"), dict):
+    _KW_ST = {}
+if not isinstance(globals().get("_KW_FUTS"), dict):
+    _KW_FUTS = {}
 _KW_SCOPE_MAX = 32
 
 def _kw_fmt(level, step, detail=""):
@@ -17639,7 +17659,8 @@ def _kw_worker_target(pending=0) -> int:
 # every pool call, so the dict cannot grow past the live queue. Module level and
 # process wide like the pool itself - a carried job keeps its own scope, so a
 # swap can never move work between users.
-_KW_FUTS = {}
+if not isinstance(globals().get("_KW_FUTS"), dict):
+    _KW_FUTS = {}
 
 def _kw_pool_get(pending=0):
     """The scan pool, grown upward when the target moves. Script thread only.
