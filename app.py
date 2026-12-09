@@ -22286,12 +22286,40 @@ def verify_and_connect(target_email, target_pass, hosts, proxy_str=None):
 #     text, and the heap cost of a full page is ~1.5 MB instead of 35 MB.
 #   * the budget is spent in NEWEST-FIRST order, so the messages most likely to
 #     be opened are the ones that keep their HTML.
+#
+# v13.86 FIX READ-TIMEOUT-1 - "Could not read mailbox: timed out" ON A HEALTHY BOX.
+#
+# The in-app reader panel showed exactly that, for an account the standalone
+# reader page opens without trouble, on the same host and the same password.
+#
+# verify_and_connect() dials with timeout=10 and tls_connect() turns that into a
+# READ allowance of max(3.0, min(READ_FLOOR_DEFAULT 15.0, 10 * 0.9)) = 9 seconds,
+# which stays on the live socket. This function then reuses that one socket for a
+# select, a search and TWO FETCHES PER MESSAGE - 20-odd commands on a 9s read. A
+# single slow body on a slow-but-healthy host raised socket.timeout, whose str()
+# is the bare word "timed out", and the generic tail handed that word straight to
+# the panel. It was never a dead host and never a bad password: it was a
+# connect-phase allowance being spent on a fetch-phase workload.
+#
+# Three changes, and the page contract is untouched:
+#   * _FETCH_READ_TO - the fetch phase gets its OWN read allowance, armed on the
+#     live socket once verification has succeeded, so the connect budget keeps
+#     governing the connect and nothing else.
+#   * a timeout mid-page no longer discards the page. What was already fetched is
+#     returned as a normal success (the caller's own "Retrieved N of TOTAL" line
+#     says N), and only a page that produced NOTHING becomes a failure.
+#   * the failure note is classified and actionable instead of being the raw
+#     exception text.
 _BODY_SHOW_CHARS = 40000
 _RAW_CAP = 700 * 1024
 # v13.91: total raw bytes one PAGE may hold. Chosen at 1.5 MB because that is
 # about two full-size messages - enough for the message the user actually opened
 # the page for, small enough that a 50-message page is not a 35 MB allocation.
 _RAW_PAGE_BUDGET = 1500000
+# v13.86 FIX READ-TIMEOUT-1: the read allowance for the FETCH phase, per command.
+# 60s is far longer than any healthy body needs and still bounded, so a dead
+# socket costs one minute, not an indefinite spinner.
+_FETCH_READ_TO = 60.0
 
 
 def _hdr_text(raw):
@@ -22371,6 +22399,47 @@ def _body_text(raw):
     return text
 
 
+def _arm_fetch_timeout(mail, seconds):
+    """Put a FETCH-phase read allowance on the live connection.
+
+    v13.86 FIX READ-TIMEOUT-1: verify_and_connect() hands over a socket whose
+    read timeout is still the 9s CONNECT allowance. The reader is about to run a
+    select, a search and up to two fetches per message on it. Best effort on
+    every leg - a wrapper without a settable socket is left as it was rather
+    than turned into a failure here.
+    """
+    try:
+        to = float(seconds)
+    except Exception:
+        to = _FETCH_READ_TO
+    try:
+        mail.timeout = to
+    except Exception:
+        pass
+    try:
+        if getattr(mail, "sock", None) is not None:
+            mail.sock.settimeout(to)
+    except Exception:
+        pass
+
+
+def _reader_cut_note(err) -> str:
+    """One readable, actionable line for a page that stopped part-way.
+
+    v13.86 FIX READ-TIMEOUT-1: this used to be str(err), and a socket read
+    timeout reaches str() as the bare word "timed out". The timeout is also the
+    only case with a remedy the user can apply, so it is the one that names it.
+    """
+    low = str(err or "").lower()
+    if isinstance(err, (socket.timeout, TimeoutError)) or "timed out" in low \
+            or "timeout" in low or "read operation" in low:
+        return ("the mail server stopped answering part-way through the inbox "
+                "(no data for %d seconds). Tap Read Inbox Messages to retry; if "
+                "it repeats, lower Number of Recent Messages to Fetch."
+                % int(_FETCH_READ_TO))
+    return str(err) or "unknown reason"
+
+
 def read_mailbox_messages(email, password, server, proxy_str=None, limit=10, page=1,
                           info=None):
     """Return (ok, [message dict], note). Newest first; body + raw included.
@@ -22384,6 +22453,9 @@ def read_mailbox_messages(email, password, server, proxy_str=None, limit=10, pag
         verified, mail, _ = verify_and_connect(email, password, conf_hosts, proxy_str=proxy_str)
         if not verified or not mail:
             return False, [], "credential verification failed"
+        # v13.86 FIX READ-TIMEOUT-1: swap the 9s connect allowance for the fetch
+        # allowance before the first command. See the block header.
+        _arm_fetch_timeout(mail, _FETCH_READ_TO)
         mail.select("INBOX", readonly=True)
         typ, data = mail.search(None, "ALL")
         if typ != "OK":
@@ -22427,47 +22499,69 @@ def read_mailbox_messages(email, password, server, proxy_str=None, limit=10, pag
         # FIX MEM-READ-1: how much raw MIME this page is allowed to hold. Spent
         # newest-first, so the messages at the top of the page keep their HTML.
         _raw_spent = 0
+        # v13.86 FIX READ-TIMEOUT-1: set when the page stopped early, so a page
+        # that produced nothing can still report WHY instead of an empty list.
+        _cut = ""
         for mid in reversed(window):
-            heads = {"subject": "", "from": "", "date": ""}
-            typ, hdr = mail.fetch(mid, "(BODY.PEEK[HEADER.FIELDS (SUBJECT FROM DATE)])")
-            if typ == "OK":
-                for rp in (hdr or []):
-                    if isinstance(rp, tuple) and rp[1]:
-                        heads = _hdr_text(rp[1])
-                        break
-            # v13.54: the WHOLE message, so multipart image parts survive intact.
-            raw_body = b""
-            typ, bdy = mail.fetch(mid, "(BODY.PEEK[])")
-            if typ == "OK" and bdy:
-                for rp in (bdy or []):
-                    if isinstance(rp, tuple) and rp[1]:
-                        raw_body = rp[1][:_RAW_CAP]
-                        break
-            if not raw_body:
-                typ, bdy = mail.fetch(mid, "(BODY.PEEK[TEXT])")
-                for rp in (bdy or []):
-                    if isinstance(rp, tuple) and rp[1]:
-                        raw_body = rp[1][:_RAW_CAP]
-                        break
-            _text = _body_text(raw_body)
-            # FIX MEM-READ-1: the text is always kept. The raw bytes are dropped
-            # once the page budget is gone - mailview falls back to the text, and
-            # the raw bytes are still in the reader cache file for this page if
-            # it was small enough to fit there.
-            if raw_body and (_raw_spent + len(raw_body)) > _RAW_PAGE_BUDGET:
+            # v13.86 FIX READ-TIMEOUT-1: the per-message work is guarded. A
+            # timeout used to throw away every message already fetched; now the
+            # loop stops and the messages collected so far are returned.
+            try:
+                heads = {"subject": "", "from": "", "date": ""}
+                typ, hdr = mail.fetch(mid, "(BODY.PEEK[HEADER.FIELDS (SUBJECT FROM DATE)])")
+                if typ == "OK":
+                    for rp in (hdr or []):
+                        if isinstance(rp, tuple) and rp[1]:
+                            heads = _hdr_text(rp[1])
+                            break
+                # v13.54: the WHOLE message, so multipart image parts survive intact.
                 raw_body = b""
-            else:
-                _raw_spent += len(raw_body)
-            out.append({"id": mid.decode() if isinstance(mid, bytes) else str(mid),
-                        "subject": heads.get("subject") or "(no subject)",
-                        "from": heads.get("from") or "(unknown sender)",
-                        "date": heads.get("date") or "(no date)",
-                        "body": _text,
-                        "raw": raw_body})
+                typ, bdy = mail.fetch(mid, "(BODY.PEEK[])")
+                if typ == "OK" and bdy:
+                    for rp in (bdy or []):
+                        if isinstance(rp, tuple) and rp[1]:
+                            raw_body = rp[1][:_RAW_CAP]
+                            break
+                if not raw_body:
+                    typ, bdy = mail.fetch(mid, "(BODY.PEEK[TEXT])")
+                    for rp in (bdy or []):
+                        if isinstance(rp, tuple) and rp[1]:
+                            raw_body = rp[1][:_RAW_CAP]
+                            break
+                _text = _body_text(raw_body)
+                # FIX MEM-READ-1: the text is always kept. The raw bytes are dropped
+                # once the page budget is gone - mailview falls back to the text, and
+                # the raw bytes are still in the reader cache file for this page if
+                # it was small enough to fit there.
+                if raw_body and (_raw_spent + len(raw_body)) > _RAW_PAGE_BUDGET:
+                    raw_body = b""
+                else:
+                    _raw_spent += len(raw_body)
+                out.append({"id": mid.decode() if isinstance(mid, bytes) else str(mid),
+                            "subject": heads.get("subject") or "(no subject)",
+                            "from": heads.get("from") or "(unknown sender)",
+                            "date": heads.get("date") or "(no date)",
+                            "body": _text,
+                            "raw": raw_body})
+            except Exception as _fe:
+                _cut = _reader_cut_note(_fe)
+                break
         try:
             mail.logout()
         except Exception:
             pass
+        if _cut and info is not None:
+            try:
+                info["cut"] = _cut
+            except Exception:
+                pass
+        # v13.86 FIX READ-TIMEOUT-1: a partly filled page is a SUCCESS - the
+        # caller's own "Retrieved N of TOTAL" line carries the count, and the
+        # note key is rendered ahead of the list, so a note here would hide the
+        # messages. Only a page with nothing in it is a failure, and then the
+        # note is the reason.
+        if _cut and not out:
+            return False, [], _cut
         return True, out, ""
     except MsVerdict as mv:
         if mail:
@@ -22482,7 +22576,7 @@ def read_mailbox_messages(email, password, server, proxy_str=None, limit=10, pag
                 mail.logout()
             except Exception:
                 pass
-        return False, [], str(e)
+        return False, [], _reader_cut_note(e)
 # @@END 098 READ_MAILBOX
 
 # @@BLOCK 099 CHECK_WRAPPER deps=009,023,024,039
