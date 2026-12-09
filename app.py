@@ -19024,31 +19024,38 @@ if _kw_valid_on:
         if not _kw_words_now:
             str_lit.caption("Type at least one keyword above before scanning.")
         if _kw_go:
+            # v13.86 FIX KW-RACE-4: DO NOT submit here. get_servers / proven
+            # openers are not in globals() until block 093/105. Submitting now
+            # starts workers that only log pump/handover and never start a
+            # mailbox open. Stash the pick; @@SUB 087.8 submits after bind.
+            try:
+                _kw_proven_load()
+            except Exception:
+                pass
+            try:
+                _kw_hydrate_proven_from_reports(list(_kw_pick))
+            except Exception:
+                pass
             _kw_proven_now = dict(str_lit.session_state.get("kw_proven") or {})
+            _kw_have = sum(
+                1 for _c in _kw_pick
+                if _c.split(":", 1)[0].strip().lower() in _kw_proven_now)
             _kw_trace("INFO", "preflight",
                       "%d account(s) picked, %d with a proven endpoint"
-                      % (len(_kw_pick),
-                         sum(1 for _c in _kw_pick
-                             if _c.split(":", 1)[0].strip().lower() in _kw_proven_now)))
-            _kw_sub, _kw_ref = 0, 0
-            for _kw_combo in list(_kw_pick):
-                if kw_scan_resubmit(_kw_combo, None, force=True):
-                    _kw_sub += 1
-                else:
-                    _kw_ref += 1
-            # v13.86 FIX KW-PUMP-1: arming is all the press does now. The pump
-            # itself is driven from the block below, which runs on the rerun too.
+                      % (len(_kw_pick), _kw_have))
+            str_lit.session_state["_kw_valid_pending"] = list(_kw_pick)
             str_lit.session_state["_kw_only_t0"] = time.time()
-            if _kw_sub:
-                _kw_trace("INFO", "validonly",
-                          "%d account(s) queued for a keyword-only scan "
-                          "(no re-check)" % _kw_sub)
-                str_lit.success(f"{_kw_sub} account(s) queued. The pass runs in "
-                                f"the background and hits land in the 🔎 Keyword "
-                                f"Hits bucket as they arrive.")
-            if _kw_ref:
-                str_lit.warning(f"{_kw_ref} account(s) could not be queued - the "
-                                f"pool refused them.")
+            _kw_trace("INFO", "validonly",
+                      "%d account(s) staged - submit after openers bind"
+                      % len(_kw_pick))
+            str_lit.success(
+                f"{len(_kw_pick)} account(s) staged for keyword-only scan. "
+                f"Submit runs after the open path is bound (next pass).")
+            if _kw_have == 0:
+                str_lit.warning(
+                    "No proven endpoint stored for these accounts yet. "
+                    "Scan will use discovery hosts until a VALID checker "
+                    "row has Host:/Port: in the report log.")
         # ---- v13.86 FIX KW-PUMP-1: the pump, on every rerun, not on the press --
         try:
             _kw_t0 = float(str_lit.session_state.get("_kw_only_t0") or 0.0)
@@ -27373,35 +27380,63 @@ _kw_pop_try = _kw_pop_try_armed
 # @@ENDSUB 087.7
 
 # @@SUB 087.8 KW_ONLY_HANDOVER
-# v13.86 FIX KW-RACE-3: THE HANDOVER FIRES ONLY WHEN THE PASS HAS BOUND ALL SIX.
-#
-# This sub sits in block 105. get_servers is in block 093 and the two proven
-# openers are installed a few lines ABOVE this point, so a pass arriving here has
-# not bound them yet - the pump at 087.6 returns for exactly that reason.
-#
-# The old body reran here regardless, and a rerun aborts the pass. So the pass
-# died above block 093, get_servers was never defined, the next pass found the
-# same five names missing, and the queue never moved: 18:11:51, 18:12:17,
-# 18:12:24, 18:12:26, 18:12:27, 18:12:28, 18:12:30, all identical.
-#
-# So while any name is still missing, this sub does nothing and lets the pass run
-# on to the end of the file. By the time it comes back here the six exist, the
-# rerun is safe, and the pump drains on the following pass. The workers are
-# already waiting on those names, so they pick them up mid-pass and the scan
-# starts on this very press.
+# v13.86 FIX KW-RACE-3 / KW-RACE-4: submit valid-only / staged scans ONLY after
+# all six names exist. Submitting at 087 started workers before get_servers and
+# the proven openers were bound; the trace stopped at handover with no start.
 _KW_HAND_SIX = ("get_servers", "host_conf", "_kw_imap_open_proven",
                 "_kw_pop_open_proven", "_kw_proven_get", "_kw_endpoint_get")
-if kw_pending() > 0:
+_kw_hand_need = [_n for _n in _KW_HAND_SIX if _n not in globals()]
+_kw_pending_pick = []
+try:
+    _kw_pending_pick = list(str_lit.session_state.get("_kw_valid_pending") or [])
+except Exception:
+    _kw_pending_pick = []
+if _kw_pending_pick and not _kw_hand_need:
+    try:
+        _kw_proven_load()
+    except Exception:
+        pass
+    try:
+        _kw_hydrate_proven_from_reports(_kw_pending_pick)
+    except Exception:
+        pass
+    _kw_sub, _kw_ref = 0, 0
+    for _kw_combo in list(_kw_pending_pick):
+        if kw_scan_resubmit(_kw_combo, None, force=True):
+            _kw_sub += 1
+        else:
+            _kw_ref += 1
+    try:
+        str_lit.session_state["_kw_valid_pending"] = []
+    except Exception:
+        pass
+    try:
+        str_lit.session_state["_kw_only_t0"] = time.time()
+    except Exception:
+        pass
+    _kw_trace("INFO", "handover",
+              "bound - submitted %d staged account(s) (refused %d)"
+              % (_kw_sub, _kw_ref))
+    if _kw_sub:
+        try:
+            kw_drain(0.0)
+        except Exception:
+            pass
+        str_lit.rerun()
+elif kw_pending() > 0:
     try:
         _kw_hand_t0 = float(str_lit.session_state.get("_kw_only_t0") or 0.0)
     except Exception:
         _kw_hand_t0 = 0.0
-    _kw_hand_need = [_n for _n in _KW_HAND_SIX if _n not in globals()]
     if _kw_hand_need:
         _kw_trace("INFO", "handover", "still missing %s - pass continues"
                   % ",".join(_kw_hand_need))
     elif _kw_hand_t0 and (time.time() - _kw_hand_t0) <= KW_ONLY_BUDGET:
         _kw_trace("INFO", "handover", "all six bound - the queue resumes")
+        try:
+            kw_drain(0.0)
+        except Exception:
+            pass
         str_lit.rerun()
 # @@ENDSUB 087.8
 
