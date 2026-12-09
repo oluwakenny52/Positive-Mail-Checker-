@@ -16505,6 +16505,15 @@ def _kw_only_pump():
         _t0 = time.time()
         str_lit.session_state["_kw_only_t0"] = _t0
     _elapsed = time.time() - _t0
+    # v13.86 FIX KW-PROBE-1: and the decision is printed. Every early return below
+    # used to be silent, so an empty queue, a missing name and a slow scan were
+    # the same three blank lines on the panel.
+    _kw_pump_missing = [n for n in ("get_servers", "host_conf",
+                                    "_kw_imap_open_proven", "_kw_pop_open_proven",
+                                    "_kw_proven_get", "_kw_endpoint_get")
+                        if n not in globals()]
+    _kw_trace("INFO", "pump", "pending=%d elapsed=%.1f missing=%s"
+              % (kw_pending(), _elapsed, ",".join(_kw_pump_missing) or "-"))
     if kw_pending() <= 0:
         str_lit.session_state["_kw_only_t0"] = 0.0
         kw_drain(0.0)
@@ -18203,7 +18212,13 @@ def _kw_scan_pure(combo, cfg, out):
     and only then the synthetic imap./mail./pop. guess.
     """
     def trace(level, step, detail=""):
-        out["trace"].append(_kw_fmt(level, step, detail))
+        _ln = _kw_fmt(level, step, detail)
+        out["trace"].append(_ln)
+        out["sent"] = int(out.get("sent") or 0) + 1
+        try:
+            _kw_live_push(_kw_scope(), str(out.get("combo") or ""), _ln)
+        except Exception:
+            pass
 
     out["state"] = KW_STATE_CLEAR
 
@@ -18674,25 +18689,10 @@ def _kw_apply(item):
     lines = item.get("trace") or []
     entry = item.get("entry")
     state = item.get("state") or KW_STATE_CLEAR
-    # v13.86 FIX KW-EXPORT-2: both lists, same as _kw_trace - the display ring is
-    # capped, the export list is not, and a drained batch writes through here
-    # rather than through _kw_trace, so both have to be touched on this path too.
-    try:
-        if lines:
-            rows = list(str_lit.session_state.get("kw_trace") or [])
-            rows.extend(lines)
-            str_lit.session_state["kw_trace"] = rows[-KW_TRACE_MAX:]
-    except Exception:
-        pass
-    try:
-        if lines:
-            full = list(str_lit.session_state.get("kw_trace_full") or [])
-            full.extend(lines)
-            str_lit.session_state["kw_trace_full"] = full
-            # v13.86 FIX KW-EXPORT-5: mirror the drained lines with the rest.
-            _kw_trace_full_save(full)
-    except Exception:
-        pass
+    # v13.86 FIX KW-PROBE-1: the streamed copy is already on the page, so only
+    # the lines past that count are appended here - no line is shown twice.
+    _kw_sent_n = int(item.get("sent") or 0)
+    _kw_append_trace(lines[_kw_sent_n:] if _kw_sent_n < len(lines) else [])
     _kw_note_outcome(item)
     if entry is not None and lines:
         try:
@@ -18782,7 +18782,7 @@ def kw_drain(wait=0.0):
     """
     scope = _kw_scope()
     deadline = time.time() + float(wait or 0)
-    moved = 0
+    moved = _kw_live_flush(scope)
     while True:
         with _kw_lock:
             _d = _kw_done.get(scope)
@@ -21985,6 +21985,75 @@ def _kw_pop_open(email, password, hosts, proxies, trace, ins, proven=None):
 
 _kw_tp_resolve()
 # @@ENDSUB 087.P6
+
+# @@SUB 087.P7 KW_LIVE_STREAM
+# v13.86 FIX KW-PROBE-1: THE SCAN WAS INVISIBLE AND THE PUMP DECIDED IN SILENCE.
+#
+# A worker writes its trace into its own local list, and those lines only reached
+# the page when kw_drain() applied the finished item - so during the whole life of
+# a scan, and for the 55s+28s an open can spend before it gives up, the panel sat
+# on the last thing it had. "It does nothing" and "it is working slowly" were the
+# same picture, and the pump's own early returns printed nothing at all.
+#
+# Worker lines are pushed here as they are written and flushed into the two trace
+# lists by every drain, so the panel moves while the scan moves. The per-account
+# count travels in out["sent"] so _kw_apply only appends what has not already been
+# streamed and the log cannot duplicate a line.
+_KW_LIVE = {}
+_KW_LIVE_MAX = 600
+
+def _kw_live_push(scope, combo, line):
+    """One worker trace line, held until the next drain. Never raises."""
+    try:
+        with _kw_lock:
+            ent = _KW_LIVE.get(scope)
+            if ent is None:
+                ent = {}
+                _KW_LIVE[scope] = ent
+            buf = ent.setdefault(str(combo or ""), [])
+            buf.append(line)
+            if len(buf) > _KW_LIVE_MAX:
+                del buf[:-_KW_LIVE_MAX]
+    except Exception:
+        pass
+
+def _kw_live_take(scope, combo):
+    with _kw_lock:
+        ent = _KW_LIVE.get(scope) or {}
+        return ent.pop(str(combo or ""), [])
+
+def _kw_append_trace(lines):
+    """Append lines to the capped display ring and the uncapped export list."""
+    if not lines:
+        return 0
+    try:
+        rows = list(str_lit.session_state.get("kw_trace") or [])
+        rows.extend(lines)
+        str_lit.session_state["kw_trace"] = rows[-KW_TRACE_MAX:]
+    except Exception:
+        pass
+    try:
+        full = list(str_lit.session_state.get("kw_trace_full") or [])
+        full.extend(lines)
+        str_lit.session_state["kw_trace_full"] = full
+        _kw_trace_full_save(full)
+    except Exception:
+        pass
+    return len(lines)
+
+def _kw_live_flush(scope):
+    """Move every streamed line for this scope onto the page. Returns the count."""
+    with _kw_lock:
+        ent = _KW_LIVE.get(scope)
+        if not ent:
+            return 0
+        batches = {k: v for k, v in ent.items() if v}
+        ent.clear()
+    moved = 0
+    for _combo, _lines in batches.items():
+        moved += _kw_append_trace(_lines)
+    return moved
+# @@ENDSUB 087.P7
 # ============================================================================
 # @@END 087 INPUT_UI
 
