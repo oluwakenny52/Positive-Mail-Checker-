@@ -21576,6 +21576,331 @@ if str_lit.checkbox("🔍 Inspect the contents of one category",
 _GR_MAX_SESSIONS = 40
 KW_SCAN_WORKERS_MAX = 12
 # @@ENDSUB 087.P5
+
+# @@SUB 087.P6 KW_SCAN_TRANSPORT
+# v13.86 FIX KW-TRANSPORT-1: THE SCAN IGNORED EVERY PROXY SETTING.
+#
+# The verification engine reads Proxy Mode, Direct-First, the STARTTLS/plaintext
+# fallback, the second pass and the rotation switch. The scan did not read one of
+# them. _kw_scan_pure() hardcoded `proxies = [None]` and appended two sampled
+# nodes, so Direct-First ON only worked by accident, proxy_only still dialled
+# direct, direct_only still sampled a pool it never touched, and sticky got a
+# fresh random pair inside every host rung. _kw_imap_open() always built 993 and
+# then 143 whatever the fallback toggle said. _kw_pop_open() only ever dialled
+# 995, so the 110 half of the label never ran anywhere in the scan. Nothing
+# retried a network-failed host, and _kw_scan_cfg() sent use_proxy and nothing
+# else, so no other setting could reach the worker even in principle.
+#
+# This sub owns transport for the scan now. The ladder already lived in the two
+# openers, which is where ordering, rung gating and the retry belong, so
+# _kw_scan_pure() and _kw_scan_cfg() are untouched and keep calling the same two
+# names with the same arguments.
+#
+# The five settings are resolved ONCE PER PASS on the script thread into _KW_TP,
+# the same way use_proxy and KW_SCAN_WORKERS_MAX are already read by workers.
+# Candidate keys are tried in order and the defaults are the engine's own
+# (proxy_fallback, Direct-First on, fallback on, second pass on, rotation on), so
+# a key that is spelled differently on the sidebar cannot silently switch a
+# setting off - it simply leaves the default standing.
+#
+# The proxy stays a convenience, never a requirement: a mode that wants a node
+# and cannot get one still falls through to direct, so a dead pool costs an
+# attempt and not the account. The second pass is bounded by the same budget and
+# only ever revisits endpoints whose failure was network-level - an auth
+# rejection is a fact and is not re-dialled.
+KW_TP_MODES = ("proxy_fallback", "direct_only", "proxy_only", "sticky")
+_KW_TP = {}
+_KW_NODE = {"px": ""}
+
+_KW_MODE_KEYS = ("PROXY_MODE", "PROXY_MODE_ENGINE", "PROXY_MODE_SELECT",
+                 "proxy_mode", "bb_proxy_mode")
+_KW_DIRECT_KEYS = ("DIRECT_FIRST", "DIRECT_FIRST_EGRESS", "direct_first",
+                   "bb_direct_first")
+_KW_STARTTLS_KEYS = ("ALLOW_STARTTLS", "STARTTLS_FALLBACK",
+                     "ALLOW_PLAINTEXT_FALLBACK", "ALLOW_PLAINTEXT",
+                     "starttls_fallback", "bb_allow_starttls")
+_KW_SECOND_KEYS = ("SECOND_PASS_NETWORK", "SECOND_PASS",
+                   "SECOND_PASS_NETWORK_FAILED", "second_pass_network",
+                   "bb_second_pass")
+_KW_ROTATE_KEYS = ("PROXY_RANDOM_ROTATION", "RANDOM_ROTATION", "PROXY_ROTATION",
+                   "proxy_random_rotation", "bb_proxy_rotation")
+
+def _kw_setting(names, default=None):
+    """First bound value among the candidate names, CFG before session. Never raises.
+
+    CFG is the run's own config dict and is authoritative; session_state is only
+    the fallback for a control that has not been folded into CFG yet. An empty
+    string counts as unset so a blank widget cannot erase a default.
+    """
+    try:
+        if isinstance(CFG, dict):
+            for _n in names:
+                _v = CFG.get(_n)
+                if _v is not None and _v != "":
+                    return _v
+    except Exception:
+        pass
+    try:
+        for _n in names:
+            _v = str_lit.session_state.get(_n)
+            if _v is not None and _v != "":
+                return _v
+    except Exception:
+        pass
+    return default
+
+def _kw_bool_setting(names, default):
+    """A switch as a bool. Anything unrecognised leaves the default standing."""
+    raw = _kw_setting(names, None)
+    if raw is None:
+        return bool(default)
+    if isinstance(raw, bool):
+        return raw
+    _s = str(raw).strip().lower()
+    if _s in ("on", "1", "true", "yes", "y"):
+        return True
+    if _s in ("off", "0", "false", "no", "n"):
+        return False
+    return bool(default)
+
+def _kw_tp_resolve():
+    """Resolve the transport settings for this pass. Script thread only."""
+    global _KW_TP
+    _raw = str(_kw_setting(_KW_MODE_KEYS, "proxy_fallback") or "").strip().lower()
+    if _raw in ("direct", "direct_only", "off", "none"):
+        _mode = "direct_only"
+    elif _raw in ("proxy", "proxy_only", "on"):
+        _mode = "proxy_only"
+    elif _raw in ("sticky", "pin", "pinned"):
+        _mode = "sticky"
+    elif _raw in KW_TP_MODES:
+        _mode = _raw
+    else:
+        _mode = "proxy_fallback"
+    _KW_TP = {
+        "mode": _mode,
+        "direct_first": _kw_bool_setting(_KW_DIRECT_KEYS, True),
+        "starttls": _kw_bool_setting(_KW_STARTTLS_KEYS, True),
+        "second_pass": _kw_bool_setting(_KW_SECOND_KEYS, True),
+        "rotate": _kw_bool_setting(_KW_ROTATE_KEYS, True),
+    }
+    return dict(_KW_TP)
+
+def _kw_px_label(p):
+    if not p:
+        return "direct"
+    try:
+        return str(px_tag(p))
+    except Exception:
+        return "proxy"
+
+def _kw_sample_px(email, count=2):
+    """Up to `count` distinct live nodes for this account's domain."""
+    out, seen = [], set()
+    _dom = str(email or "").split("@")[-1]
+    _fn = globals().get("sample_alive_proxy")
+    if not callable(_fn):
+        return out
+    for _ in range(max(1, count)):
+        try:
+            _got = _fn(domain=_dom)
+        except Exception:
+            _got = None
+        if _got and _got not in seen:
+            seen.add(_got)
+            out.append(_got)
+    return out
+
+def _kw_px_pool(proxies, email):
+    """The proxy candidates to use, honouring rotation and sticky.
+
+    Rotation OFF holds one node for the process so the account, and the next
+    account, keep the egress that is already warm. Rotation ON samples afresh.
+    Sticky always keeps exactly the one node it already holds and only samples
+    when it holds none.
+    """
+    pool = [p for p in (proxies or []) if p]
+    if _KW_TP.get("mode") == "sticky":
+        if _KW_NODE.get("px"):
+            return [_KW_NODE["px"]]
+        pool = _kw_sample_px(email, 1)
+        if pool:
+            _KW_NODE["px"] = pool[0]
+        return pool
+    if not _KW_TP.get("rotate"):
+        if _KW_NODE.get("px"):
+            return [_KW_NODE["px"]] + [p for p in pool if p != _KW_NODE["px"]]
+        if pool:
+            _KW_NODE["px"] = pool[0]
+    return pool
+
+def _kw_transport_order(proxies, email, fresh=None):
+    """The ordered transport list. None means DIRECT."""
+    pool = _kw_px_pool(proxies, email)
+    if fresh:
+        pool = [p for p in fresh] + [p for p in pool if p not in fresh]
+    _mode = _KW_TP.get("mode")
+    if not pool or _mode == "direct_only":
+        return [None]
+    if _mode == "proxy_only":
+        return pool[:2]
+    if _mode == "sticky":
+        return [None, pool[0]] if _KW_TP.get("direct_first") else [pool[0], None]
+    return ([None] + pool[:2]) if _KW_TP.get("direct_first") else (pool[:2] + [None])
+
+def _kw_endpoint_plan(hosts, proto):
+    """[(host, mode, port)] - TLS rungs always, plaintext rungs only if allowed."""
+    _hosts = [h for h in (hosts or []) if h]
+    if proto == "imap":
+        _tls, _plain, _pmode, _cap = 993, 143, "starttls", 6
+    else:
+        _tls, _plain, _pmode, _cap = 995, 110, "plain", 4
+    plan = [(h, "ssl", _tls) for h in _hosts[:_cap]]
+    if _KW_TP.get("starttls"):
+        if _pmode == "plain" and not callable(globals().get("ProxyPOP3")):
+            return plan
+        plan += [(h, _pmode, _plain) for h in _hosts[:_cap]]
+    return plan
+
+def _kw_net_err(exc):
+    """True when the failure was the network, not the credential."""
+    _name = type(exc).__name__.lower()
+    _text = str(exc).lower()
+    for _tok in ("auth", "login", "credential", "password", "invalid user",
+                 "bad credentials"):
+        if _tok in _name or _tok in _text:
+            return False
+    return True
+
+def _kw_imap_try1(host, port, mode, px, email, password, ins):
+    """One IMAP attempt on one endpoint and one transport."""
+    mail = None
+    try:
+        if mode == "ssl":
+            mail = ProxyIMAP4SSL(host, port, timeout=KW_CONNECT_TIMEOUT,
+                                 proxy_str=px, insecure=ins)
+        else:
+            mail = ProxyIMAP4(host, port, timeout=KW_CONNECT_TIMEOUT,
+                              proxy_str=px)
+            mail.starttls(ssl_context=_tls_context(host, verify=not ins))
+        _imap_auth(mail, email, password)
+        return mail, ""
+    except Exception as e:
+        if mail is not None:
+            try:
+                mail.logout()
+            except Exception:
+                pass
+        return None, e
+
+def _kw_pop_try1(host, port, px, email, password, ins):
+    """One POP3 attempt on one endpoint and one transport."""
+    mail = None
+    try:
+        if port == 110:
+            mail = ProxyPOP3(host, port, timeout=KW_CONNECT_TIMEOUT,
+                             proxy_str=px, insecure=ins)
+        else:
+            mail = ProxyPOP3SSL(host, port, timeout=KW_CONNECT_TIMEOUT,
+                                proxy_str=px, insecure=ins)
+        if not pop3_ok(mail.getwelcome()):
+            raise RuntimeError("POP3 invalid welcome banner")
+        if not pop3_ok(mail.user(email.strip())):
+            raise RuntimeError("POP3 user rejected")
+        if not pop3_ok(mail.pass_(password.strip())):
+            raise RuntimeError("POP3 password rejected")
+        return mail, ""
+    except Exception as e:
+        if mail is not None:
+            try:
+                mail.quit()
+            except Exception:
+                pass
+        return None, e
+
+def _kw_imap_open(email, password, hosts, proxies, trace, ins, proven=None):
+    """Open one IMAP session. Endpoints and transports both follow the settings.
+
+    v13.86 FIX KW-TRANSPORT-1: 993 is always tried; 143 is tried only while the
+    STARTTLS + plaintext fallback is on. Direct and the proxy are ordered by
+    Direct-First and the mode. A network failure is collected and, while the
+    second pass is on, the endpoint is re-dialled once on a fresh node inside the
+    same budget. `proven` is accepted for signature parity - the caller has
+    already pinned the proven host to the front of `hosts`.
+    """
+    deadline = time.time() + KW_OPEN_BUDGET
+    plan = _kw_endpoint_plan(hosts, "imap")
+    order = _kw_transport_order(proxies, email)
+    trace("INFO", "transport", " -> ".join(_kw_px_label(p) for p in order))
+    net_failed = []
+    for _round in (1, 2):
+        if _round == 2:
+            if not _KW_TP.get("second_pass") or not net_failed:
+                break
+            plan = [e for e in plan if e in net_failed]
+            order = _kw_transport_order(proxies, email,
+                                        fresh=_kw_sample_px(email, 2))
+            trace("INFO", "retry", "second pass over %d network-failed "
+                                   "endpoint(s) on a fresh node" % len(plan))
+        for host, mode, port in plan:
+            for p in order:
+                if time.time() > deadline:
+                    trace("WARN", "imap", "open budget spent - giving up on IMAP")
+                    return None, "IMAP open budget spent"
+                _tag = _kw_px_label(p)
+                mail, err = _kw_imap_try1(host, port, mode, p, email, password, ins)
+                if mail is not None:
+                    trace("INFO", "imap", "logged in on %s:%d (%s)" % (host, port, _tag))
+                    return mail, ""
+                trace("WARN", "imap", "%s:%d %s %s" % (host, port, _tag,
+                                                       type(err).__name__))
+                if (host, mode, port) not in net_failed and _kw_net_err(err):
+                    net_failed.append((host, mode, port))
+    return None, "no IMAP host accepted the login"
+
+def _kw_pop_open(email, password, hosts, proxies, trace, ins, proven=None):
+    """Open one POP3 session. Same rules as the IMAP opener above.
+
+    v13.86 FIX KW-TRANSPORT-1: 110 exists here now. It was never dialled before,
+    so the plaintext half of the fallback setting did nothing on POP3 at all.
+    """
+    deadline = time.time() + KW_POP_BUDGET
+    plan = _kw_endpoint_plan(hosts, "pop")
+    order = _kw_transport_order(proxies, email)
+    trace("INFO", "transport", " -> ".join(_kw_px_label(p) for p in order))
+    net_failed = []
+    for _round in (1, 2):
+        if _round == 2:
+            if not _KW_TP.get("second_pass") or not net_failed:
+                break
+            plan = [e for e in plan if e in net_failed]
+            order = _kw_transport_order(proxies, email,
+                                        fresh=_kw_sample_px(email, 2))
+            trace("INFO", "retry", "second pass over %d network-failed "
+                                   "endpoint(s) on a fresh node" % len(plan))
+        for host, _mode, port in plan:
+            for p in order:
+                if time.time() > deadline:
+                    trace("WARN", "pop", "open budget spent - giving up on POP3")
+                    return None, "POP3 open budget spent"
+                _tag = _kw_px_label(p)
+                mail, err = _kw_pop_try1(host, port, p, email, password, ins)
+                if mail is not None:
+                    trace("INFO", "pop", "logged in on %s:%d (%s)" % (host, port, _tag))
+                    try:
+                        mail._kw_rung = ("995 TLS" if port == 995
+                                         else "110 plaintext")
+                    except Exception:
+                        pass
+                    return mail, ""
+                trace("WARN", "pop", "%s:%d %s %s: %s"
+                      % (host, port, _tag, type(err).__name__, str(err)[:80]))
+                if (host, _mode, port) not in net_failed and _kw_net_err(err):
+                    net_failed.append((host, _mode, port))
+    return None, "no POP3 host accepted the login"
+
+_kw_tp_resolve()
+# @@ENDSUB 087.P6
 # ============================================================================
 # @@END 087 INPUT_UI
 
