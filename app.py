@@ -27285,27 +27285,35 @@ _kw_pop_try = _kw_pop_try_armed
 # @@ENDSUB 087.7
 
 # @@SUB 087.8 KW_ONLY_HANDOVER
-# v13.86 FIX KW-RACE-3: ONLY HAND OVER WHEN ALL SIX NAMES REALLY EXIST.
-# This sub sits in the MIDDLE of block 105, and at least one of the six is
-# defined below it. Rerunning while one is still missing aborts the pass before
-# that def line, so the next pass finds it missing again and the pass can never
-# reach the bottom of the block - the guard at 087.6 never clears and the pump
-# never drains. That is the 16:33 pattern: preflight, validonly, nothing.
+# v13.86 FIX KW-RACE-3: THE HANDOVER FIRES ONLY WHEN THE PASS HAS BOUND ALL SIX.
 #
-# A pass that is short of a name is now allowed to run to the end of the file.
-# The workers are already waiting on it, so they get their names about a second
-# later and the scan runs on this very press. Once the names exist they stay
-# bound for the life of the process and the pump drives every later press.
+# This sub sits in block 105. get_servers is in block 093 and the two proven
+# openers are installed a few lines ABOVE this point, so a pass arriving here has
+# not bound them yet - the pump at 087.6 returns for exactly that reason.
+#
+# The old body reran here regardless, and a rerun aborts the pass. So the pass
+# died above block 093, get_servers was never defined, the next pass found the
+# same five names missing, and the queue never moved: 18:11:51, 18:12:17,
+# 18:12:24, 18:12:26, 18:12:27, 18:12:28, 18:12:30, all identical.
+#
+# So while any name is still missing, this sub does nothing and lets the pass run
+# on to the end of the file. By the time it comes back here the six exist, the
+# rerun is safe, and the pump drains on the following pass. The workers are
+# already waiting on those names, so they pick them up mid-pass and the scan
+# starts on this very press.
+_KW_HAND_SIX = ("get_servers", "host_conf", "_kw_imap_open_proven",
+                "_kw_pop_open_proven", "_kw_proven_get", "_kw_endpoint_get")
 if kw_pending() > 0:
     try:
         _kw_hand_t0 = float(str_lit.session_state.get("_kw_only_t0") or 0.0)
     except Exception:
         _kw_hand_t0 = 0.0
-    _kw_hand_need = [n for n in ("get_servers", "host_conf",
-                                 "_kw_imap_open_proven", "_kw_pop_open_proven",
-                                 "_kw_proven_get", "_kw_endpoint_get")
-                     if n not in globals()]
-    if not _kw_hand_need and _kw_hand_t0 and (time.time() - _kw_hand_t0) <= KW_ONLY_BUDGET:
+    _kw_hand_need = [_n for _n in _KW_HAND_SIX if _n not in globals()]
+    if _kw_hand_need:
+        _kw_trace("INFO", "handover", "still missing %s - pass continues"
+                  % ",".join(_kw_hand_need))
+    elif _kw_hand_t0 and (time.time() - _kw_hand_t0) <= KW_ONLY_BUDGET:
+        _kw_trace("INFO", "handover", "all six bound - the queue resumes")
         str_lit.rerun()
 # @@ENDSUB 087.8
 
