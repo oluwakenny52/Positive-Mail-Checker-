@@ -17589,8 +17589,29 @@ def _kw_trace(level, step, detail=""):
         pass
     return line
 
+_KW_TLS = threading.local()
+
 def _kw_scope() -> str:
-    """The calling thread's scope. Pinned on a worker, live on the script thread."""
+    """The queue key. Stable for one user, pinned on a worker thread.
+
+    v13.86 FIX KW-SCOPE-1: THE KEY CHANGED BETWEEN PASSES, SO NOTHING COULD BE FOUND.
+    kw_pending() reads "pending=3" inside the press pass and then a clean zero on
+    the very next one, so the counter is filed under one string and looked up
+    under another and the drain never sees the workers. The key is the owner now
+    - the same value the per-user isolation already trusts - so it cannot move
+    while a batch is live. The worker's own copy is pinned in the thread-local
+    before anything runs, so a pool thread never guesses.
+    """
+    try:
+        _pin = getattr(_KW_TLS, "scope", "")
+        if _pin:
+            return _pin
+    except Exception:
+        pass
+    try:
+        return "kw:" + str(_cache_owner())
+    except Exception:
+        pass
     try:
         return str(_gate_scope()) or "anon"
     except Exception:
@@ -18511,6 +18532,7 @@ def _kw_scan_worker(combo, cfg, entry, scope, task_cfg):
     res = {"email": "", "hits": [], "trace": [], "entry": entry, "scope": scope,
            "state": KW_STATE_CLEAR, "skipped_n": 0, "combo": str(combo)}
     try:
+        _KW_TLS.scope = scope
         _pin_gate_scope(scope)
         seed_task_cfg(task_cfg)
         _kw_scan_pure(combo, cfg, res)
