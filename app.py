@@ -18308,16 +18308,67 @@ def _kw_scan_pure(combo, cfg, out):
         out["state"] = KW_STATE_UNSCANNED
         return
 
-    # v13.86 FIX KW-RESOLVE-1: show progress before get_servers. MX/DNS can sit
-    # for many seconds on a cold cache; without this line the panel looked dead
-    # after "start" even though the worker was alive.
-    trace("INFO", "hosts", "resolving mail hosts for %s ..." % email)
+    # v13.86 FIX KW-RESOLVE-1 / KW-RESOLVE-2: never block the keyword scan on
+    # cold MX/DNS when the ISP table or a proven host already knows the answer.
+    # The hang at "resolving mail hosts for ..." with no "resolve done" was
+    # get_servers() sitting in detect_parent_provider/get_mx_hosts while
+    # KW_ISP_HOSTS already listed suddenlink/optimum/netzero.
+    conf = {}
+    _kw_dom = ""
     try:
-        conf = get_servers(email) or {}
-    except Exception as e:
-        trace("ERR", "hosts", "%s: %s" % (type(e).__name__, e))
-        out["state"] = KW_STATE_UNSCANNED
-        return
+        _kw_dom = email.split("@")[-1].strip().lower()
+    except Exception:
+        _kw_dom = ""
+    _kw_root = ""
+    try:
+        _kw_root = _kw_reg_root(_kw_dom) if _kw_dom else ""
+    except Exception:
+        _kw_root = _kw_dom
+    # 1) proven endpoint from the checker (if any)
+    try:
+        _pe0 = None
+        if isinstance(proven, dict):
+            _pe0 = proven.get(str(email or "").strip().lower())
+        if not isinstance(_pe0, dict):
+            _pe0 = _kw_proven_get(email)
+        if isinstance(_pe0, dict) and _pe0.get("host"):
+            _ph0 = str(_pe0["host"])
+            if str(_pe0.get("proto") or "imap").lower() == "pop":
+                conf = {"imap": [], "pop": [_ph0], "pop3": [_ph0]}
+            else:
+                conf = {"imap": [_ph0], "pop": [], "pop3": []}
+            trace("INFO", "hosts",
+                  "proven host %s used (skip discovery)" % _ph0)
+    except Exception:
+        conf = {}
+    # 2) published ISP endpoints (no DNS)
+    if not (conf.get("imap") or conf.get("pop") or conf.get("pop3")):
+        try:
+            _isp_tbl = globals().get("KW_ISP_HOSTS") or {}
+            for _k in (_kw_dom, _kw_root):
+                if not _k:
+                    continue
+                _isp = _isp_tbl.get(_k)
+                if _isp and len(_isp) >= 2:
+                    conf = {
+                        "imap": list(_isp[0] or []),
+                        "pop": list(_isp[1] or []),
+                        "pop3": list(_isp[1] or []),
+                    }
+                    trace("INFO", "hosts",
+                          "ISP table used for %s (skip discovery)" % _k)
+                    break
+        except Exception:
+            pass
+    # 3) full discovery only if still empty
+    if not (conf.get("imap") or conf.get("pop") or conf.get("pop3")):
+        trace("INFO", "hosts", "resolving mail hosts for %s ..." % email)
+        try:
+            conf = get_servers(email) or {}
+        except Exception as e:
+            trace("ERR", "hosts", "%s: %s" % (type(e).__name__, e))
+            out["state"] = KW_STATE_UNSCANNED
+            return
     trace("INFO", "hosts", "resolve done imap=%d pop=%d"
           % (len(conf.get("imap") or []),
              len((conf.get("pop") or []) + (conf.get("pop3") or []))))
@@ -22608,6 +22659,19 @@ def _get_servers_raw(email):
         domain = email.split("@")[-1].lower().strip()
         if domain in ZERO_ACCESS_PROVIDERS:
             return {"imap": [], "pop": [], "pop3": [], "type": "zero_access"}
+
+        # v13.86 FIX KW-RESOLVE-2: ISP table before any MX (keyword + checker share this).
+        try:
+            _isp_tbl = globals().get("KW_ISP_HOSTS") or {}
+            _isp = _isp_tbl.get(domain)
+            if _isp and len(_isp) >= 2:
+                return _merge_domain_guesses({
+                    "imap": list(_isp[0] or []),
+                    "pop": list(_isp[1] or []),
+                    "pop3": list(_isp[1] or []),
+                }, domain)
+        except Exception:
+            pass
 
         # FIX HOSTS-COPY (v13.69): known_provider_conf() returns a dict that is
         # written to two lines down. It builds a fresh one per call today, so this
