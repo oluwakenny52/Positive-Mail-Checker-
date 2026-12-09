@@ -27321,6 +27321,7 @@ if start_engine_btn:
     # @@SUB 106.1 KW_RUN_RESET_LEFT
     str_lit.session_state["kw_scan_settled"] = False
     str_lit.session_state["kw_scan_left"] = 0
+    str_lit.session_state["kw_proven"] = {}
     # v13.86 FIX KW-PROVEN-KEEP-1: do NOT clear kw_proven here. The valid-only
     # keyword scan and Re-scan need the Host:Port the last VALID verdict won on.
     # Wiping it at every checker start forced every no-recheck open onto a cold
