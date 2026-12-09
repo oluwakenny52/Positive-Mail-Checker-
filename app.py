@@ -18308,13 +18308,19 @@ def _kw_scan_pure(combo, cfg, out):
         out["state"] = KW_STATE_UNSCANNED
         return
 
+    # v13.86 FIX KW-RESOLVE-1: show progress before get_servers. MX/DNS can sit
+    # for many seconds on a cold cache; without this line the panel looked dead
+    # after "start" even though the worker was alive.
+    trace("INFO", "hosts", "resolving mail hosts for %s ..." % email)
     try:
         conf = get_servers(email) or {}
     except Exception as e:
         trace("ERR", "hosts", "%s: %s" % (type(e).__name__, e))
         out["state"] = KW_STATE_UNSCANNED
         return
-    # v13.86 FIX KW-SCAN-DEAD-1: FUNCTION LEVEL. This line used to be one indent
+    trace("INFO", "hosts", "resolve done imap=%d pop=%d"
+          % (len(conf.get("imap") or []),
+             len((conf.get("pop") or []) + (conf.get("pop3") or []))))
     # deeper, under the except block and after its return, so it never ran.
     imap_hosts = [h for h in (conf.get("imap") or []) if h]
     pop_hosts = [h for h in ((conf.get("pop") or []) + (conf.get("pop3") or [])) if h]
@@ -19024,38 +19030,41 @@ if _kw_valid_on:
         if not _kw_words_now:
             str_lit.caption("Type at least one keyword above before scanning.")
         if _kw_go:
-            # v13.86 FIX KW-RACE-4: DO NOT submit here. get_servers / proven
-            # openers are not in globals() until block 093/105. Submitting now
-            # starts workers that only log pump/handover and never start a
-            # mailbox open. Stash the pick; @@SUB 087.8 submits after bind.
-            try:
-                _kw_proven_load()
-            except Exception:
-                pass
-            try:
-                _kw_hydrate_proven_from_reports(list(_kw_pick))
-            except Exception:
-                pass
-            _kw_proven_now = dict(str_lit.session_state.get("kw_proven") or {})
-            _kw_have = sum(
-                1 for _c in _kw_pick
-                if _c.split(":", 1)[0].strip().lower() in _kw_proven_now)
-            _kw_trace("INFO", "preflight",
-                      "%d account(s) picked, %d with a proven endpoint"
-                      % (len(_kw_pick), _kw_have))
-            str_lit.session_state["_kw_valid_pending"] = list(_kw_pick)
-            str_lit.session_state["_kw_only_t0"] = time.time()
-            _kw_trace("INFO", "validonly",
-                      "%d account(s) staged - submit after openers bind"
-                      % len(_kw_pick))
-            str_lit.success(
-                f"{len(_kw_pick)} account(s) staged for keyword-only scan. "
-                f"Submit runs after the open path is bound (next pass).")
-            if _kw_have == 0:
-                str_lit.warning(
-                    "No proven endpoint stored for these accounts yet. "
-                    "Scan will use discovery hosts until a VALID checker "
-                    "row has Host:/Port: in the report log.")
+            # v13.86 FIX KW-RACE-4 / KW-RACE-5: stage once per press. A second
+            # pass must not restage the same pick (that double-submitted the
+            # queue at 20:55:24 and 20:55:33 and left four starts with no hosts).
+            if str_lit.session_state.get("_kw_valid_armed"):
+                _kw_trace("INFO", "validonly",
+                          "press ignored - a staged batch is already armed")
+            else:
+                try:
+                    _kw_proven_load()
+                except Exception:
+                    pass
+                try:
+                    _kw_hydrate_proven_from_reports(list(_kw_pick))
+                except Exception:
+                    pass
+                _kw_proven_now = dict(str_lit.session_state.get("kw_proven") or {})
+                _kw_have = sum(
+                    1 for _c in _kw_pick
+                    if _c.split(":", 1)[0].strip().lower() in _kw_proven_now)
+                _kw_trace("INFO", "preflight",
+                          "%d account(s) picked, %d with a proven endpoint"
+                          % (len(_kw_pick), _kw_have))
+                str_lit.session_state["_kw_valid_pending"] = list(_kw_pick)
+                str_lit.session_state["_kw_valid_armed"] = True
+                str_lit.session_state["_kw_only_t0"] = time.time()
+                _kw_trace("INFO", "validonly",
+                          "%d account(s) staged - submit after openers bind"
+                          % len(_kw_pick))
+                str_lit.success(
+                    f"{len(_kw_pick)} account(s) staged for keyword-only scan. "
+                    f"Submit runs after the open path is bound.")
+                if _kw_have == 0:
+                    str_lit.warning(
+                        "No proven endpoint stored yet. Discovery hosts will be "
+                        "used until a VALID checker row carries Host:/Port:.")
         # ---- v13.86 FIX KW-PUMP-1: the pump, on every rerun, not on the press --
         try:
             _kw_t0 = float(str_lit.session_state.get("_kw_only_t0") or 0.0)
@@ -27380,9 +27389,9 @@ _kw_pop_try = _kw_pop_try_armed
 # @@ENDSUB 087.7
 
 # @@SUB 087.8 KW_ONLY_HANDOVER
-# v13.86 FIX KW-RACE-3 / KW-RACE-4: submit valid-only / staged scans ONLY after
-# all six names exist. Submitting at 087 started workers before get_servers and
-# the proven openers were bound; the trace stopped at handover with no start.
+# v13.86 FIX KW-RACE-3 / KW-RACE-4 / KW-RACE-5:
+# Submit staged picks only after all six names exist. Clear armed+pending in the
+# same step so a later rerun cannot restage/resubmit the same four accounts.
 _KW_HAND_SIX = ("get_servers", "host_conf", "_kw_imap_open_proven",
                 "_kw_pop_open_proven", "_kw_proven_get", "_kw_endpoint_get")
 _kw_hand_need = [_n for _n in _KW_HAND_SIX if _n not in globals()]
@@ -27408,6 +27417,7 @@ if _kw_pending_pick and not _kw_hand_need:
             _kw_ref += 1
     try:
         str_lit.session_state["_kw_valid_pending"] = []
+        str_lit.session_state["_kw_valid_armed"] = False
     except Exception:
         pass
     try:
@@ -27417,12 +27427,12 @@ if _kw_pending_pick and not _kw_hand_need:
     _kw_trace("INFO", "handover",
               "bound - submitted %d staged account(s) (refused %d)"
               % (_kw_sub, _kw_ref))
-    if _kw_sub:
-        try:
-            kw_drain(0.0)
-        except Exception:
-            pass
-        str_lit.rerun()
+    try:
+        kw_drain(0.0)
+    except Exception:
+        pass
+    # Do not st.rerun() here: a full rerun was able to restage on some presses.
+    # The valid-only pump below already drains and reruns while pending > 0.
 elif kw_pending() > 0:
     try:
         _kw_hand_t0 = float(str_lit.session_state.get("_kw_only_t0") or 0.0)
@@ -27432,12 +27442,11 @@ elif kw_pending() > 0:
         _kw_trace("INFO", "handover", "still missing %s - pass continues"
                   % ",".join(_kw_hand_need))
     elif _kw_hand_t0 and (time.time() - _kw_hand_t0) <= KW_ONLY_BUDGET:
-        _kw_trace("INFO", "handover", "all six bound - the queue resumes")
+        _kw_trace("INFO", "handover", "all six bound - draining live queue")
         try:
             kw_drain(0.0)
         except Exception:
             pass
-        str_lit.rerun()
 # @@ENDSUB 087.8
 
 def _kw_rescan_unscanned():
