@@ -18860,90 +18860,6 @@ if _kw_valid_on:
 # @@ENDSUB 087.6
 # @@ENDSUB 087.P2
 
-# @@SUB 087.7 KW_DIAL_TOLERANCE
-# v13.86 FIX KW-DIAL-READ-1: EVERY RUNG WAS DIALLED ON A 9-SECOND READ.
-#
-# The keyword opener gave each dial KW_CONNECT_TIMEOUT (10) and tls_connect()
-# turns that into a READ allowance of max(3.0, min(READ_FLOOR_DEFAULT 15.0,
-# 10 * 0.9)) = 9 seconds, which stays on the live socket. A dial has to fit a
-# TLS handshake, a greeting and a LOGIN inside those 9 seconds - and if it
-# survives, the entire select/search/fetch scan runs on the same 9 seconds.
-# With the wall at 60s the budget was gone after about six dead dials, so the
-# rung that answers was never reached and the account was written off as
-# unscanned. That is a connect-phase allowance being spent on a whole session.
-#
-# Two changes, and the ladder keeps its shape:
-#   * the dial is given _KW_DIAL_TO instead of KW_CONNECT_TIMEOUT, which lifts
-#     its own read to the 15s ceiling while the connect leg stays capped at 10s
-#     by CONNECT_FLOOR_DEFAULT;
-#   * once the login lands, the live socket is armed to _KW_DIAL_READ_TO so the
-#     scan that follows is not run on the connect allowance either.
-#
-# And the walls are widened to fit real dials rather than dead ones: the open
-# budget 60 -> 90, the plaintext floor 7 -> 12 (so the tail is still entered
-# with a real turn), the single retry floor 14 -> 20, and the POP3 wall 28 -> 45.
-# Only an account that is failing pays any of it.
-#
-# The helpers are wrapped, not rewritten: _kw_imap_try and _kw_pop_try are
-# resolved as globals by the openers at CALL time, so the rebind at the bottom
-# of this sub is what every dial from here on resolves. Block 087 is untouched.
-_KW_DIAL_TO = 30             # connect-phase allowance handed to one dial
-_KW_DIAL_READ_TO = 30.0      # read allowance armed on the LIVE socket
-_KW_OPEN_BUDGET = 90.0       # rebind of the 60s wall - room for three real dials
-_KW_PLAIN_FLOOR = 12.0       # rebind - the plaintext tail keeps a real turn
-_KW_RETRY_FLOOR = 20.0       # rebind - the one best-rung retry gets the same
-KW_POP_BUDGET = 45.0         # rebind of the 28s POP3 wall
-
-
-def _kw_arm_read(mail, seconds):
-    """Put a read allowance on a LIVE dial. Best effort, never raises.
-
-    v13.86 FIX KW-DIAL-READ-1: the scan that follows the login reads mail
-    through this same socket, so the connect allowance cannot be left on it.
-    A wrapper without a settable socket is left as it was rather than turned
-    into a failed dial here.
-    """
-    try:
-        to = float(seconds)
-    except Exception:
-        to = _KW_DIAL_READ_TO
-    try:
-        mail.timeout = to
-    except Exception:
-        pass
-    try:
-        if getattr(mail, "sock", None) is not None:
-            mail.sock.settimeout(to)
-    except Exception:
-        pass
-
-
-def _kw_imap_try_tolerant(host, port, mode, px, email, password, ins, to=None):
-    """_kw_imap_try with the dial allowance widened and the read armed."""
-    _to = int(to or _KW_DIAL_TO)
-    mail, err, obj = _kw_imap_try_base(host, port, mode, px, email, password,
-                                       ins, to=_to)
-    if mail is not None:
-        _kw_arm_read(mail, _KW_DIAL_READ_TO)
-    return mail, err, obj
-
-
-def _kw_pop_try_tolerant(host, port, mode, px, email, password, ins, to=None):
-    """The POP3 twin of _kw_imap_try_tolerant."""
-    _to = int(to or _KW_DIAL_TO)
-    mail, err, obj = _kw_pop_try_base(host, port, mode, px, email, password,
-                                      ins, to=_to)
-    if mail is not None:
-        _kw_arm_read(mail, _KW_DIAL_READ_TO)
-    return mail, err, obj
-
-
-_kw_imap_try_base = _kw_imap_try
-_kw_pop_try_base = _kw_pop_try
-_kw_imap_try = _kw_imap_try_tolerant
-_kw_pop_try = _kw_pop_try_tolerant
-# @@ENDSUB 087.7
-
 # @@SUB 087.P3 CREDENTIALS_SORTER
 # ==========================================================================
 # v13.86 - THE CREDENTIALS SORTER
@@ -26743,6 +26659,85 @@ def _kw_pop_open_proven(email, password, hosts, proxies, trace, ins, proven=None
 # are what every scan from here on resolves.
 _kw_imap_open = _kw_imap_open_proven
 _kw_pop_open = _kw_pop_open_proven
+
+# @@SUB 087.7 KW_SCAN_READ_ALLOWANCE
+# v13.86 FIX KW-SCAN-READ-1: THE SCAN RAN ON THE DIAL'S READ ALLOWANCE.
+#
+# _kw_imap_try and _kw_pop_try open with KW_CONNECT_TIMEOUT (10) and
+# tls_connect() turns that into a READ allowance of max(3.0, min(
+# READ_FLOOR_DEFAULT 15.0, 10 * 0.9)) = 9 seconds, which stays on the live
+# socket. The dial is fine at that - the trace shows a dead IMAP host answering
+# nothing in ~12s, which is the host, not the allowance. What is NOT fine is
+# that the session is then handed straight to the scan, so the select, the
+# search and EVERY body fetch run on the same 9-second read. One slow message
+# mid-window ends the account with a TimeoutError that reads as "could not be
+# opened", and the whole mailbox is written off.
+#
+# So the dial is left exactly as it is and only the LIVE socket is re-armed,
+# once the login has landed: _KW_SCAN_READ_TO (30s) covers the reading that
+# follows, and the connect-phase allowance stops being spent on it.
+#
+# The walls are widened a little to match, because the dial cost has not
+# changed and the plaintext/POP3 tail still has to get a turn after six dead
+# IMAP rungs: open budget 60 -> 75, plaintext floor 7 -> 10, retry floor
+# 14 -> 16, POP3 wall 28 -> 35. Only a failing account pays any of it.
+#
+# The helpers are wrapped, not rewritten. The openers resolve _kw_imap_try and
+# _kw_pop_try as globals at CALL time, so the rebind at the bottom of this sub
+# is what every dial from here on resolves. Block 087 is untouched.
+_KW_SCAN_READ_TO = 30.0      # read allowance armed on the LIVE socket
+_KW_OPEN_BUDGET = 75.0       # rebind of the 60s wall
+_KW_PLAIN_FLOOR = 10.0       # rebind - the plaintext tail keeps a real turn
+_KW_RETRY_FLOOR = 16.0       # rebind - the one best-rung retry gets the same
+KW_POP_BUDGET = 35.0         # rebind of the 28s POP3 wall
+
+
+def _kw_arm_read(mail, seconds):
+    """Put a read allowance on a LIVE session. Best effort, never raises.
+
+    v13.86 FIX KW-SCAN-READ-1: the scan that follows the login reads mail
+    through this same socket, so the connect allowance cannot be left on it.
+    A wrapper without a settable socket is left as it was rather than turned
+    into a failed dial here.
+    """
+    try:
+        to = float(seconds)
+    except Exception:
+        to = _KW_SCAN_READ_TO
+    try:
+        mail.timeout = to
+    except Exception:
+        pass
+    try:
+        if getattr(mail, "sock", None) is not None:
+            mail.sock.settimeout(to)
+    except Exception:
+        pass
+
+
+def _kw_imap_try_armed(host, port, mode, px, email, password, ins, to=None):
+    """_kw_imap_try, with the read re-armed once the login has landed."""
+    mail, err, obj = _kw_imap_try_base(host, port, mode, px, email, password,
+                                       ins, to=to)
+    if mail is not None:
+        _kw_arm_read(mail, _KW_SCAN_READ_TO)
+    return mail, err, obj
+
+
+def _kw_pop_try_armed(host, port, mode, px, email, password, ins, to=None):
+    """The POP3 twin of _kw_imap_try_armed."""
+    mail, err, obj = _kw_pop_try_base(host, port, mode, px, email, password,
+                                      ins, to=to)
+    if mail is not None:
+        _kw_arm_read(mail, _KW_SCAN_READ_TO)
+    return mail, err, obj
+
+
+_kw_imap_try_base = _kw_imap_try
+_kw_pop_try_base = _kw_pop_try
+_kw_imap_try = _kw_imap_try_armed
+_kw_pop_try = _kw_pop_try_armed
+# @@ENDSUB 087.7
 
 
 def _kw_rescan_unscanned():
