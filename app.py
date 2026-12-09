@@ -18702,6 +18702,20 @@ def kw_drain(wait=0.0):
 # a same-pass batch on the page in the same pass - and v13.86 FIX KW-VALID-7 then
 # names the reason for the first one that did not open, so the next attempt is
 # diagnosable from the screen alone.
+#
+# v13.86 FIX KW-PUMP-1: THE PUMP WAS INSIDE THE PRESS, SO IT RAN ONCE AND STOPPED.
+# _kw_only_pump() drains a slice and then calls st.rerun() - and a rerun never
+# sets _kw_go, so on the rerun this block skipped straight past the only call
+# site and the queue sat there with nobody collecting it. That is the whole of
+# "it says 3 account(s) queued and nothing runs", and it is also why no button
+# to run the queue could be found: the automatic path died on the first cycle
+# and the manual one only existed inside the press branch.
+#
+# The arm (_kw_only_t0) is read OUTSIDE the press now. It is set on the press
+# and it drives the pump from every rerun until the queue empties or
+# KW_ONLY_BUDGET is spent, at which point the arm is dropped and the manual
+# Refresh button is what is left. Nothing about what a scan does changes - only
+# the cadence that collects it.
 if _kw_valid_on:
     str_lit.markdown("##### 🔁 Scan already-valid mail - no credential re-check")
     str_lit.caption(
@@ -18722,7 +18736,6 @@ if _kw_valid_on:
     with _kwv2:
         str_lit.caption("")
         str_lit.caption("Worker pool and skip list above apply here as well.")
-
     _kw_pool_now = _kw_valid_pool(_kw_valid_src)
     if not _kw_pool_now:
         str_lit.info("That bucket is empty for this user. Run the engine first, "
@@ -18735,7 +18748,6 @@ if _kw_valid_on:
                     if c in _kw_opts]
         if _kw_keep != list(str_lit.session_state.get("bb_kw_valid_pick") or []):
             str_lit.session_state["bb_kw_valid_pick"] = _kw_keep
-
         # v13.86 FIX KW-VALID-6: the country map is built once per render and
         # bound into the label, so the list reads like the Inspector's.
         _kw_cmap_now = _kw_country_map()
@@ -18753,7 +18765,6 @@ if _kw_valid_on:
         if not _kw_pick:
             str_lit.caption("Nothing ticked - tick at least one account, or use "
                             "Select all.")
-
         _kw_words_now = str(
             str_lit.session_state.get("bb_kw_run_words") or "").strip()
         _kwb1, _kwb2, _kwb3 = str_lit.columns([0.28, 0.2, 0.52])
@@ -18773,7 +18784,6 @@ if _kw_valid_on:
                      "rewritten.")
         if not _kw_words_now:
             str_lit.caption("Type at least one keyword above before scanning.")
-
         if _kw_go:
             _kw_proven_now = dict(str_lit.session_state.get("kw_proven") or {})
             _kw_trace("INFO", "preflight",
@@ -18787,6 +18797,8 @@ if _kw_valid_on:
                     _kw_sub += 1
                 else:
                     _kw_ref += 1
+            # v13.86 FIX KW-PUMP-1: arming is all the press does now. The pump
+            # itself is driven from the block below, which runs on the rerun too.
             str_lit.session_state["_kw_only_t0"] = time.time()
             if _kw_sub:
                 _kw_trace("INFO", "validonly",
@@ -18798,46 +18810,53 @@ if _kw_valid_on:
             if _kw_ref:
                 str_lit.warning(f"{_kw_ref} account(s) could not be queued - the "
                                 f"pool refused them.")
-
-        _kw_left = kw_pending()
-        if _kw_left:
+        # ---- v13.86 FIX KW-PUMP-1: the pump, on every rerun, not on the press --
+        try:
+            _kw_t0 = float(str_lit.session_state.get("_kw_only_t0") or 0.0)
+        except Exception:
+            _kw_t0 = 0.0
+        _kw_armed = bool(_kw_t0) and (time.time() - _kw_t0) <= KW_ONLY_BUDGET
+        if _kw_t0 and not _kw_armed:
+            # The budget is spent: drop the arm so an idle page stops draining.
             try:
-                _kw_t0 = float(str_lit.session_state.get("_kw_only_t0") or 0.0)
+                str_lit.session_state["_kw_only_t0"] = 0.0
             except Exception:
-                _kw_t0 = 0.0
-            if _kw_t0 and (time.time() - _kw_t0) <= KW_ONLY_BUDGET:
-                str_lit.caption(f"**{_kw_left}** account(s) still being read - "
-                                f"the page refreshes itself until the queue "
-                                f"clears.")
-                _kw_only_pump()
-            else:
-                str_lit.caption(f"**{_kw_left}** account(s) are still being read "
-                                f"in the background. Press refresh, or reload the "
-                                f"page, to collect them.")
-                if str_lit.button("🔄 Refresh hits now", key="bb_kw_valid_refresh",
-                                  width="stretch"):
-                    kw_drain(0.0)
-                    str_lit.rerun()
+                pass
+        _kw_left = kw_pending()
+        if _kw_left and _kw_armed:
+            str_lit.caption(f"**{_kw_left}** account(s) still being read - "
+                            f"the page refreshes itself until the queue "
+                            f"clears.")
+            _kw_only_pump()
+        elif _kw_left:
+            str_lit.caption(f"**{_kw_left}** account(s) are still being read "
+                            f"in the background. Press refresh, or reload the "
+                            f"page, to collect them.")
+            if str_lit.button("🔄 Refresh hits now", key="bb_kw_valid_refresh",
+                              width="stretch"):
+                kw_drain(0.0)
+                str_lit.rerun()
         else:
             # v13.86 FIX KW-VALID-4: a batch that finished in the same pass is
             # collected here, so an instant unscanned still shows up at once.
             kw_drain(0.0)
-            # v13.86 FIX KW-VALID-7: and the reason for the first failure is put
-            # on the screen instead of staying behind the trace switch.
-            _kw_un_now = set(str_lit.session_state.get("kw_unscanned") or [])
-            _kw_failed = [c for c in _kw_pick if c in _kw_un_now]
-            if _kw_failed:
-                _kw_em = _kw_failed[0].split(":", 1)[0]
-                _kw_why = ""
-                for _ln in reversed(list(str_lit.session_state.get("kw_trace_full")
-                                         or [])[-120:]):
-                    if _kw_em in _ln:
-                        _kw_why = _ln.strip()
-                        break
-                str_lit.warning(
-                    f"{len(_kw_failed)} of {len(_kw_pick)} could not be opened and "
-                    f"are listed as unscanned. First: {_kw_em}"
-                    + (f" — {_kw_why}" if _kw_why else " — no reason traced."))
+            if _kw_go:
+                # v13.86 FIX KW-VALID-7: and the reason for the first failure is
+                # put on the screen instead of staying behind the trace switch.
+                _kw_un_now = set(str_lit.session_state.get("kw_unscanned") or [])
+                _kw_failed = [c for c in _kw_pick if c in _kw_un_now]
+                if _kw_failed:
+                    _kw_em = _kw_failed[0].split(":", 1)[0]
+                    _kw_why = ""
+                    for _ln in reversed(list(str_lit.session_state.get("kw_trace_full")
+                                             or [])[-120:]):
+                        if _kw_em in _ln:
+                            _kw_why = _ln.strip()
+                            break
+                    str_lit.warning(
+                        f"{len(_kw_failed)} of {len(_kw_pick)} could not be opened and "
+                        f"are listed as unscanned. First: {_kw_em}"
+                        + (f" — {_kw_why}" if _kw_why else " — no reason traced."))
 # @@ENDSUB 087.6
 # @@ENDSUB 087.P2
 
@@ -27321,12 +27340,17 @@ if start_engine_btn:
     # @@SUB 106.1 KW_RUN_RESET_LEFT
     str_lit.session_state["kw_scan_settled"] = False
     str_lit.session_state["kw_scan_left"] = 0
-    str_lit.session_state["kw_proven"] = {}
-    # v13.86 FIX KW-PROVEN-KEEP-1: do NOT clear kw_proven here. The valid-only
-    # keyword scan and Re-scan need the Host:Port the last VALID verdict won on.
-    # Wiping it at every checker start forced every no-recheck open onto a cold
-    # ISP ladder and marked the pick UNSCANNED. Cap is still enforced inside
-    # _kw_note_proven. Hit/trace counters above still reset per run.
+    # v13.86 FIX KW-PROVEN-KEEP-1: kw_proven is NOT cleared here. The valid-only
+    # keyword scan and Re-scan need the Host:Port the last VALID verdict won on,
+    # and clearing it at every checker start forced every no-recheck open onto a
+    # cold ISP ladder and marked the pick UNSCANNED.
+    # v13.86 FIX KW-PROVEN-KEEP-2: the clear had been re-added under this exact
+    # comment, so the note described the code that was not there. The map now
+    # survives a run as the comment always claimed. Staleness cannot run away:
+    # _kw_note_proven() overwrites an account's entry on its next VALID verdict
+    # and enforces _KW_PROVEN_MAX, and a wrong entry is only ever dialled first,
+    # never trusted - the ladder falls straight through it. Hit/trace counters
+    # above still reset per run.
     # @@ENDSUB 106.1
     try:
         str_lit.session_state.pop("_kw_rescan_until", None)
