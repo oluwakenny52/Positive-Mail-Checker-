@@ -16315,8 +16315,10 @@ KW_ISP_HOSTS = {
     "suddenlink.net": (["imap.suddenlink.net"], ["pop.suddenlink.net"]),
     "mchsi.com": (["mail.mchsi.com"], ["mail.mchsi.com"]),
     "rcn.com": (["mail.rcn.com"], ["mail.rcn.com"]),
-    "netzero.net": (["imap.netzero.net"], ["pop.netzero.net"]),
-    "netzero.com": (["imap.netzero.net"], ["pop.netzero.net"]),
+    "netzero.net": (["imap.netzero.net", "mail.netzero.com"],
+                    ["pop3.netzero.com", "pop.netzero.com", "pop.netzero.net"]),
+    "netzero.com": (["imap.netzero.net", "mail.netzero.com"],
+                    ["pop3.netzero.com", "pop.netzero.com", "pop.netzero.net"]),
     "juno.com": (["imap.netzero.net"], ["pop.netzero.net"]),
     "earthlink.net": (["imap.earthlink.net"], ["pop.earthlink.net"]),
 }
@@ -26802,6 +26804,107 @@ def _kw_endpoint_put(dom, proto, rung):
         pass
 
 
+def _kw_proven_path():
+    try:
+        return user_file("kw_proven.json")
+    except Exception:
+        return "kw_proven.json"
+
+
+def _kw_proven_load():
+    """Load this user's proven endpoints from disk into session_state."""
+    path = _kw_proven_path()
+    try:
+        if not os.path.exists(path):
+            return dict(str_lit.session_state.get("kw_proven") or {})
+        with open(path, encoding="utf-8") as _fh:
+            data = json.load(_fh)
+        if not isinstance(data, dict):
+            return dict(str_lit.session_state.get("kw_proven") or {})
+        cur = dict(str_lit.session_state.get("kw_proven") or {})
+        for k, v in data.items():
+            if isinstance(v, dict) and v.get("host"):
+                cur[str(k).strip().lower()] = {
+                    "host": str(v.get("host") or ""),
+                    "port": int(v.get("port") or 0),
+                    "proto": str(v.get("proto") or "imap"),
+                    "mode": str(v.get("mode") or "ssl"),
+                }
+        str_lit.session_state["kw_proven"] = cur
+        return cur
+    except Exception:
+        return dict(str_lit.session_state.get("kw_proven") or {})
+
+
+def _kw_proven_save():
+    """Persist session kw_proven for this user."""
+    path = _kw_proven_path()
+    try:
+        data = dict(str_lit.session_state.get("kw_proven") or {})
+        tmp = path + ".tmp"
+        with file_write_lock:
+            with open(tmp, "w", encoding="utf-8") as _fh:
+                json.dump(data, _fh, indent=1)
+            os.replace(tmp, path)
+    except Exception:
+        pass
+
+
+def _kw_hydrate_proven_from_reports(combos=None):
+    """Fill kw_proven from VALID/APP rows in report_entries (Host:/Port:)."""
+    try:
+        rows = list(str_lit.session_state.get("report_entries") or [])
+    except Exception:
+        rows = []
+    want = None
+    if combos:
+        want = set()
+        for c in combos:
+            try:
+                want.add(str(c).split(":", 1)[0].strip().lower())
+            except Exception:
+                pass
+    try:
+        cur = dict(str_lit.session_state.get("kw_proven") or {})
+    except Exception:
+        cur = {}
+    for row in rows:
+        if not isinstance(row, dict):
+            continue
+        st = str(row.get("Status") or row.get("status") or "").lower()
+        if "valid" not in st and "app" not in st:
+            continue
+        email = str(row.get("Email") or row.get("email") or "").strip().lower()
+        if not email and row.get("combo"):
+            email = str(row.get("combo")).split(":", 1)[0].strip().lower()
+        if not email:
+            continue
+        if want is not None and email not in want:
+            continue
+        if email in cur and cur[email].get("host"):
+            continue
+        detail = str(
+            row.get("Detail")
+            or row.get("detail")
+            or row.get("Under-The-Hood Background Trace")
+            or ""
+        )
+        if "Host:" not in detail:
+            continue
+        before = dict(cur)
+        try:
+            _kw_note_proven(email + ":", detail)
+            cur = dict(str_lit.session_state.get("kw_proven") or {})
+        except Exception:
+            cur = before
+    try:
+        str_lit.session_state["kw_proven"] = cur
+        _kw_proven_save()
+    except Exception:
+        pass
+    return cur
+
+
 def _kw_proven_get(email, proven=None):
     """The endpoint this account's verdict was won on, or None.
 
@@ -26900,6 +27003,10 @@ def _kw_note_proven(combo, detail):
     except Exception:
         pass
     _kw_endpoint_put(_kw_domain_of(_key), _proto, (_h.group(1), _port, _mode))
+    try:
+        _kw_proven_save()
+    except Exception:
+        pass
 
 
 def _kw_imap_rungs(email, hosts, proven=None):
@@ -28945,9 +29052,24 @@ if start_engine_btn:
                             # providers that refuse 993. _kw_note_proven() stores
                             # host:port:transport from the verdict detail (block 105)
                             # and the opener tries exactly that, once, first.
+                            # v13.86 FIX KW-PROVEN-3: record the winning host on
+                            # EVERY VALID/APP verdict, not only when a keyword
+                            # scan is also queued. Valid-only scan needs this.
+                            try:
+                                _kw_combo_now = str(
+                                    res.get("combo")
+                                    or ((_kw_entry or {}).get("combo") if isinstance(_kw_entry, dict) else "")
+                                    or _kw_scan_line
+                                    or ""
+                                )
+                                _st_now = str(res.get("status") or "").lower()
+                                if _kw_combo_now and _st_now in (
+                                        "valid", "need_app_password", "app"):
+                                    _kw_note_proven(_kw_combo_now, res.get("detail"))
+                            except Exception:
+                                pass
                             if _kw_scan_line:
                                 try:
-                                    _kw_note_proven(_kw_scan_line, res.get("detail"))
                                     kw_scan_submit(_kw_scan_line, _kw_entry)
                                 except Exception as _kwe:
                                     _kw_trace("ERR", "submit", str(_kwe)[:200])
