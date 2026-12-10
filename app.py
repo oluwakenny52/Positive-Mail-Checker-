@@ -29056,15 +29056,32 @@ if start_engine_btn:
                             # EVERY VALID/APP verdict, not only when a keyword
                             # scan is also queued. Valid-only scan needs this.
                             try:
+                                _entry_combo = ""
+                                if isinstance(_kw_entry, dict):
+                                    _entry_combo = str(
+                                        _kw_entry.get("combo")
+                                        or _kw_entry.get("Email:Password")
+                                        or ""
+                                    ).strip()
+                                _em_fb = str(res.get("email") or "").strip()
+                                _pw_fb = str(res.get("password") or "").strip()
+                                _built_combo = f"{_em_fb}:{_pw_fb}" if _em_fb else ""
                                 _kw_combo_now = str(
                                     res.get("combo")
-                                    or ((_kw_entry or {}).get("combo") if isinstance(_kw_entry, dict) else "")
+                                    or _entry_combo
+                                    or res.get("line")
                                     or _kw_scan_line
+                                    or _built_combo
                                     or ""
+                                ).strip()
+                                _st_raw = str(res.get("status") or "").strip().lower()
+                                _is_proven_status = (
+                                    st_val in (VALID, APP)
+                                    or _st_raw in ("valid", "app", "need_app_password")
+                                    or "valid" in _st_raw
+                                    or "app" in _st_raw
                                 )
-                                _st_now = str(res.get("status") or "").lower()
-                                if _kw_combo_now and _st_now in (
-                                        "valid", "need_app_password", "app"):
+                                if _kw_combo_now and _is_proven_status:
                                     _kw_note_proven(_kw_combo_now, res.get("detail"))
                             except Exception:
                                 pass
