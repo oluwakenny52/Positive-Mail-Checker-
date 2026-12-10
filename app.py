@@ -18944,6 +18944,11 @@ if _kw_valid_on:
                     str_lit.warning(
                         "No proven endpoint stored yet. Discovery hosts will be "
                         "used until a VALID checker row carries Host:/Port:.")
+                
+                # 🔥 THIS WAS MISSING: Force Streamlit to reload so the background 
+                # worker can pick up the staged accounts and show the progress bar.
+                str_lit.rerun()
+
         # ---- v13.86 FIX KW-PUMP-1: the pump, on every rerun, not on the press --
         try:
             _kw_t0 = float(str_lit.session_state.get("_kw_only_t0") or 0.0)
