@@ -16476,13 +16476,7 @@ def _kw_valid_label(combo, cmap):
     return ("%s · %s %s" % (_email, _kw_flag_of(_country), _code or _country)).strip()
 
 def _kw_only_pump():
-    """Drain what has landed, repaint, and keep the page moving while scans run.
-
-    The scans are pool threads, so they survive a rerun - the rerun is only how
-    the page collects them. Bounded by KW_ONLY_BUDGET so a wedged host cannot
-    spin the browser for ever; past the budget the panel offers a manual
-    refresh instead and the workers finish on their own.
-    """
+    """Drain what has landed, repaint, and keep the page moving while scans run."""
     try:
         _t0 = float(str_lit.session_state.get("_kw_only_t0") or 0.0)
     except Exception:
@@ -16491,15 +16485,14 @@ def _kw_only_pump():
         _t0 = time.time()
         str_lit.session_state["_kw_only_t0"] = _t0
     _elapsed = time.time() - _t0
-    # v13.86 FIX KW-PROBE-1: and the decision is printed. Every early return below
-    # used to be silent, so an empty queue, a missing name and a slow scan were
-    # the same three blank lines on the panel.
+    
     _kw_pump_missing = [n for n in ("get_servers", "host_conf",
                                     "_kw_imap_open_proven", "_kw_pop_open_proven",
                                     "_kw_proven_get", "_kw_endpoint_get")
                         if n not in globals()]
     _kw_trace("INFO", "pump", "pending=%d elapsed=%.1f missing=%s"
               % (kw_pending(), _elapsed, ",".join(_kw_pump_missing) or "-"))
+              
     if kw_pending() <= 0:
         str_lit.session_state["_kw_only_t0"] = 0.0
         kw_drain(0.0)
@@ -16507,26 +16500,18 @@ def _kw_only_pump():
     if _elapsed > KW_ONLY_BUDGET:
         kw_drain(0.0)
         return
-    # v13.86 FIX KW-RACE-2: A RERUN HERE ABORTS THE PASS AT 087, AND THE NAMES
-    # THE WORKERS ARE WAITING FOR ARE DEFINED BELOW IT.
-    #
-    # _kw_scan_pure() needs get_servers, host_conf, the two openers and the
-    # proven/endpoint helpers. Those live in blocks 093 and 105 - under this
-    # point - so while a pass dies here they are never bound. The pump used to
-    # rerun unconditionally, so every pass died here, and the gate in the worker
-    # burned its whole six seconds and gave up: that is the 14:38, 14:39 and
-    # 14:40 pattern, six seconds each, and it cannot be cured by waiting longer.
-    #
-    # So while any of them is missing this pass is NOT rerun. It runs on to the
-    # end of the file, binds all six, and 087.8 below - which sits under 105 -
-    # picks the queue back up from there. Once they exist the guard never fires
-    # again for the life of the process and the pump drives exactly as before.
     if not all(n in globals() for n in (
             "get_servers", "host_conf", "_kw_imap_open_proven",
             "_kw_pop_open_proven", "_kw_proven_get", "_kw_endpoint_get")):
         return
-    kw_drain(min(KW_ONLY_DRAIN, max(1.0, KW_ONLY_BUDGET - _elapsed)))
+        
+    # Do a quick drain (0.0 seconds) so we don't block the UI thread
+    kw_drain(0.0)
+    render_kw_panel()
+    
     if kw_pending() > 0:
+        # Sleep briefly so the user can see the progress bar update, then rerun
+        time.sleep(0.5)
         str_lit.rerun()
     else:
         str_lit.session_state["_kw_only_t0"] = 0.0
@@ -26581,62 +26566,6 @@ _kw_imap_try = _kw_imap_try_armed
 _kw_pop_try = _kw_pop_try_armed
 # @@ENDSUB 087.7
 
-# @@SUB 087.8 KW_ONLY_HANDOVER
-_KW_HAND_SIX = ("get_servers", "host_conf", "_kw_imap_open_proven",
-                "_kw_pop_open_proven", "_kw_proven_get", "_kw_endpoint_get")
-_kw_hand_need = [_n for _n in _KW_HAND_SIX if _n not in globals()]
-_kw_pending_pick = []
-try:
-    _kw_pending_pick = list(str_lit.session_state.get("_kw_valid_pending") or [])
-except Exception:
-    _kw_pending_pick = []
-if _kw_pending_pick and not _kw_hand_need:
-    try:
-        _kw_proven_load()
-    except Exception:
-        pass
-    try:
-        _kw_hydrate_proven_from_reports(_kw_pending_pick)
-    except Exception:
-        pass
-    _kw_sub, _kw_ref = 0, 0
-    for _kw_combo in list(_kw_pending_pick):
-        if kw_scan_resubmit(_kw_combo, None, force=True):
-            _kw_sub += 1
-        else:
-            _kw_ref += 1
-    try:
-        str_lit.session_state["_kw_valid_pending"] = []
-        str_lit.session_state["_kw_valid_armed"] = False
-    except Exception:
-        pass
-    try:
-        str_lit.session_state["_kw_only_t0"] = time.time()
-    except Exception:
-        pass
-    _kw_trace("INFO", "handover",
-              "bound - submitted %d staged account(s) (refused %d)"
-              % (_kw_sub, _kw_ref))
-    try:
-        kw_drain(0.0)
-    except Exception:
-        pass
-elif kw_pending() > 0:
-    try:
-        _kw_hand_t0 = float(str_lit.session_state.get("_kw_only_t0") or 0.0)
-    except Exception:
-        _kw_hand_t0 = 0.0
-    if _kw_hand_need:
-        _kw_trace("INFO", "handover", "still missing %s - pass continues"
-                  % ",".join(_kw_hand_need))
-    elif _kw_hand_t0 and (time.time() - _kw_hand_t0) <= KW_ONLY_BUDGET:
-        _kw_trace("INFO", "handover", "all six bound - draining live queue")
-        try:
-            kw_drain(0.0)
-        except Exception:
-            pass
-# @@ENDSUB 087.8
-
 def _kw_rescan_unscanned():
     try:
         pending = list(str_lit.session_state.get("kw_unscanned") or [])
@@ -27046,14 +26975,9 @@ if not STATE.get("run_active"):
     except Exception:
         _rescan_until = 0.0
     if _rescan_until:
-        while time.time() < _rescan_until:
+        if time.time() < _rescan_until and kw_pending() > 0:
             try:
-                if not kw_pending():
-                    break
-            except Exception:
-                break
-            try:
-                kw_drain()
+                kw_drain(0.0)
             except Exception:
                 pass
             try:
@@ -27061,18 +26985,20 @@ if not STATE.get("run_active"):
             except Exception:
                 pass
             time.sleep(0.5)
-        try:
-            str_lit.session_state.pop("_kw_rescan_until", None)
-        except Exception:
-            pass
-        try:
-            kw_drain()
-        except Exception:
-            pass
-        try:
-            render_kw_panel()
-        except Exception:
-            pass
+            str_lit.rerun()
+        else:
+            try:
+                str_lit.session_state.pop("_kw_rescan_until", None)
+            except Exception:
+                pass
+            try:
+                kw_drain(0.0)
+            except Exception:
+                pass
+            try:
+                render_kw_panel()
+            except Exception:
+                pass
 
 
 class _NullUI:
@@ -27557,7 +27483,6 @@ if start_engine_btn:
                     except Exception:
                         pass
                 clear_task_cfg()
-
 # @@END 105 RUN_TRIGGER_UI
 
 # @@BLOCK 106 RUN_LOOP deps=009,014,083,105
