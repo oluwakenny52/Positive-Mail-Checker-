@@ -740,42 +740,26 @@ PROBE_TIMEOUT_DEFAULT = 8.0
 PROXY_PRECHECK_TIMEOUT_DEFAULT = 5
 CONNECT_FLOOR_DEFAULT = 10.0
 READ_FLOOR_DEFAULT = 15.0
-# v13.72: CONNECT_FLOOR_MIN was here and is gone. It was 10.0 and identical to
-# CONNECT_FLOOR_DEFAULT, and nothing in app.py or engine.py read it - the connect
-# cap is written as min(CONNECT_FLOOR_DEFAULT, ...) at every site, never as a
-# separate floor.
-#
-# v13.86 FIX DEAD-1: READ_FLOOR_MIN went the same way, and with a worse alibi -
-# this comment used to claim it "IS read (blocks 065 and 066)". The v13.86
-# FLOOR-1 fix rewrote both of those blocks to max(3.0, float(to)) and the
-# constant has been unreferenced ever since, so a reader following the comment
-# found a live-looking floor that nothing consults. The read cap is
-# READ_FLOOR_DEFAULT, applied as a min() in blocks 060 and 061.
-ATTEMPT_TIMEOUT_NORMAL = 15
-ATTEMPT_TIMEOUT_FAST = 10
-ATTEMPT_TIMEOUT_DEEP = 20
-# v13.86 FIX KW-NOCAP-4: no folder cap means long folder trees; 150s cut a
-# 27-folder account mid-scan and still called it clean.
-DEADLINE_NORMAL = 600.0
+ATTEMPT_TIMEOUT_NORMAL = 10
+ATTEMPT_TIMEOUT_FAST = 5
+ATTEMPT_TIMEOUT_DEEP = 15
+DEADLINE_NORMAL = 180.0
 DEADLINE_FAST = 60.0
 DEADLINE_DEEP = 240.0
 WORKERS_NORMAL = 12
 WORKERS_FAST = 30
 WORKERS_DEEP = 8
-# FIX SPEED-1: 8.0 / 1.5 / 15.0 meant a 4-rung account carried a 63s floor and a
-# 7-rung one 99s - always. A rung that fails in 200ms does not need 8s of
-# headroom, so the floor was pure padding and the Deadline slider could not bite.
-RUNG_COST_MIN = 5.0
-RUNG_COST_MAX = 12.0
+RUNG_COST_MIN = 3.0
+RUNG_COST_MAX = 8.0
 WORK_FLOOR_FACTOR = 1.0
-WORK_FLOOR_PAD = 10.0
+WORK_FLOOR_PAD = 5.0
 ROTATE_SETTLE = 0.4
 SLOW_RETRY_BACKOFF = 1.2
 SAME_HOST_RETRIES_DEFAULT = 1
 FAILURE_COOLDOWN_DEFAULT = 45.0
 WORKER_FUTURE_PAD = 60
 GEO_CACHE_TTL = 600
-LEGACY_RUNG_TIMEOUT = 8.0
+LEGACY_RUNG_TIMEOUT = 5.0
 LEGACY_PORTS = (143, 110)
 GEO_FAIL_TTL = 300.0
 GEO_MIN_INTERVAL = 60.0 / 45.0
@@ -26556,11 +26540,11 @@ _kw_imap_open = _kw_imap_open_proven
 _kw_pop_open = _kw_pop_open_proven
 
 # @@SUB 087.7 KW_SCAN_READ_ALLOWANCE
-_KW_SCAN_READ_TO = 30.0
-_KW_OPEN_BUDGET = 75.0
-_KW_PLAIN_FLOOR = 10.0
-_KW_RETRY_FLOOR = 16.0
-KW_POP_BUDGET = 35.0
+_KW_SCAN_READ_TO = 15.0
+_KW_OPEN_BUDGET = 30.0
+_KW_PLAIN_FLOOR = 5.0
+_KW_RETRY_FLOOR = 10.0
+KW_POP_BUDGET = 20.0
 
 def _kw_arm_read(mail, seconds):
     try:
