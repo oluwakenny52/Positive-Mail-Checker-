@@ -16476,7 +16476,6 @@ def _kw_valid_label(combo, cmap):
     return ("%s · %s %s" % (_email, _kw_flag_of(_country), _code or _country)).strip()
 
 def _kw_only_pump():
-    """Drain what has landed, repaint, and keep the page moving while scans run."""
     try:
         _t0 = float(str_lit.session_state.get("_kw_only_t0") or 0.0)
     except Exception:
@@ -16486,13 +16485,13 @@ def _kw_only_pump():
         str_lit.session_state["_kw_only_t0"] = _t0
     _elapsed = time.time() - _t0
     
-    _kw_pump_missing = [n for n in ("get_servers", "host_conf",
-                                    "_kw_imap_open_proven", "_kw_pop_open_proven",
-                                    "_kw_proven_get", "_kw_endpoint_get")
-                        if n not in globals()]
-    _kw_trace("INFO", "pump", "pending=%d elapsed=%.1f missing=%s"
-              % (kw_pending(), _elapsed, ",".join(_kw_pump_missing) or "-"))
-              
+    # If the script hasn't reached Block 093 yet, DO NOTHING. 
+    # Wait for the next natural page load.
+    if not all(n in globals() for n in (
+            "get_servers", "host_conf", "_kw_imap_open_proven",
+            "_kw_pop_open_proven", "_kw_proven_get", "_kw_endpoint_get")):
+        return
+        
     if kw_pending() <= 0:
         str_lit.session_state["_kw_only_t0"] = 0.0
         kw_drain(0.0)
@@ -16500,21 +16499,10 @@ def _kw_only_pump():
     if _elapsed > KW_ONLY_BUDGET:
         kw_drain(0.0)
         return
-    if not all(n in globals() for n in (
-            "get_servers", "host_conf", "_kw_imap_open_proven",
-            "_kw_pop_open_proven", "_kw_proven_get", "_kw_endpoint_get")):
-        return
         
-    # Do a quick drain (0.0 seconds) so we don't block the UI thread
     kw_drain(0.0)
     render_kw_panel()
-    
-    if kw_pending() > 0:
-        # Sleep briefly so the user can see the progress bar update, then rerun
-        time.sleep(0.5)
-        str_lit.rerun()
-    else:
-        str_lit.session_state["_kw_only_t0"] = 0.0
+    # DO NOT call st.rerun() here. Let the UI stay stable.
 
 section_title("🔎", "Keyword Hits",
               "find words you care about in every valid inbox - as the run goes, "
@@ -26434,34 +26422,22 @@ def _kw_rescan_unscanned():
         str_lit.session_state["_kw_rescan_flash"] = (
             "warning", "Turn on the keyword scan and set keywords first.")
         return
-    sent, kept = 0, []
-    for _combo in pending:
-        if kw_scan_resubmit(_combo):
-            sent += 1
-        else:
-            kept.append(_combo)
+
+    # Stage the accounts to be submitted later in Block 105
+    _curr = list(str_lit.session_state.get("_kw_valid_pending") or [])
+    _curr.extend(pending)
+    str_lit.session_state["_kw_valid_pending"] = list(dict.fromkeys(_curr))
+
     try:
-        str_lit.session_state["kw_unscanned"] = kept
-        str_lit.session_state["kw_unscanned_n"] = len(kept)
+        str_lit.session_state["kw_unscanned"] = []
+        str_lit.session_state["kw_unscanned_n"] = 0
     except Exception:
         pass
-    if sent:
-        try:
-            str_lit.session_state["_kw_rescan_until"] = time.time() + _KW_RESCAN_MAX
-        except Exception:
-            pass
-        str_lit.session_state["_kw_rescan_flash"] = (
-            "success",
-            f"Re-queued **{sent}** of {len(pending)} unscanned account(s) for the "
-            f"scan only - no re-check, no new verdict. They open the endpoint the "
-            f"verdict already won on first, then the endpoint another account on "
-            f"the same domain already opened, then 143/110 plaintext, and the "
-            f"list below empties as each one is read. A retry that fails again "
-            f"comes straight back onto it.")
-    else:
-        str_lit.session_state["_kw_rescan_flash"] = (
-            "warning", "Nothing could be queued - the scan pool refused them. Try "
-            "again in a moment.")
+
+    str_lit.session_state["_kw_rescan_flash"] = (
+        "success",
+        f"Re-queued **{len(pending)}** unscanned account(s) for the scan only.")
+    str_lit.rerun()
 
 def _kw_filter_options(rows):
     _a, _k = [], []
@@ -26894,6 +26870,19 @@ if stop_engine_btn:
         _stop_rec = {}
     if _stop_rec.get("state") == "running":
         runstate.note("Stopped by user (Stop button)")
+        str_lit.rerun()
+
+if not start_engine_btn:
+    # Submit any staged keyword scans. We do this HERE because Block 093
+    # has already run, so get_servers is finally bound.
+    _kw_pend = list(str_lit.session_state.get("_kw_valid_pending") or [])
+    if _kw_pend:
+        _sub = 0
+        for _kw_combo in _kw_pend:
+            if kw_scan_resubmit(_kw_combo, None, force=True):
+                _sub += 1
+        str_lit.session_state["_kw_valid_pending"] = []
+        str_lit.session_state["_kw_rescan_until"] = time.time() + 180.0
         str_lit.rerun()
 
 if not start_engine_btn and (str_lit.session_state.get("kw_hits_results")
