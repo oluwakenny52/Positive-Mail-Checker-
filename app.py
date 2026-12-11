@@ -26380,11 +26380,11 @@ _kw_imap_open = _kw_imap_open_proven
 _kw_pop_open = _kw_pop_open_proven
 
 # @@SUB 087.7 KW_SCAN_READ_ALLOWANCE
-_KW_SCAN_READ_TO = 15.0
-_KW_OPEN_BUDGET = 30.0
-_KW_PLAIN_FLOOR = 5.0
-_KW_RETRY_FLOOR = 10.0
-KW_POP_BUDGET = 20.0
+_KW_SCAN_READ_TO = 10.0
+_KW_OPEN_BUDGET = 15.0
+_KW_PLAIN_FLOOR = 3.0
+_KW_RETRY_FLOOR = 5.0
+KW_POP_BUDGET = 15.0
 
 def _kw_arm_read(mail, seconds):
     try:
@@ -26835,8 +26835,6 @@ if not STATE.get("run_active"):
                 kw_drain(0.0)
             except Exception:
                 pass
-            time.sleep(0.5)
-            str_lit.rerun()
         else:
             try:
                 str_lit.session_state.pop("_kw_rescan_until", None)
