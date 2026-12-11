@@ -23919,8 +23919,6 @@ def _check_account_core(email, password, conf, domain, proxy_pool, thread_state,
                 return None
             except ms_oauth.MsTokenRejected as tr:
                 if tr.verdict == "wrong_password":
-                    # force=True: AADSTS50126 is definitive.  Without it the IMAP
-                    # rung's APP (priority 1) suppressed this WRONG (priority 2).
                     note_verdict(WRONG, f"XOAUTH2 token {tr.code} -> wrong password",
                                  server, force=True)
                     trace_logs.append(f"{px_tag(px_used)} XOAUTH2 token rejected "
@@ -23939,7 +23937,6 @@ def _check_account_core(email, password, conf, domain, proxy_pool, thread_state,
                 return None
 
         def _rotate_to_fresh(px_used, seen_px, why, keep_node=False):
-            """keep_node=True holds the node that just REACHED the mail server."""
             if keep_node:
                 trace_logs.append(f"Keeping proxy ({why}) -> {px_tag(px_used)}")
                 return px_used, False
@@ -23951,50 +23948,6 @@ def _check_account_core(email, password, conf, domain, proxy_pool, thread_state,
             return px_used, False
 
         def _handle_app_or_wrong(st_val, proto, server, port, user, u_idx, px_used, seen_px):
-            """Shared body for the APP / WRONG verdict handling.
-
-            Returns (result_tuple_or_None, advance).
-              * result is not None      -> RETURN it
-              * advance is True         -> keep going (PROVISIONAL)
-              * advance is "retry_user" -> retry this host as the LOCAL PART
-
-            FIX P0-1 / P0-4: this helper previously carried a SECOND, unreachable
-            copy of the WRONG block after the first `return`, and the confirmation
-            gate counted only LOCAL hosts - while the current host was already in
-            tried_hosts.  On any domain whose only local candidate was one
-            imap.<domain> box the gate therefore confirmed on the FIRST rung and
-            a valid combo was reported WRONG without POP3, the sibling hosts or
-            143/110 ever being dialled.
-
-            FIX APP-1 (v13.75): THE APP GATE HAD THE IDENTICAL DEFECT, unfixed.
-            The WRONG branch below counts only LOCAL hosts, so a public host can
-            never decide the account - the APP branch counted EVERY host, so one
-            answer from a shared imap.gmail.com / outlook.office365.com confirmed
-            an APP verdict on the first rung and skipped the whole ladder for a
-            domain whose own mailboxes might have accepted the password. It is
-            local-only now, and the trace line reports the local count.
-
-            FIX RET-1 (v13.75): had_net / saw_retry were passed IN, returned
-            UNCHANGED beside the result, and unpacked by both callers back into
-            the same names - a four-tuple round-trip that carried no information
-            and invited the next reader to think the helper could change them.
-            They are gone; the result and the advance are the whole contract.
-
-            v13.86 FIX CONFIRM-FOREIGN-1: LOCAL-ONLY CONFIRMATION CAN NEVER
-            CONFIRM ON A PROVIDER-HOSTED DOMAIN.
-            ionos, hostinger, gmx and 1and1 serve thousands of customer domains
-            from their own names, so the ONLY host that ever answers is foreign -
-            _local_wrong stays empty forever, _confirmed stays False, and every
-            such account walks the entire ladder to exhaustion before the tail
-            returns the provisional answer anyway. Row 3 of the 02:03 export is
-            the proof: "WRONG on imap.hostinger.com -> PROVISIONAL (2 host(s)
-            agreed)" and it still kept dialling for another hundred seconds.
-            Worse, block 104's FIX FOREIGN-1 already accepts a SINGLE foreign
-            answer as the final verdict, so the gate was stricter than the
-            verdict it feeds. Two independent hosts agreeing - local or not - now
-            confirm. The local count is still printed, because it is still the
-            stronger evidence.
-            """
             if st_val == APP:
                 xres = try_ms_xoauth2(server, px_used, attempt_to_ref[0], err_text)
                 if xres:
@@ -24014,14 +23967,13 @@ def _check_account_core(email, password, conf, domain, proxy_pool, thread_state,
                                     if r[1] == server
                                     and (r[1], r[0], r[2]) not in wrong_rungs
                                     and (r[1], r[0], r[2]) not in app_rungs]
-                # FIX CONFIRM-FOREIGN-1: any two agreeing hosts, or two rungs of
-                # the same host, confirm. The local subset is reported only.
                 _local_app = [h for h in app_hosts if _is_local_host(h)]
-                _confirmed = ((len(app_hosts) >= 2) or (len(app_rungs) >= 2)
-                              or (not _conf_pool and not _rungs_left_here))
+                
+                # FIX ACCURACY-1: DO NOT CONFIRM APP IF WE HAVE NETWORK FAILURES.
+                _confirmed = ((len(app_hosts) >= 2) 
+                              or (not _conf_pool and not _rungs_left_here and not net_failed_hosts))
+                              
                 if (not confirm_wrong) or _confirmed:
-                    # A definitive XOAUTH2 WRONG outranks a basic-auth "app
-                    # password" signal - return the stronger one.
                     if best_verdict["status"] == WRONG:
                         return (None, WRONG,
                                 best_verdict["detail"] + _wrong_detail_note(domain, password),
@@ -24036,13 +23988,7 @@ def _check_account_core(email, password, conf, domain, proxy_pool, thread_state,
                     f"-> continuing")
                 return None, True
 
-            # ---- WRONG (single copy - the duplicate after the first return is gone) ----
-            # The local-part retry runs FIRST: a legacy Zimbra / cPanel / Dovecot
-            # front answers AUTHENTICATIONFAILED for 'user@domain' and accepts
-            # 'user'.  It must also run BEFORE wrong_hosts.add(), because the host
-            # has not been authoritatively tested until every username candidate is
-            # exhausted - otherwise one host can satisfy the confirmation gate on a
-            # username it was always going to reject.
+            # ---- WRONG ----
             if u_idx + 1 < len(users):
                 flags["saw_server"] = True
                 px_used, _ok = _rotate_to_fresh(px_used, seen_px, "local-part retry",
@@ -24055,18 +24001,15 @@ def _check_account_core(email, password, conf, domain, proxy_pool, thread_state,
             wrong_rungs.add((server, proto, port))
             _untried_local = [h for h in domain_local_hosts if h not in tried_hosts]
             _conf_pool = [h for h in (imap_hosts + pop_hosts) if h not in tried_hosts]
-            # FIX P0-1b: this host's still-undialled 143/110 rungs count as
-            # "something left to dial". Without this, a single-IMAP-host domain
-            # confirmed on rung 1 and skipped the whole fallback plan + direct sweep.
             _rungs_left_here = [r for r in (fallback_plan or ())
                                 if r[1] == server
                                 and (r[1], r[0], r[2]) not in wrong_rungs
                                 and (r[1], r[0], r[2]) not in app_rungs]
-            # FIX CONFIRM-FOREIGN-1: two agreeing hosts or two rungs confirm,
-            # whether or not either host is local. See the docstring.
             _local_wrong = [h for h in wrong_hosts if _is_local_host(h)]
-            _confirmed = ((len(wrong_hosts) >= 2) or (len(wrong_rungs) >= 2)
-                          or (not _conf_pool and not _rungs_left_here))
+            
+            # FIX ACCURACY-1: DO NOT CONFIRM WRONG IF WE HAVE NETWORK FAILURES.
+            _confirmed = ((len(wrong_hosts) >= 2) 
+                          or (not _conf_pool and not _rungs_left_here and not net_failed_hosts))
 
             if (not confirm_wrong) or _confirmed:
                 return (None, WRONG,
@@ -25054,32 +24997,6 @@ def _check_account_core(email, password, conf, domain, proxy_pool, thread_state,
                     best_verdict["detail"] or "retained verdict", None, trace_logs)
         return None, FAILED, str(e)[:40], None, trace_logs
 
-    # ==========================================================================
-    # v13.86 FIX FOREIGN-1: A HOST THE LADDER ITSELF CHOSE IS EVIDENCE, NOT A
-    # PUBLIC GUESS.
-    #
-    # This block used to throw away ANY retained verdict whose host was not
-    # "local" for the domain, and local means "under this domain's own roots"
-    # (_is_local_host). Providers routinely serve a domain from a host that sits
-    # on a DIFFERENT registrable domain: ewetel.net is served by imap.ewe.net,
-    # and the Office365-hosted domains by outlook.office365.com. Discovery finds
-    # those hosts, the ladder dials them, the server answers - and then this block
-    # deleted the answer because the suffix did not match. Both accounts came
-    # back FAILED ("the password could not be tested") while holding a real
-    # server answer in hand.
-    #
-    # The test is no longer "does the name look local", it is "did WE dial it".
-    # dialled_hosts is stamped one line above the socket in _do_attempt_raw, so a
-    # host in it was reached on THIS account, from THIS domain's own discovered
-    # ladder, and a rejection from it is a fact about this combo. A host that was
-    # never dialled still cannot decide anything and is still discarded - that is
-    # the safety the old rule was reaching for, kept intact.
-    #
-    # The answer is NOT promoted to a confirmed one. The detail names the host and
-    # says it is a foreign, single-host answer, so nothing downstream reads it as
-    # though a local host had agreed. The LOGIN_DROPPED override and the
-    # confirm-only exemption below are untouched and still run on top.
-    # ==========================================================================
     if best_verdict["status"] is not None:
         _bh = best_verdict.get("host") or ""
         _foreign = bool(_bh) and not _is_local_host(_bh)
@@ -25111,24 +25028,7 @@ def _check_account_core(email, password, conf, domain, proxy_pool, thread_state,
                     detail = detail + _wn
             if best_verdict["status"] == LOGIN_DROPPED:
                 detail = f"{detail} | " + _login_dropped_detail()
-            # ==========================================================
-            # v13.86 FIX TAIL-WRONG-1: AN UNCONFIRMED WRONG MUST NOT BEAT A
-            # LOGIN_DROPPED.
-            #
-            # Reaching this block with WRONG in hand proves it was never
-            # CONFIRMED: _handle_app_or_wrong() returns the moment a WRONG is
-            # confirmed, so a confirmed one never gets here. What is left is a
-            # PROVISIONAL WRONG from one host - and if any other host accepted
-            # the LOGIN command and then hung up (* BYE), the honest answer is
-            # LOGIN_DROPPED, because a hang-up leaves the password UNTESTED
-            # while a lone host's rejection is only a guess about a box that may
-            # not even own the mailbox.
-            #
-            # The one WRONG that must survive it is a confirm-only rung: a clean
-            # 535 from SMTP submission or a clean NO from ManageSieve is a real
-            # credential answer, so those are exempt by their own detail text.
-            # APP is left alone - an XOAUTH2 APP is forced and definitive.
-            # ==========================================================
+                
             if (best_verdict["status"] == WRONG
                     and flags.get("saw_login_drop")
                     and "(confirm-only)" not in detail):
@@ -25142,20 +25042,29 @@ def _check_account_core(email, password, conf, domain, proxy_pool, thread_state,
                     f"another host accepted the LOGIN then closed the socket | "
                     + _login_dropped_detail() + _fnote
                 ), None, trace_logs
+                
+            # 🔥 FIX ACCURACY-2: PROVISIONAL WRONG + NETWORK FAILURES = RETRY.
+            if (best_verdict["status"] == WRONG
+                    and net_failed_hosts
+                    and "(confirm-only)" not in detail):
+                trace_logs.append(
+                    f"Retained [{WRONG}] was PROVISIONAL (never confirmed by a second "
+                    f"host) and other hosts failed with network errors. "
+                    f"A network error is not proof the password is wrong."
+                )
+                return None, RETRY, (
+                    f"provisional {WRONG} on {_bh or 'one host'} was never confirmed, "
+                    f"and other hosts for this domain failed with network errors "
+                    f"({len(net_failed_hosts)} host(s)). The password could not be reliably "
+                    f"tested. Retry later."
+                ), None, trace_logs
+                
             if _fnote:
                 detail = detail + _fnote
             trace_logs.append("Ladder exhausted with no live answer -> returning retained "
                               f"verdict [{best_verdict['status']}].")
             return None, best_verdict["status"], detail, None, trace_logs
 
-    # v13.73: THE THREE PROXY-HOP TAILS STAND DOWN ONCE DIRECT HAS RUN.
-    # With DIRECT_FIRST on, direct is always dialled BEFORE the proxy, so a proxy
-    # 407 / 402 / 403 is by definition a SECOND answer - and these tails used to
-    # sit above retryable and saw_server, so they outranked the real direct
-    # failure and reported a valid account as PROXY_UNHEALTHY with "the password
-    # is untested". Two accounts were lost that way on a 33-account run. The
-    # guards keep the old behaviour when no direct sweep happened (proxy-only
-    # modes), which is the case these tails were written for.
     if flags["saw_407"] and not flags.get("saw_server") \
             and not flags.get("ran_direct") \
             and acct_407_total >= PROXY_407_FORCE_DIRECT:
@@ -25177,12 +25086,6 @@ def _check_account_core(email, password, conf, domain, proxy_pool, thread_state,
             "Mail host answered, accepted the LOGIN command, then closed the socket "
             "(* BYE) before returning a verdict - server-side drop, not a network fault.")
         return None, LOGIN_DROPPED, _login_dropped_detail(), None, trace_logs
-    # v13.51: a refused STARTTLS is its OWN answer.  The 143 rung was reaching
-    # this point and the saw_server branch below then claimed LOGIN had been
-    # issued and dropped, which was untrue - starttls() raises before LOGIN.
-    # v13.52: the outer line is unchanged.  The two extra guards are nested so a
-    # pinned needle still matches, and they stop one TLS refusal burying a real
-    # RETRY / RBL answer from a later rung.
     if flags.get("saw_tls_refused") and not flags.get("saw_auth"):
         if not retryable and not flags.get("saw_login_drop"):
             trace_logs.append(
@@ -25194,9 +25097,6 @@ def _check_account_core(email, password, conf, domain, proxy_pool, thread_state,
                 "password is untested. Only the implicit-TLS port (993) can answer here; if it "
                 "timed out, retry from a different egress or check the host's TLS listener"
             ), None, trace_logs
-    # v13.54: THE 402 TAIL. Without this a wholly 402 run ended on the generic
-    # "all hosts unreachable" text, which blames the mail host for a provider
-    # bandwidth/plan refusal and tells the user nothing they can act on.
     if flags.get("saw_plan") and not flags.get("saw_server") and not retryable \
             and not flags.get("ran_direct"):
         trace_logs.append(
@@ -25209,14 +25109,6 @@ def _check_account_core(email, password, conf, domain, proxy_pool, thread_state,
             "the password is untested and NOT wrong. Set Proxy Mode Engine = off (DIRECT), "
             "or wait for the plan to reset, then re-run these accounts."
         ), None, trace_logs
-    # v13.57: THE 403 TAIL. A provider that refuses the DESTINATION PORT on every
-    # node answers 403 - which is neither a dead node nor a credential problem, and
-    # is what Webshare does permanently on 25 / 110 / 465 / 587. It used to set
-    # saw_server, so the generic tail at the bottom claimed the mail host had been
-    # reached and had dropped the LOGIN; the CONNECT never got there at all.
-    # saw_port_block is its own flag now, the guards keep it from burying a real
-    # answer from a later rung, and the verdict is PROXY_UNHEALTHY - the passwords
-    # are UNTESTED, not wrong.
     if flags.get("saw_port_block") and not flags.get("saw_server") \
             and not flags.get("saw_auth") and not retryable \
             and not flags.get("ran_direct"):
@@ -25242,44 +25134,6 @@ def _check_account_core(email, password, conf, domain, proxy_pool, thread_state,
             "mail host reached but the server dropped LOGIN (server-side) - try the "
             "other protocol/host, or an app password"
         ), None, trace_logs
-    # v13.75 FIX TAIL-1: THIS LAST LINE WAS A CATCH-ALL THAT TOLD THE USER NOTHING
-    # AND MISLED ABOUT WHAT HAPPENED.
-    # "timeouts/refused" named both, so a ladder that timed out on every rung read
-    # as though the host had actively refused the connection - and neither word
-    # said whether the direct egress had already been tried, which is the one fact
-    # that decides what to do next. The count of hosts that failed at the
-    # transport level is real (net_failed_hosts), so it is printed, and the advice
-    # splits on ran_direct.
-    #
-    # v13.86 FIX DEAD-DOMAIN-1: AND THIS IS THE ONE PLACE THAT KNOWS THE DOMAIN IS
-    # DEAD. Everything above either produced an auth answer (so the domain is
-    # alive) or is a proxy-only tail (so the pool is the suspect). Only the
-    # ran_direct arm below has tried BOTH egresses and got nothing back - which is
-    # a fact about the domain, so the domain is marked and every later account on
-    # it fails fast in block 099. The mark is skipped when an auth answer was seen
-    # anywhere, so a slow-but-alive host is never cached.
-    #
-    # v13.86 FIX ATTEMPT-COUNT-1: THE FIGURE WAS LADDER LENGTH, NOT ATTEMPTS.
-    # net_failed_hosts gained a host on any transport exception - including a 403
-    # from the proxy hop, where the mail host was never contacted - so row 0 said
-    # "4 host(s)" against 2 hosts actually dialled, and row 1 said 8 against 2.
-    # The figure is now the intersection with dialled_hosts, and the dialled
-    # count is printed beside it so the two can never drift apart again.
-    #
-    # v13.86 FIX ATTEMPT-COUNT-2: AND "N OF N" WAS STILL FULL COVERAGE ON A
-    # LADDER THAT HAD BEEN CUT SHORT.
-    # The intersection fixed the wrong numerator, but the denominator was only
-    # the hosts that HAD been dialled - so a pass that stopped with "5 rung(s)
-    # not attempted" still printed "11 host(s) of 11 actually dialled", which
-    # reads as a verdict on the whole list. It was a verdict on 11 of them.
-    # The denominator is now the DISCOVERED host count (the union of both plans),
-    # the shortfall is named whenever any discovered host was never reached, and
-    # the wording says "dialled" rather than "actually dialled" so the cut is not
-    # hidden behind an emphatic. A rung count alone would not do it: eleven
-    # dialled rungs on one host is still one host.
-    #
-    # v13.86 FIX DEAD-DOMAIN-3: the trip carries the pool now, so the mark it
-    # writes is stamped with the same fingerprint the next account will read.
     _nf_n = len(net_failed_hosts & dialled_hosts) if dialled_hosts \
         else len(net_failed_hosts)
     _dialled_n = len(dialled_hosts)
@@ -25322,16 +25176,6 @@ def _check_account_core(email, password, conf, domain, proxy_pool, thread_state,
     trace_logs.append(
         f"{_nf_n} host(s) failed at the transport level and DIRECT was never dialled -> "
         f"the proxy path is the suspect, not the password.")
-    # v13.86 FIX SMTP-1: smtp_failed_check() WAS DEFINED IN BLOCK 068 AND CALLED
-    # NOWHERE. It is the one control that can separate the two readings of this
-    # exact tail: it dials the SAME node at the domain's SMTP submission ports
-    # and reports whether the node's egress can reach this domain's mail at all.
-    # A 220 means the node is fine and the IMAP/POP host ladder is what failed; a
-    # total failure means the egress cannot reach the domain and no host name
-    # would have helped. Without it the tail printed the same sentence for both
-    # and the user had to guess. It is spent only here, on the last rung of the
-    # last branch, and it returns None (nothing attempted) for a domain with no
-    # SMTP candidate, which then keeps the original wording.
     _smtp_ok = None
     if px:
         try:
