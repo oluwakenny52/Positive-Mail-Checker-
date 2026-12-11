@@ -18098,7 +18098,7 @@ if _kw_valid_on:
                 str_lit.success(f"{_kw_sub} account(s) submitted to the keyword scan queue.")
                 if _kw_ref:
                     str_lit.warning(f"{_kw_ref} account(s) were refused by the queue.")
-                str_lit.rerun()
+                # REMOVED str_lit.rerun() HERE so the script finishes and defines get_servers
             else:
                 str_lit.error("Could not submit any accounts to the queue. The pool might be full.")
 
@@ -26048,7 +26048,7 @@ if not start_engine_btn:
                 _sub += 1
         str_lit.session_state["_kw_valid_pending"] = []
         str_lit.session_state["_kw_rescan_until"] = time.time() + 600.0
-        str_lit.rerun()
+        # REMOVED str_lit.rerun() HERE so the script finishes and defines get_servers
 
 _rescan_active = float(str_lit.session_state.get("_kw_rescan_until") or 0.0) > time.time()
 if not start_engine_btn and (_rescan_active 
