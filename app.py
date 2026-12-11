@@ -25667,6 +25667,18 @@ def _kw_filter_prune(key, options):
         except Exception:
             pass
 
+def _kw_filter_save():
+    """Streamlit automatically saves the widget states, so this is just a hook."""
+    pass
+
+def _kw_filter_set(kind, values):
+    """Sets all or clears the filter options and reruns the page."""
+    if kind == "accounts":
+        str_lit.session_state["kw_filter_accounts"] = list(values)
+    elif kind == "keywords":
+        str_lit.session_state["kw_filter_keywords"] = list(values)
+    str_lit.rerun()
+
 def render_kw_panel():
     if not str_lit.session_state.get("bb_kw_panel_show"):
         return
