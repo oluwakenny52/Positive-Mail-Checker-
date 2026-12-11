@@ -1,91 +1,10 @@
 # @@FILE pages/3_Mailbox_Reader.py blocks=44 version=v13.86
 # @@BLOCK 000 FILE_HEADER deps=-
 """
-pages/3_Mailbox_Reader.py — Bobito Mailbox Reader & Portal Hub  (v13.47)
+pages/3_Mailbox_Reader.py — Bobito Mailbox Reader & Portal Hub
 =======================================================================
 Interactive inbox inspection: bot intelligence, OTP / debit-card / credential
-scanning, multi-field search, Telegram + blacklist filtering.
-
-v13.40 fixes on this page
--------------------------
-* URLPARSE IMPORT DROPPED: removed unused import.
-* KEEPALIVE FIXED: used `streamlit.components.v1.html()` so the 30s health ping actually executes.
-* IMAP-UTF7 &- DECODE BUG FIXED: rewritten scanning loop avoids turning `A & B` into `A - B`.
-* DUPLICATE FOLDER LABELS RENAME-SAFE: `INBOX.Sent` and `Sent` no longer overwrite each other in `folder_map`.
-* CLEAR-ALL GUARD FIXED: `clean_proxies.txt` is no longer truncated to 0 bytes by Delete ALL Valid Accounts.
-* PASSWORD CORRUPTION ELIMINATED: space stripping and `|` truncation removed from account parsers.
-* ATOMIC DELETION: file writes use `.tmp` + `os.replace` to prevent partial truncation.
-* "NONE" SENTINEL REMOVED: list filter ensures the `none` placeholder never leaks into downloads or deletion options.
-* STALE SOCKETS & CACHE BINDING: `get_active_mail` binds the connection key to host + port.
-* TRY_ALT_USERNAME HONOURED: manual login paths now respect the config toggle.
-* PROXY PROBE PORT FIXED: proxy reachability and socket probes now test the configured port instead of hardcoded 993.
-* SOCKET LEAKS PLUGGED: connection ladder and proxy probes properly close abandoned or failed sockets.
-* WHOLE-WORD KEYWORD MATCHING: replaced substring `in` checks with robust word boundary regex to stop false positives.
-* LUHN CHECK ON CARDS: credit card regex validator now enforces Luhn checksums to reject order numbers.
-* HTML-ONLY MAIL SUPPORTED: mail body extractor parses HTML parts and strips tags when `text/plain` is empty.
-* GLOBAL PAGINATION: folder search results are collected globally before slicing to fix overlapping page ranges.
-* FLASH MESSAGES PRESERVED: added persistent flash state so action toasts survive `st.rerun()`.
-* BATCH RUN RESULTS PERSISTED: batch failures and wrong/appass verdicts are written to individual text files and CSV.
-* PAGER MATCH COUNTERS RESTORED: global search and OTP pagers count true matches instead of page slices.
-* PHASE-2 SELECT VALIDATION: message fetch loops verify IMAP folder selection status per hop.
-
-v13.43 fixes on this page
--------------------------
-* PER-USER STORAGE: results dir, clean-valid, last account, config, session cache and
-  every batch result file resolve through user_file(); foreign <hash>_ files are skipped.
-* LIST PARSER: a LIST line carrying no delimiter no longer swallows the mailbox name.
-* PROXY PROBE PORT: the probe dials the port that is about to be dialled.
-* BATCH SEARCH MATCHING: word boundaries instead of raw substring, so 'pin' stops
-  matching 'shipping'.
-* CACHE WRITE THROTTLE: log() no longer rewrites the whole session cache per line.
-* KEEPALIVE: st.iframe data: URI with a components.html fallback.
-* PAGER CLAMPS: the bot page counter cannot reach 0; the purge checks the STORE reply.
-
-v13.47 fixes on this page
--------------------------
-* USER_FILE IMPORT: block 001 imports user_file from auth. Blocks 012 and 019 use
-  it at module level and block 032 inside append_result(); without the import the
-  page died at block 012 with NameError before rendering anything.
-* DISPLAY FIT PANEL: auth.fit_panel() is called in block 001. auth.fit() injects
-  the CSS only, so without this the whole Display Fit control disappeared.
-* KEEPALIVE HEIGHT: st.iframe rejects height=0 (validate_height raises on <= 0),
-  so every run fell through to the deprecated components.html. A bare HTML string
-  is also passed now instead of a data: URI, because src-loaded data: frames have
-  no app origin for a root-relative fetch; srcdoc keeps it.
-  
-  v13.56 fixes on this page
--------------------------
-* UI PERSISTENCE: reader_ui.json, per user, whitelisted keys only, restored before
-  any widget exists and written once per run when it changes. Settings, toggles,
-  sliders, keyword boxes and per-mail body edits now survive a reload. Body edits
-  are keyed by account|folder|mode|page, so switching mail clears the previous one.
-* KEYED WIDGETS: folder, page size, sort order and bot scan depth had no key at all
-  and reset on every rerun. All keyed, all validated against live options.
-* STREAM FILTERS NOTHING: bot filtering is an opt-in checkbox, default OFF, and the
-  extortion/ransom drop in fetch_messages_paginated is now a category tag.
-* HTML FOLLOWS THE SWITCH: a global view mode, persisted, forced to HTML while the
-  remote-image switch is on. Per-message radios remain as the fallback.
-* NO TRUNCATION: the 256 KB partial BODY.PEEK[] fetch is gone, and mailview's caps
-  moved to 8 MB raw / 4 MB markup.
-* NO REFETCH PER RERUN: mailview memoises the full fetch and the sanitised shell.
-* NO HARD LOADING: the valid-list fingerprint is TTL-cached, the cache writer is
-  paused for the whole fetch loop, and the diagnostic panes render 250 lines.
-* SEARCH REACHES THE WHOLE MAILBOX: an "all folders" box starts ticked, the term
-  cap moved 25 -> 60, and the fallback walks BODY.PEEK[TEXT] 250 at a time.
-* THREE EXPANDERS BECAME CHECKBOXES: an expander collapses on every rerun.
-* CROSS-USER CACHE FIXES: _UI_WRITE, _VALID_CACHE, _FP_MEMO, _ZIP_CACHE and every
-  mailview cache are keyed per user, so one user cannot suppress or serve another.
-
-v13.86 fixes on this page
--------------------------
-* LEGACY DELETE: deletion and Clear-All rewrote only <hash>_ files, while the list
-  showed bare ones too - the rows survived every "delete". Both now use _own().
-* CACHE VS PAGE SIZE: the 40-row session cache was below every page slider's 200,
-  so a restored page had phantom pages. The cap now follows the live page size.
-* UNIQUE TMP NAMES: every atomic write takes its own temp name, so two tabs of one
-  user cannot replace each other's half-written file.
-* TRAILING SAVE FORCED: the last run of a page always persists, instead of being
-  dropped by the 1 s throttle with nothing left to retry it.
+scanning, multi-field search, Telegram + blacklist filtering, and deep IMAP diagnostics.
 """
 
 import streamlit as st
@@ -283,9 +202,9 @@ class MsVerdict(Exception):
 # ============================================================================
 # PROVIDER KNOWLEDGE
 # ============================================================================
-# Host order is owned by hosts.py. This page no longer overrides it.
-# candidate_hosts() calls host_list() first, then appends generic guesses last.
-# ZERO_ACCESS_PROVIDERS still marks domains that have no IMAP at all.
+# Host order is owned by hosts.py. This page uses hosts.py host_list() as the
+# single source of truth, prioritizing the proven endpoint from kw_proven.json.
+# ZERO_ACCESS_PROVIDERS marks domains that have no IMAP at all.
 
 ZERO_ACCESS_PROVIDERS = {
     "proton.me", "protonmail.com", "pm.me",
@@ -293,9 +212,7 @@ ZERO_ACCESS_PROVIDERS = {
 }
 
 def candidate_hosts(email_addr: str, override_host: str = "") -> List[str]:
-    """Ordered, de-duplicated host candidates. Never returns an empty list.
-    Uses hosts.py host_list() as the single source of truth.
-    """
+    """Ordered, de-duplicated host candidates. Never returns an empty list."""
     email_addr = (email_addr or "").strip()
     domain = email_addr.split("@")[-1].lower() if "@" in email_addr else ""
 
@@ -307,6 +224,18 @@ def candidate_hosts(email_addr: str, override_host: str = "") -> List[str]:
 
     if override_host and override_host.strip():
         push(override_host.strip())
+
+    # Prioritize the proven endpoint from kw_proven.json
+    try:
+        _proven_file = user_file("kw_proven.json")
+        if os.path.exists(_proven_file):
+            with open(_proven_file, "r", encoding="utf-8") as _pf:
+                _proven_data = json.load(_pf)
+            _p = _proven_data.get(email_addr.lower())
+            if _p and _p.get("host") and _p.get("proto") == "imap":
+                push(_p["host"])
+    except Exception:
+        pass
 
     try:
         for h in (host_list(email_addr) or []):
@@ -324,11 +253,7 @@ def candidate_hosts(email_addr: str, override_host: str = "") -> List[str]:
     return ordered
 
 def username_candidates(email_addr: str) -> List[str]:
-    """Full address first, then the bare local part.
-
-    Legacy ISP servers (Zimbra / cPanel / Dovecot deployments that predate
-    full-address logins) authenticate on the local part only.
-    """
+    """Full address first, then the bare local part."""
     email_addr = (email_addr or "").strip()
     if not email_addr:
         return [email_addr]
@@ -2935,7 +2860,6 @@ def should_blacklist_message(msg, blacklist_input) -> bool:
 
 # @@BLOCK 026 SEARCH_AND_FETCH deps=025
 def execute_imap_search_safely(mail, field_cmd: str, query_term: str, log_func):
-    # only quotes were escaped; ( ) { } \ broke the command outright.
     clean_q = re.sub(r'([\\(){}\"\[\]])', r'\\\1', query_term).strip()
     f_cmd = field_cmd.upper()
 
@@ -2965,9 +2889,6 @@ def execute_imap_search_safely(mail, field_cmd: str, query_term: str, log_func):
             matched_ids = []
             q_lower = query_term.lower()
 
-            # TEXT asked for BODY.PEEK[] - the whole message, headers,
-            # attachments and all - for every chunk. BODY.PEEK[TEXT] is the part
-            # the match is actually run against, and a fraction of the size.
             if f_cmd == "SUBJECT":
                 fetch_query = "(BODY.PEEK[HEADER.FIELDS (SUBJECT)])"
             elif f_cmd == "FROM":
@@ -2975,8 +2896,6 @@ def execute_imap_search_safely(mail, field_cmd: str, query_term: str, log_func):
             else:
                 fetch_query = "(BODY.PEEK[TEXT])"
 
-            # 100 -> 250. The whole folder is walked either way; the chunk size
-            # only changes the number of round trips.
             chunk_size = 250
             for i in range(0, len(all_ids), chunk_size):
                 chunk_ids = all_ids[i:i + chunk_size]
@@ -3028,10 +2947,6 @@ def _part_text(part) -> str:
         return ""
 
 
-# A dead socket used to cost one row per remaining message: every fetch raised,
-# was caught by the per-message handler and logged, and the loop carried on with
-# a connection that could never answer again. These are the exceptions that mean
-# "the connection is gone", not "this message is odd".
 _SOCKET_DEAD = (socket.timeout, TimeoutError, OSError, imaplib.IMAP4.abort, imaplib.IMAP4.error)
 
 
@@ -3052,10 +2967,6 @@ def fetch_messages_paginated(mail, email_addr, password_val, host_val, target_fo
     messages = []
     start_time = time.time()
 
-    # v13.86: email_addr / password_val / host_val were accepted and never read.
-    # They are what a reconnect needs, so one is now built from them. The combo
-    # key is written in exactly the format get_active_mail() compares against, so
-    # a later call reuses the fresh socket instead of logging it out again.
     def _reconnect():
         try:
             mail.logout()
@@ -3076,18 +2987,8 @@ def fetch_messages_paginated(mail, email_addr, password_val, host_val, target_fo
 
     total_matched_all_folders = 0
 
-    # The cache writer is held off for the whole loop. save_session_cache()
-    # serialises up to 40 messages WITH base64 raw blobs; letting log() trigger it
-    # mid-fetch is what made a search appear to hang. _cache_resume() writes ONCE
-    # in the finally below, so there is no explicit save at the end.
     _cache_pause()
     try:
-        # ------------------------------------------------------------------
-        # PHASE 1 - collect every matching (folder, id) across the whole scope,
-        # so pagination is GLOBAL. Slicing inside the folder loop gave page_size
-        # rows per folder (3 folders x 15 = 45 rows on "page 1") while the pager
-        # counted the sum, so pages overlapped and repeated.
-        # ------------------------------------------------------------------
         collected = []
         for f_label in target_folders:
             real_imap_folder = get_imap_path(f_label)
@@ -3113,9 +3014,6 @@ def fetch_messages_paginated(mail, email_addr, password_val, host_val, target_fo
                         terms = clean_query.split()
 
                         if len(terms) > 1:
-                            # 25 -> 60. The preset keyword lists are ~15 terms and
-                            # a custom override can be longer; the tail was
-                            # dropped without a word.
                             max_terms = 60
                             log_func(f"  ├─ [MULTI-TERM SEARCH] Query has {len(terms)} keywords, using the first {min(len(terms), max_terms)}. Executing individual IMAP fetches...")
                             matched_ids_set = set()
@@ -3163,10 +3061,6 @@ def fetch_messages_paginated(mail, email_addr, password_val, host_val, target_fo
 
         total_matched_all_folders = len(collected)
 
-        # ------------------------------------------------------------------
-        # PHASE 2 - one global slice, clamped so an out-of-range page still shows
-        # something instead of a blank screen.
-        # ------------------------------------------------------------------
         total_pages_here = max(1, math.ceil(total_matched_all_folders / max(1, page_size)))
         page_number = max(1, min(int(page_number or 1), total_pages_here))
         start_idx = (page_number - 1) * page_size
@@ -3184,8 +3078,6 @@ def fetch_messages_paginated(mail, email_addr, password_val, host_val, target_fo
                     real_imap_folder = get_imap_path(f_label)
                     real_imap_encoded = encode_imap_utf7(real_imap_folder)
 
-                    # the return was ignored, so a folder that failed to open had
-                    # its messages fetched from whatever was selected before it.
                     if last_sel != real_imap_encoded:
                         sel_typ, sel_data = mail.select(f'"{real_imap_encoded}"', readonly=True)
                         if sel_typ != "OK":
@@ -3197,11 +3089,6 @@ def fetch_messages_paginated(mail, email_addr, password_val, host_val, target_fo
 
                     msg_start = time.time()
 
-                    # NO PARTIAL FETCH. BODY.PEEK[]<0.262144> cut every message at
-                    # 256 KB, so the body view was short, the regexes missed
-                    # whatever followed, and mailview had to dial the server again
-                    # to complete it. One full fetch here costs less than that
-                    # second round trip and removes the truncation outright.
                     typ, msgdata = mail.fetch(mid, "(FLAGS BODY.PEEK[])")
 
                     if not msgdata or not isinstance(msgdata[0], tuple):
@@ -3234,8 +3121,6 @@ def fetch_messages_paginated(mail, email_addr, password_val, host_val, target_fo
                     if not body_text.strip() and html_text:
                         body_text = html_to_text(html_text)
 
-                    # extortion mail is TAGGED now, not dropped. It used to be
-                    # `continue`d, so a ransom mail appeared in no stream at all.
                     _extortion = is_extortion_spam(subject, body_text, frm)
 
                     cleaned_body = clean_boilerplate(body_text)
@@ -3288,7 +3173,6 @@ def fetch_messages_paginated(mail, email_addr, password_val, host_val, target_fo
                     log_func(f"  │   ├─ ⚠️ [CONNECTION LOST] {mid!r} in '{f_label}': {ex} - reconnecting once...")
                     try:
                         mail = _reconnect()
-                        # the socket is new, so the folder selection is gone
                         last_sel = None
                         log_func("  │   ├─ 🔌 [RECONNECTED] Retrying the message.")
                     except Exception as rex:
@@ -3300,9 +3184,6 @@ def fetch_messages_paginated(mail, email_addr, password_val, host_val, target_fo
 
         total_elapsed = round(time.time() - start_time, 2)
 
-        # The pager must count MATCHES, not the rows on this page. The true match
-        # total drives the pager; the page row count is stored separately so the
-        # header can show the post-filter reality (block 040 renders it).
         page_rows = len(messages)
         if log_target == "SEARCH":
             st.session_state.search_total_matched_count = total_matched_all_folders
