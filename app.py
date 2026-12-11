@@ -9873,190 +9873,27 @@ def _write_clean_valid(header, valids):
 
 # @@BLOCK 079 STARTUP_PANEL_UI deps=007,034,037,038,039
 # ==========================================================================
-# v13.63 - RESOURCE MONITOR (RAM / DISK), FILE BROWSER, PER-USER HISTORY
+# RESOURCE MONITOR (RAM / DISK), FILE BROWSER, PER-USER HISTORY
 #
-# NOTE FOR THIS FILE: streamlit is imported as str_lit (block 001), so every
-# call here is str_lit.<x>. A bare st.<x> is a NameError at import time.
-#
-# v13.63b - FOUR DEFECTS IN THE FIRST DRAFT, ALL FIXED HERE
-# ---------------------------------------------------------
-#  1. _res_own_files() only collected FILES in the working directory plus files
-#     under data/<prefix>/. Results live in <prefix>_mail_results/, which is a
-#     DIRECTORY, so os.path.isfile() rejected it and nothing inside was ever
-#     listed - no valid_ / wrong_ / failed_ / unfinished_live.json - and both
-#     result deletes were silent no-ops. A prefixed DIRECTORY is walked now.
-#  2. THE PANEL SLAMMED SHUT ON EVERY CLICK. The body sat inside an expander,
-#     which keeps no state, so each rerun collapsed it. The gate is a CHECKBOX
-#     with a key: it persists, so the body stays open while you work.
-#  3. "Clear ticks" popped widget keys. Popping a key whose widget is re-created
-#     in the same run is unreliable; it ASSIGNS False now, which is
-#     deterministic. Orphaned keys are swept on an owner change.
-#  4. "Delete ticked" looked broken because it is disabled until the confirm
-#     toggle is on, and nothing said so. A caption says so.
-#  Also removed: _res_snapshot() built a "top" list nothing read any more.
-#
-# v13.70 - FIVE MORE, ALL FIXED HERE
-# ----------------------------------
-#  5. _res_disk() was called TWICE per snapshot, once for each figure, so the
-#     two halves of one row could describe two different instants - and statvfs
-#     is a syscall on a shared filesystem. One call, both figures.
-#  6. "Disk total" was the HOST overlay presented as if it were the app's own
-#     quota. It is relabelled "Filesystem total (shared host disk)", the free
-#     figure is the actionable one and gets its own used bar.
-#  7. The RAM bar divided memory.current by the limit and called the result
-#     "RAM used", hiding the RSS the process can actually give back. The bar
-#     still uses the killer's own figure - but it says so - and RSS, peak and
-#     the headroom in bytes are printed beside it.
-#  8. _RES_KEEP_SUFFIX did not list notifications.jsonl or notify_seen.json, so
-#     "Delete my cache files" wiped the whole notification history and reset the
-#     badge. Both filenames are on the keep list now.
-#  9. _res_forget_ticks only ASSIGNED False, so every deleted file left a dead
-#     reschk_* key and a dead entry in the uid map behind for the life of the
-#     session. Both are POPPED now - safe, because these are callbacks and run
-#     before the checkboxes are re-created.
-#
-# v13.86 - THE BREACH PAGE'S FILES
-# --------------------------------
-# 10. breach_history.jsonl and breach_state.json are HISTORY, not cache, so the
-#     cache sweep must leave them alone - a sweep used to take the whole breach
-#     ledger with it. Both are on the keep list, and a dedicated Breach panel
-#     below counts them, sizes them and clears them on their own buttons.
-#
-# v13.86 - FOUR MORE, ALL IN THIS BLOCK
-# -------------------------------------
-# 11. THE PAYLOAD FIGURE OMITTED THE TWO HEAVIEST LISTS. _RES_SESSION_KEYS is
-#     what "My session payload" counts and what "Free my RAM" trims, and it
-#     carried neither kw_hits_detail (full message bodies, up to 120 of them)
-#     nor kw_counts. The one number the user is told to watch therefore
-#     under-reported exactly the part that grows largest.
-# 12. "Delete my RESULT files" EMPTIED THE BUCKETS AND LEFT THE PANEL FULL.
-#     kw_hits_detail, kw_counts and kw_trace were not in the clear list, so the
-#     keyword panel went on showing hits whose files had just been deleted - and
-#     bb_kw_hits was set to None where block 037 seeds a list.
-# 13. _res_delete LEFT EVERY EMPTY DIRECTORY BEHIND. Each kw_hits_<stamp>_<acct>
-#     folder survived its own last body, and _res_own_files() walks the results
-#     tree - so a cleared session still paid a walk over a tree of empty folders
-#     on every load, and the file browser listed nothing.
-# 14. kw_panel_state.json WAS NOT ON THE KEEP LIST. It is the keyword panel's own
-#     gate ("open") and the name of the file the clear button last emptied
-#     ("cleared"). A cache sweep took it, so the panel shut itself and a cleared
-#     hit list came straight back on the next load. A preference, so it is kept.
-#
-# v13.86 - THE PANEL CRASHED THE BROWSER, AND THREE SECTIONS WERE THE REASON
-# -------------------------------------------------------------------------
-# 15. EVERY SECTION BELOW THE METRICS RAN ON EVERY RERUN. The 3s snapshot cache
-#     already covered the readings, but three things sat outside it and paid in
-#     full on each keystroke and each click: a SECOND walk of the whole prefixed
-#     tree to rebuild the file list (plus a checkbox, an expander and a 200 KB
-#     preview read for every file in it), a full read and JSON parse of
-#     mem_history.jsonl to redraw the chart, and two file opens plus a line
-#     count over the breach ledger. The file browser, the breach ledger and the
-#     stored history each have their own keyed checkbox now.
-# 16. THE PANEL COULD NOT GIVE CONTAINER RAM BACK. "Container RAM used" was
-#     visible but there was no action against it. There is a
-#     "Clear my Container RAM used" button beside it now.
-# 17. THE TICK MAP WAS REBUILT FROM A LIST NOTHING KEPT. _res_uids was filled
-#     from a fresh _res_own_files() walk in the body, so the download and delete
-#     callbacks depended on a walk that only existed if the browser had drawn.
-#     The map is now built only while the browser is open, and the three tick
-#     buttons live in that same gate.
-# 18. A CLOSED BROWSER MUST NOT STRAND TICKS. Opening the browser re-derives
-#     the map from disk, and a tick whose file has since gone is dropped by
-#     _res_selected_paths(), which intersects with the live list every time.
-#
-# v13.86 - THE CLEAR BUTTON REPORTED NOTHING, AND THE PANEL NEVER SAID WHY
-# -----------------------------------------------------------------------
-# 19. ONE FLASH SLOT FOR EVERY BUTTON. _res_flash was a single key that each
-#     callback OVERWROTE. Press "Clear my Container RAM used" and then "Delete my
-#     RESULT files" and the delete message replaced the RAM report before it was
-#     ever painted - so the user pressed clear, read "Removed 1546 result
-#     file(s)", and concluded the clear had done nothing. It is a QUEUE now.
-# 20. THE REPORT NOW CARRIES THE NUMBERS. Bytes released, payload before and
-#     after, container figure before and after, headroom left.
-# 21. THE PANEL NOW SAYS THE PAYLOAD IS NOT THE DRIVER. A real reading: payload
-#     16-35 KB against a 3.00 GB container at 89%. Clearing 20 KB cannot move a
-#     2.67 GB bar, so the button looked broken when it was working perfectly.
-#     The composition is printed under the bar with the payload's share.
-# 22. THE PAYLOAD BREAKDOWN WAS BY ENTRY COUNT ONLY, which cannot show a few
-#     huge strings. _res_payload_scan() sizes each key and returns the heaviest
-#     first.
-# 23. THE LOW-RAM WARNING IS MEASURED ON THE CONTAINER, so it fires at 79-94%
-#     whatever the payload is, and its advice ("press Free my RAM") is useless
-#     at 16 KB. A caption names what does move the figure instead.
-#
-# v13.86 - THE ADMIN VIEW: WHAT IS ACTUALLY IN THERE
-# --------------------------------------------------
-# 24. THE PANEL COULD SAY "RSS 1.21 GB" AND NOTHING ELSE. The user was the only
-#     session on the box, the payload was 2 KB, and there was no way to find out
-#     what the other 1.21 GB was - so the only lever left was guesswork. There
-#     is an admin section now, behind its own gate, with four labelled tables:
-#     SESSIONS (every live session in the process, labelled by its unlocked
-#     prefix, sized, with "you" marked), PROCESS STRUCTURES (the module-level
-#     suspects, sized, each marked safe or not to clear, with the cost of
-#     clearing it), an OBJECT CENSUS (gc counts by type, the table that catches
-#     "400,000 dicts" when no named structure explains a number), and DISK BY
-#     CATEGORY (your files grouped by what they are, with byte totals and what
-#     deleting each group removes).
-# 25. SESSION ENUMERATION IS PRIVATE STREAMLIT API and is therefore guarded
-#     three ways: the runtime import, the manager, and each session's state
-#     attribute. A Streamlit version that renames any of them degrades to an
-#     empty table and a caption saying so - never to a broken page.
-# 26. NOTHING IS CLEARED WITHOUT SAYING WHAT IT COSTS. Every clear button names
-#     its consequence beside it ("one probe re-dials", "cooldowns reset",
-#     "sockets closed"). The two structures that are NOT safe to clear -
-#     alive_pool and _proxy_407 - say so and have no button.
-# 27. SIZES IN THE ADMIN TABLES ARE SHALLOW (sys.getsizeof), deliberately. A
-#     deep repr walk over proxy_meta with a thousand nodes would cost more than
-#     the page it is describing. The census is the deep view; the tables are the
-#     index. Both say which they are.
-# 28. THE RESIDUAL IS NAMED. Whatever the tables do not account for is the
-#     interpreter, the compiled blocks, pandas, the Streamlit element tree and
-#     thread stacks. A verdict line prints that remainder as a number so it can
-#     never be mistaken for something a button would return.
-#
-# WHAT IS AND IS NOT PER USER - stated here because the numbers are easy to
-# misread:
-#
-#   * RAM is NOT per user. Every session on this deployment shares ONE process
-#     and ONE container, so VmRSS and the cgroup figure belong to everybody.
-#     The part that IS attributable to one user is their SESSION PAYLOAD - their
-#     result lists, report entries, logs, paste buffer, cached prefilter - and
-#     that is the part that actually drives the OOM kills.
-#   * memory.current INCLUDES PAGE CACHE, which the kernel reclaims before it
-#     kills anything. The gap between "Container RAM used" and "This process
-#     RSS" is cache plus other sessions, and most of it can be handed back by
-#     the kernel on demand.
-#   * "ROM" is disk, and on Streamlit Cloud it is EPHEMERAL. Free space is
-#     container-wide; the FILES are per user because they carry the unlocked
-#     prefix, so yours are viewable and deletable and nobody else's are.
+# This block provides the user with a panel to monitor container RAM, disk space,
+# and manage their own generated files. It also contains the admin view for 
+# live sessions and process structures.
 #
 # ISOLATION CONTRACT FOR EVERY DELETE AND EVERY DOWNLOAD:
-#   _res_own_files() is the ONLY source of paths. It is a listdir filtered on
-#   os.path.basename(user_file("")) - the unlocked prefix. The selection
-#   callbacks then INTERSECT that list again before acting.
-#
-# THE HISTORY IS STORED, one JSON object per line, in this user's own file.
-# Throttled to one sample a minute, capped at _MEM_MAX_LINES.
-#
-# Everything degrades to "?" rather than raising: /proc and the cgroup files do
-# not exist off Linux, and a monitor must never be the reason a page dies.
+# _res_own_files() is the ONLY source of paths. It is a listdir filtered on
+# os.path.basename(user_file("")) - the unlocked prefix. The selection
+# callbacks then INTERSECT that list again before acting.
 # ==========================================================================
+
 _RES_SESSION_KEYS = (
     "valid_results", "wrong_results", "need_app_results", "login_drop_results",
     "conn_results", "proxy_results", "retry_results", "rbl_results",
     "smtp_results", "dns_results", "skip_results", "unknown_results",
-    # v13.79 WAVE 6: keyword hits are a session list like any other bucket, so
-    # they are counted in "my payload" and trimmed by "Free my RAM".
-    "kw_hits_results",
-    # v13.86 FIX PAYLOAD-1: bb_kw_hits is the READER's copy of the same hits.
-    "bb_kw_hits",
-    # v13.86 FIX PAYLOAD-2: the detail ring carries the bodies themselves.
-    "kw_hits_detail", "kw_counts",
+    "kw_hits_results", "bb_kw_hits", "kw_hits_detail", "kw_counts",
     "log_lines", "report_entries", "startup_entries", "pre_dns_failed",
     "pre_smtp_failed", "bb_reader_msgs", "_dbg_log", "_res_dl",
 )
-# Never deleted by the cache sweep. NOTE: this stays a TUPLE - block 080
-# rebuilds it as tuple(...) + (proxy srcs).
+
 _RES_KEEP_SUFFIX = (
     "clean_valid_accounts.txt", "settings.json", "paste_accounts.txt",
     "inspect_cat.txt", "theme.json", "download_presets.json", "proxies.txt",
@@ -10074,7 +9911,6 @@ _PREVIEW_CACHE_ENTRIES = 80
 _PREVIEW_CACHE_BYTES = 3000000
 _RES_DIR_NAME = os.path.basename(user_file("mail_results"))
 
-# v13.63: OWNER GATE. Cleared before any widget.
 _RES_OWNER_KEY = "_res_owner"
 _res_owner = _cache_owner()
 if str_lit.session_state.get(_RES_OWNER_KEY) != _res_owner:
@@ -10086,22 +9922,13 @@ if str_lit.session_state.get(_RES_OWNER_KEY) != _res_owner:
         str_lit.session_state.pop(_k, None)
     str_lit.session_state[_RES_OWNER_KEY] = _res_owner
 
-# Seeded, not defaulted: a keyed widget given a default AND a session value is
-# the "created with a default value but also had its value set via the Session
-# State API" warning.
 for _k in ("res_open", "res_confirm", "res_files_open", "res_hist_open",
            "res_breach_open", "res_admin_open"):
     if _k not in str_lit.session_state:
         str_lit.session_state[_k] = False
 
-
 def _res_say(level, message):
-    """Queue one message. The body paints the queue, then drops it.
-
-    v13.86 FIX FLASH-QUEUE-1: this was a SINGLE session key that every callback
-    overwrote, so a later press erased an earlier action's report before it was
-    painted. A queue cannot lose a message, and the last six are kept.
-    """
+    """Queue one message. The body paints the queue, then drops it."""
     _q = str_lit.session_state.get("_res_flash")
     if isinstance(_q, list):
         _items = list(_q)
