@@ -26604,7 +26604,7 @@ def _kw_rescan_unscanned():
         pass
     if sent:
         try:
-            str_lit.session_state["_kw_rescan_until"] = time.time() + _KW_RESCAN_MAX
+            str_lit.session_state["_kw_rescan_until"] = time.time() + 180.0
         except Exception:
             pass
         str_lit.session_state["_kw_rescan_flash"] = (
