@@ -18794,32 +18794,19 @@ def kw_drain(wait=0.0):
 
 # @@SUB 087.6 KW_VALID_ONLY_TAIL
 # v13.86 FIX KW-VALID-4: THE VALID-ONLY PICKER, AT THE TAIL.
-#
-# It lives here because everything it calls is defined above. The button submits
-# directly; there is no fire flag.
-#
-# The drain at the bottom is the other half. An account with no usable host is
-# unscanned in milliseconds, so the queue can already be empty by the time this
-# block reads it; without a drain those instant results sat in the done deque
-# until the next stray tap, which reads as "nothing happened". Draining here puts
-# a same-pass batch on the page in the same pass - and v13.86 FIX KW-VALID-7 then
-# names the reason for the first one that did not open, so the next attempt is
-# diagnosable from the screen alone.
-#
-# v13.86 FIX KW-PUMP-1: THE PUMP WAS INSIDE THE PRESS, SO IT RAN ONCE AND STOPPED.
-# _kw_only_pump() drains a slice and then calls st.rerun() - and a rerun never
-# sets _kw_go, so on the rerun this block skipped straight past the only call
-# site and the queue sat there with nobody collecting it. That is the whole of
-# "it says 3 account(s) queued and nothing runs", and it is also why no button
-# to run the queue could be found: the automatic path died on the first cycle
-# and the manual one only existed inside the press branch.
-#
-# The arm (_kw_only_t0) is read OUTSIDE the press now. It is set on the press
-# and it drives the pump from every rerun until the queue empties or
-# KW_ONLY_BUDGET is spent, at which point the arm is dropped and the manual
-# Refresh button is what is left. Nothing about what a scan does changes - only
-# the cadence that collects it.
 if _kw_valid_on:
+    if str_lit.button("🛑 Force Reset Stuck Queue", key="bb_kw_force_reset", help="Use this if the UI freezes at 'X still scanning' and you need to clear the queue."):
+        with _kw_lock:
+            _KW_ST.clear()
+            _kw_done.clear()
+            _KW_FUTS.clear()
+        STATE["kw_pool"] = None
+        globals()["_kw_pool"] = None
+        str_lit.session_state["_kw_only_t0"] = 0.0
+        str_lit.session_state.pop("_kw_rescan_until", None)
+        str_lit.success("Queue forcefully cleared.")
+        str_lit.rerun()
+
     str_lit.markdown("##### 🔁 Scan already-valid mail - no credential re-check")
     str_lit.caption(
         "Runs the keyword pass over accounts you already have. Nothing is "
@@ -18859,8 +18846,6 @@ if _kw_valid_on:
                     if c in _kw_opts]
         if _kw_keep != list(str_lit.session_state.get("bb_kw_valid_pick") or []):
             str_lit.session_state["bb_kw_valid_pick"] = _kw_keep
-        # v13.86 FIX KW-VALID-6: the country map is built once per render and
-        # bound into the label, so the list reads like the Inspector's.
         _kw_cmap_now = _kw_country_map()
         _kw_pick = str_lit.multiselect(
             f"Accounts to scan ({len(_kw_opts)} available)",
@@ -18913,7 +18898,6 @@ if _kw_valid_on:
                       "%d account(s) picked, %d with a proven endpoint"
                       % (len(_kw_pick), _kw_have))
             
-            # Clear the armed flag immediately so it doesn't get stuck on "press ignored"
             try:
                 str_lit.session_state["_kw_valid_armed"] = False
                 str_lit.session_state["_kw_valid_pending"] = []
@@ -18934,8 +18918,7 @@ if _kw_valid_on:
                       
             if _kw_sub > 0:
                 str_lit.session_state["_kw_only_t0"] = time.time()
-                # Hardcoded 180.0 instead of _KW_RESCAN_MAX to prevent NameError
-                str_lit.session_state["_kw_rescan_until"] = time.time() + 180.0
+                str_lit.session_state["_kw_rescan_until"] = time.time() + 600.0
                 str_lit.success(f"{_kw_sub} account(s) submitted to the keyword scan queue.")
                 if _kw_ref:
                     str_lit.warning(f"{_kw_ref} account(s) were refused by the queue.")
@@ -18943,14 +18926,12 @@ if _kw_valid_on:
             else:
                 str_lit.error("Could not submit any accounts to the queue. The pool might be full.")
 
-        # ---- v13.86 FIX KW-PUMP-1: the pump, on every rerun, not on the press --
         try:
             _kw_t0 = float(str_lit.session_state.get("_kw_only_t0") or 0.0)
         except Exception:
             _kw_t0 = 0.0
         _kw_armed = bool(_kw_t0) and (time.time() - _kw_t0) <= KW_ONLY_BUDGET
         if _kw_t0 and not _kw_armed:
-            # The budget is spent: drop the arm so an idle page stops draining.
             try:
                 str_lit.session_state["_kw_only_t0"] = 0.0
             except Exception:
@@ -18970,12 +18951,8 @@ if _kw_valid_on:
                 kw_drain(0.0)
                 str_lit.rerun()
         else:
-            # v13.86 FIX KW-VALID-4: a batch that finished in the same pass is
-            # collected here, so an instant unscanned still shows up at once.
             kw_drain(0.0)
             if _kw_go:
-                # v13.86 FIX KW-VALID-7: and the reason for the first failure is
-                # put on the screen instead of staying behind the trace switch.
                 _kw_un_now = set(str_lit.session_state.get("kw_unscanned") or [])
                 _kw_failed = [c for c in _kw_pick if c in _kw_un_now]
                 if _kw_failed:
@@ -25287,10 +25264,10 @@ KW_FILTER_KW_CAP = 60
 KW_ACCT_LABEL_KWS = 5
 _KW_SNIP = 170
 _KW_HEALED = {}
-KW_CONNECT_TIMEOUT = 10
+KW_CONNECT_TIMEOUT = 5
 _KW_PLAIN_BUDGET = 12.0
 _KW_PROVEN_MAX = 2000
-_KW_RESCAN_MAX = 180.0
+_KW_RESCAN_MAX = 600.0
 _KW_OPEN_BUDGET = 75.0
 _KW_OPEN_DIALS = 12
 _KW_OPEN_RETRY_DIALS = 2
@@ -26882,7 +26859,7 @@ if not start_engine_btn:
             if kw_scan_resubmit(_kw_combo, None, force=True):
                 _sub += 1
         str_lit.session_state["_kw_valid_pending"] = []
-        str_lit.session_state["_kw_rescan_until"] = time.time() + 180.0
+        str_lit.session_state["_kw_rescan_until"] = time.time() + 600.0
         str_lit.rerun()
 
 if not start_engine_btn and (str_lit.session_state.get("kw_hits_results")
