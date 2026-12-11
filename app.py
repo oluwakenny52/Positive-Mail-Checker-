@@ -16484,14 +16484,10 @@ def _kw_only_pump():
         _t0 = time.time()
         str_lit.session_state["_kw_only_t0"] = _t0
     _elapsed = time.time() - _t0
-    
-    # If the script hasn't reached Block 093 yet, DO NOTHING. 
-    # Wait for the next natural page load.
-    if not all(n in globals() for n in (
-            "get_servers", "host_conf", "_kw_imap_open_proven",
-            "_kw_pop_open_proven", "_kw_proven_get", "_kw_endpoint_get")):
-        return
-        
+
+    # v13.86 FIX KW-PUMP-1: Removed the early return. The script must reach Block 093
+    # to define get_servers for the background workers. We sleep and rerun to keep
+    # the UI alive and the Streamlit "Running" indicator active.
     if kw_pending() <= 0:
         str_lit.session_state["_kw_only_t0"] = 0.0
         kw_drain(0.0)
@@ -16502,7 +16498,8 @@ def _kw_only_pump():
         
     kw_drain(0.0)
     render_kw_panel()
-    # DO NOT call st.rerun() here. Let the UI stay stable.
+    time.sleep(1.0)
+    str_lit.rerun()
 
 section_title("🔎", "Keyword Hits",
               "find words you care about in every valid inbox - as the run goes, "
@@ -18937,6 +18934,10 @@ if _kw_valid_on:
             except Exception:
                 pass
         _kw_left = kw_pending()
+        
+        if not STATE.get("run_active") and _kw_left == 0:
+            str_lit.session_state.pop("_kw_rescan_until", None)
+            
         if _kw_left and _kw_armed:
             str_lit.caption(f"**{_kw_left}** account(s) still being read - "
                             f"the page refreshes itself until the queue "
