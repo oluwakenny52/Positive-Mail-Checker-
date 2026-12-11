@@ -18909,45 +18909,51 @@ if _kw_valid_on:
         if not _kw_words_now:
             str_lit.caption("Type at least one keyword above before scanning.")
         if _kw_go:
-            # v13.86 FIX KW-RACE-4 / KW-RACE-5: stage once per press. A second
-            # pass must not restage the same pick (that double-submitted the
-            # queue at 20:55:24 and 20:55:33 and left four starts with no hosts).
-            if str_lit.session_state.get("_kw_valid_armed"):
-                _kw_trace("INFO", "validonly",
-                          "press ignored - a staged batch is already armed")
-            else:
-                try:
-                    _kw_proven_load()
-                except Exception:
-                    pass
-                try:
-                    _kw_hydrate_proven_from_reports(list(_kw_pick))
-                except Exception:
-                    pass
-                _kw_proven_now = dict(str_lit.session_state.get("kw_proven") or {})
-                _kw_have = sum(
-                    1 for _c in _kw_pick
-                    if _c.split(":", 1)[0].strip().lower() in _kw_proven_now)
-                _kw_trace("INFO", "preflight",
-                          "%d account(s) picked, %d with a proven endpoint"
-                          % (len(_kw_pick), _kw_have))
-                str_lit.session_state["_kw_valid_pending"] = list(_kw_pick)
-                str_lit.session_state["_kw_valid_armed"] = True
-                str_lit.session_state["_kw_only_t0"] = time.time()
-                _kw_trace("INFO", "validonly",
-                          "%d account(s) staged - submit after openers bind"
-                          % len(_kw_pick))
-                str_lit.success(
-                    f"{len(_kw_pick)} account(s) staged for keyword-only scan. "
-                    f"Submit runs after the open path is bound.")
-                if _kw_have == 0:
-                    str_lit.warning(
-                        "No proven endpoint stored yet. Discovery hosts will be "
-                        "used until a VALID checker row carries Host:/Port:.")
+            _kw_trace("INFO", "validonly", "submitting directly to queue")
+            try:
+                _kw_proven_load()
+            except Exception:
+                pass
+            try:
+                _kw_hydrate_proven_from_reports(list(_kw_pick))
+            except Exception:
+                pass
+            _kw_proven_now = dict(str_lit.session_state.get("kw_proven") or {})
+            _kw_have = sum(
+                1 for _c in _kw_pick
+                if _c.split(":", 1)[0].strip().lower() in _kw_proven_now)
+            _kw_trace("INFO", "preflight",
+                      "%d account(s) picked, %d with a proven endpoint"
+                      % (len(_kw_pick), _kw_have))
+            
+            _kw_sub = 0
+            _kw_ref = 0
+            for _kw_combo in list(_kw_pick):
+                # kw_scan_resubmit is defined in 087, it is available here.
+                if kw_scan_resubmit(_kw_combo, None, force=True):
+                    _kw_sub += 1
+                else:
+                    _kw_ref += 1
+                    
+            _kw_trace("INFO", "validonly",
+                      "%d account(s) submitted to pool (refused %d)"
+                      % (_kw_sub, _kw_ref))
+                      
+            try:
+                str_lit.session_state["_kw_valid_armed"] = False
+                str_lit.session_state["_kw_valid_pending"] = []
+            except Exception:
+                pass
                 
-                # 🔥 THIS WAS MISSING: Force Streamlit to reload so the background 
-                # worker can pick up the staged accounts and show the progress bar.
+            if _kw_sub > 0:
+                str_lit.session_state["_kw_only_t0"] = time.time()
+                str_lit.session_state["_kw_rescan_until"] = time.time() + _KW_RESCAN_MAX
+                str_lit.success(f"{_kw_sub} account(s) submitted to the keyword scan queue.")
+                if _kw_ref:
+                    str_lit.warning(f"{_kw_ref} account(s) were refused by the queue.")
                 str_lit.rerun()
+            else:
+                str_lit.error("Could not submit any accounts to the queue. The pool might be full.")
 
         # ---- v13.86 FIX KW-PUMP-1: the pump, on every rerun, not on the press --
         try:
