@@ -7098,12 +7098,7 @@ except Exception as e:
 
 # @@BLOCK 058 FILE_IO deps=039,052
 def _atomic_write_text(path, text):
-    """Write `text` to `path` through a .tmp and os.replace.
-
-    A Streamlit teardown can land mid-write on any script-thread write, and a
-    truncated proxies.txt (or clean_valid_accounts.txt) is not recoverable from
-    memory. Callers hold file_write_lock, which is an RLock.
-    """
+    """Write `text` to `path` through a .tmp and os.replace."""
     tmp = str(path) + ".tmp"
     with open(tmp, "w", encoding="utf-8") as f:
         f.write(text)
@@ -7111,13 +7106,7 @@ def _atomic_write_text(path, text):
 
 
 def save_domain_cache():
-    """v13.86 FIX ATOMIC-2: THIS WAS A TRUNCATING WRITE.
-
-    It opened CACHE_FILE "w" and json.dump()ed straight into it, so a teardown
-    or an ENOSPC mid-dump left a half file - and the next load's load_json()
-    swallowed the JSONDecodeError and started from {}, throwing away every
-    resolved domain. It goes through _atomic_write_text like the pool writes.
-    """
+    """Write the domain cache atomically to avoid truncation on teardown."""
     try:
         with file_write_lock:
             with cache_lock:
@@ -7128,28 +7117,7 @@ def save_domain_cache():
 
 
 def save_proxy_meta():
-    """Persist scores, countries, counters AND the last probe verdict, atomically.
-
-    v13.64: this wrote proxy_meta.json and NOTHING ever read it back - so every
-    score, every country and every "this node has delivered" count died with the
-    process, and block 052 had nothing to restore. It is a VERSIONED ENVELOPE now
-    and it carries three things:
-
-        meta    the score table, unchanged in shape
-        probe   the last verdict per node, so the tier gate in block 069 is live
-                again before the first probe of a new process finishes
-        parked  the 407 / 402 park clock, so a spent node stays parked
-
-    Written to a .tmp and os.replace()d, so a teardown mid-write cannot hand
-    block 052 a half file. Only keys that are IN the table are written, so the
-    payload cannot grow past the pool. Block 052 reads both this shape and the
-    old flat dict.
-
-    v13.70 MEM-3: THE INDENT WAS 10x THE FILE. indent=1 spreads every node over
-    about twelve lines, so a 3000-node payload was ~700 KB of text and the
-    json.dump of it held a second full copy while it serialised - on the script
-    thread, after every refresh. Separators only: same data, one line per node.
-    """
+    """Persist scores, countries, counters AND the last probe verdict, atomically."""
     _path = _proxy_meta_path()
     _tmp = _path + ".tmp"
     try:
@@ -7175,14 +7143,7 @@ def save_proxy_meta():
 
 
 def proxy_is_blocked(proxy_str):
-    """True while this node is circuit-broken FOR THIS SESSION.
-
-    v13.70 ISO-13: circuit_breaker_until is a per-user table and this reads it
-    from worker threads (block 071 precheck and block 077 burst probe both call
-    it). Without the rebind a rerun in another tab pointed the alias at the other
-    session's breakers, so one user's dead node read as blocked - or a blocked
-    one read as fine - for the duration of that account.
-    """
+    """True while this node is circuit-broken FOR THIS SESSION."""
     if not proxy_str:
         return False
     _rebind_scope()
@@ -7197,14 +7158,7 @@ def proxy_is_blocked(proxy_str):
 
 
 def get_filtered_active_proxies(quiet: bool = False):
-    """The pool the engine is allowed to use.  NO silent fallback to the raw list.
-
-    v13.78 WAVE 5d: this reads proxies.txt, which is already the MERGE of the
-    enabled sources - so a switched-off source is simply absent here and nothing
-    in this function had to learn about the split. The empty-pool message says
-    which sources were on, because "0 candidates" with both switches off is not
-    a broken pool, it is an empty one on purpose.
-    """
+    """The pool the engine is allowed to use. NO silent fallback to the raw list."""
     try:
         raw = load_proxies(quiet=quiet)
         if not raw:
@@ -7228,11 +7182,6 @@ def get_filtered_active_proxies(quiet: bool = False):
         with proxy_lock:
             meta_snapshot = dict(proxy_meta)
 
-        # v13.86 FIX FILTER-COST: p.upper() WAS REBUILT ONCE PER CHOSEN COUNTRY
-        # PER LINE, so a 3000-line pool with a 12-country pick allocated 36,000
-        # upper-cased copies on every rerun - and this function runs on every
-        # load. The pick lists are upper-cased ONCE here and the line ONCE per
-        # iteration; the comparison is unchanged.
         _cc_up = [str(c).upper() for c in (chosen_countries or []) if str(c).strip()]
         _mx_up = [str(c).upper() for c in (chosen_mix or []) if str(c).strip()]
 
@@ -7246,8 +7195,6 @@ def get_filtered_active_proxies(quiet: bool = False):
             if mode == "all":
                 filtered.append(p)
             elif mode == "us_only":
-                # FIX GEO-1 (v13.50): "US" as a SUBSTRING matched AUSTRALIA,
-                # AUSTRIA, RUSSIA and BELARUS, so us_only was never US-only.
                 if (country in ("US", "USA", "UNITED STATES")
                         or country.startswith("UNITED STATES")):
                     filtered.append(p)
@@ -7262,11 +7209,6 @@ def get_filtered_active_proxies(quiet: bool = False):
             else:
                 filtered.append(p)
 
-        # FIX SCORE-3 (v13.49): a node that has EVER passed the probe is never
-        # dropped by SCORE. 0 success / N fail lands on 0, and the old rescue only
-        # fired when NOTHING had ever passed - so as soon as ONE node succeeded the
-        # filter happily kept eleven dead lines and threw away the ten working
-        # ones. A proven node is proof; the score is an estimate.
         if raw:
             with proxy_lock:
                 _ever = [p for p in raw
@@ -7277,9 +7219,6 @@ def get_filtered_active_proxies(quiet: bool = False):
                     _have.add(p)
                     filtered.append(p)
 
-        # FIX SCORE-2: when NOTHING ever passes the probe, every node's score
-        # decays with each cycle and the score filter walks the pool down to zero.
-        # A uniformly broken pool is still worth more than an empty one.
         if not filtered and raw:
             with proxy_lock:
                 any_ok = any(int((proxy_meta.get(p) or {}).get("success", 0)) > 0
@@ -8317,11 +8256,7 @@ def _smtp_hosts_for(domain, cap=SMTP_HOST_CAP):
 
 # @@BLOCK 069 POOL_SAMPLE deps=052
 def _pool_tiers(pool):
-    """Split a pool into (passed, plan-refused, everything else).
-
-    Derived from probe_stats, which is THIS user's own table, so a refresh, a
-    re-probe or another user's rerun cannot scramble the ranking.
-    """
+    """Split a pool into (passed, plan-refused, everything else)."""
     try:
         with probe_stats_lock:
             snap = dict(probe_stats)
@@ -8340,34 +8275,7 @@ def _pool_tiers(pool):
 
 
 def sample_alive_proxy(exclude=None, domain=None, avoid=None):
-    """RANDOM ROTATION, an account avoid-set, and a QUALITY TIER.
-
-    v13.64: THE POOL WAS FLAT. A node whose last probe answered 402 Payment
-    Required was handed to the checker exactly like a node that had just opened a
-    real tunnel - 100 of 180 nodes in a real pool - so roughly 55% of every
-    account's attempts were spent on a node the provider was refusing service on.
-    The pool is three tiers now and a tier is only used when every tier above it
-    is empty:
-
-        A  the node's LAST probe PASSED          (it has just worked)
-        B  the node's last probe was 402 / plan  (alive, authenticates, no service)
-        C  anything else                         (untested, or failed)
-
-    A 402 node is therefore only ever drawn when nothing better is left, which is
-    the correct role for it: a fallback, not a peer.
-
-    v13.71: THE CURSOR IS PER USER. rr_last / rr_index were process values, so
-    the node user A had just used was excluded from user B's next pick as well -
-    one user's traffic steering another's rotation.
-
-    v13.86 FIX TIERS-ONCE: _pool_tiers() WAS CALLED TWICE, AND EACH CALL COPIES
-    THE WHOLE probe_stats DICT UNDER ITS LOCK. This runs once per rung and again
-    per rotation, on worker threads, against a pool that can be thousands of
-    lines - so a 3000-node pool paid two 3000-entry dict copies for every single
-    pick, and the second copy could disagree with the first because a probe
-    finishing in between re-partitioned it. The tiers are computed once now and
-    both passes read the same three lists.
-    """
+    """RANDOM ROTATION, an account avoid-set, and a QUALITY TIER."""
     _rebind_scope()
     exclude = set(exclude or ())
     avoid = set(avoid or ())
@@ -8431,9 +8339,6 @@ def sample_alive_proxy(exclude=None, domain=None, avoid=None):
         cand = [p for p in pool if p not in exclude] or pool
 
     if not live_cfg().get("RANDOM_ROTATION", True):
-        # FIX RR-1 (v13.50): index into cand, not pool. The avoid-set was built
-        # and then thrown away, so round-robin re-served a node the account had
-        # just failed through - the one thing the avoid-set exists to stop.
         with _rr_lock:
             _US["rr_index"] = (int(_US.get("rr_index", 0)) + 1) % len(cand)
             return cand[_US["rr_index"]]
@@ -8918,24 +8823,7 @@ def mail_dest_spot_check(force: bool = False):
 
 # @@BLOCK 074 REFRESH_POOL deps=013,014,025,026,058,069,071,073
 def _collapse_by_hostport(lines, reasons):
-    """One entry per (host:port, SUB-USER) pair. No per-IP cap.
-
-    v13.55: THE COLLAPSE WAS TOO STRONG. 122 fetched lines are ~12 sub-users
-    stacked on 9 IPs. Pass-first kept ONE line per IP, and because the provider
-    lists the first sub-user's lines first, that sub-user claimed every IP - the
-    pool became 9 nodes on one sub-user while PROXY_SUBUSER_CONCURRENCY is 1, so
-    nine nodes allowed exactly one concurrent tunnel.
-
-    v13.58: THE CAP IS GONE. It went to 2, then 4, and each time a key you pay for
-    was collapsed away before you could see it - 18 keys produced a 32-line pool
-    and a 5-row health table. You are billed per API KEY, so every key keeps its
-    own line and its own row. The per-IP gate still caps CONCURRENCY at
-    PROXY_IP_CONCURRENCY; the extra lines only widen ROTATION.
-
-    Pass 1: the pair PASSED.
-    Pass 2: the pair answered 402 - alive, authenticates, out of bandwidth.
-    Pass 3: anything else, so a dead endpoint stays visible instead of vanishing.
-    """
+    """One entry per (host:port, SUB-USER) pair."""
     _kept, _seen = {}, set()
 
     def _pair(p):
@@ -8970,21 +8858,7 @@ def _collapse_by_hostport(lines, reasons):
 
 def refresh_alive_pool(force: bool = False, budget: float = None):
     _rebind_scope()
-    # v13.65: PINNED. _US is a module global and a rerun in another tab rebinds
-    # it, so the closing `finally` used to clear probe_in_flight and stamp
-    # last_probe_ts on whoever reran last - leaving the real owner marked
-    # "probe in flight" for ever.
     _us = _US
-    # v13.71: AND THE CONFIG IS PINNED HERE TOO. This runs on the per-scope
-    # prober thread, on the first-probe thread and on the script thread (the
-    # Re-probe button). None of those had a _CFG_TLS snapshot on the first two,
-    # so every live_cfg() below - PROBE_TARGET, PROBE_STRICT, PROBE_SAMPLE_MAX,
-    # MIN_PROXY_SCORE, POOL_MODE, PROXY_FILE, PROXY_META_FILE - read whatever the
-    # LAST rerun of ANY session left in STATE["cfg"]. One user's probe therefore
-    # dialled another user's target, filtered their pool with another user's
-    # settings, could load another user's proxies.txt and wrote their scores into
-    # another user's proxy_meta.json. The per-user copy block 055 stores is the
-    # only correct source off the script thread.
     _prev_cfg = getattr(_CFG_TLS, "cfg", None)
     seed_task_cfg(_us.get("cfg") or _cfg_snapshot())
     budget = float(budget if budget is not None else PROBE_BATCH_BUDGET)
@@ -8998,10 +8872,6 @@ def refresh_alive_pool(force: bool = False, budget: float = None):
         if not force:
             _CFG_TLS.cfg = _prev_cfg
             return
-        # FIX LAG-P2 (v13.71): this spun for the WHOLE budget - 120s - on the
-        # script thread, so a Re-probe press could hang the page for two minutes
-        # behind an idle prober that was going to finish on its own anyway. The
-        # wait is short now; the call is skipped rather than queued for ever.
         _t0 = time.time()
         while _PROBE_OWNER_LOCK.locked() and (time.time() - _t0) < min(budget, 20.0):
             time.sleep(0.2)
@@ -9027,15 +8897,6 @@ def refresh_alive_pool(force: bool = False, budget: float = None):
         except Exception:
             raw = []
         if not raw:
-            # v13.86 FIX POOL-EMPTY: THE POOL WAS WIPED ON A TRANSIENT EMPTY FILE.
-            # A fetch, an import, a source switch and every Restore rewrite
-            # proxies.txt through a .tmp and os.replace, and the prober can enter
-            # refresh_alive_pool() in the window around that - it read an empty or
-            # filtered-to-nothing file, cleared alive_pool and returned, and every
-            # account after it went DIRECT while the armed nodes were still
-            # sitting in memory. The 0-PASSED case far below already keeps the
-            # pool while a run is in flight; the 0-CANDIDATE case did not. It does
-            # now, and the log names which of the two happened.
             if _any_run_active():
                 with alive_pool_lock:
                     _kept = [p for p in alive_pool if p]
@@ -9048,10 +8909,6 @@ def refresh_alive_pool(force: bool = False, budget: float = None):
             log_startup("Alive pool refreshed: proxies.txt is empty.", quiet=True)
             return
 
-        # FIX NOLIMIT-1 (v13.59): the caller's budget was a fixed 120s, so a
-        # 2000-line file kept only the first few hundred lines that finished and
-        # silently abandoned the rest. The budget now scales with the file at 4s
-        # per line and is bounded only by PROBE_BATCH_MAX.
         try:
             _scaled = min(PROBE_BATCH_MAX, max(budget, len(raw) * 4.0))
         except Exception:
@@ -9061,8 +8918,6 @@ def refresh_alive_pool(force: bool = False, budget: float = None):
                             f"{budget:.0f}s -> {_scaled:.0f}s")
             budget = _scaled
 
-        # FIX SCORE-5 (v13.49): a FORCED probe re-measures every node, so the
-        # accumulated `fails` is stale history from a different provider state.
         if force:
             with proxy_lock:
                 for _p in raw:
@@ -9124,7 +8979,6 @@ def refresh_alive_pool(force: bool = False, budget: float = None):
 
         live, batch_timed_out = _run_batch(precheck_proxy_fast, raw, probe_workers(), budget)
 
-        # FIX POOL-DUP (v13.49) + v13.58 per-credential collapse.
         try:
             with probe_stats_lock:
                 _psnap = {k: (v.get("reason") or "") for k, v in probe_stats.items()}
@@ -9188,9 +9042,6 @@ def refresh_alive_pool(force: bool = False, budget: float = None):
             _PROBE_OWNER_LOCK.release()
         except Exception:
             pass
-        # v13.71: hand the caller its own config back. On the script thread that
-        # is the same CFG block 055 seeded; on a background thread it is None and
-        # live_cfg() goes back to the per-user copy on the next pin.
         _CFG_TLS.cfg = _prev_cfg
 # @@END 074 REFRESH_POOL
 
