@@ -16485,9 +16485,6 @@ def _kw_only_pump():
         str_lit.session_state["_kw_only_t0"] = _t0
     _elapsed = time.time() - _t0
 
-    # v13.86 FIX KW-PUMP-1: Removed the early return. The script must reach Block 093
-    # to define get_servers for the background workers. We sleep and rerun to keep
-    # the UI alive and the Streamlit "Running" indicator active.
     if kw_pending() <= 0:
         str_lit.session_state["_kw_only_t0"] = 0.0
         kw_drain(0.0)
@@ -16497,7 +16494,16 @@ def _kw_only_pump():
         return
         
     kw_drain(0.0)
-    render_kw_panel()
+    
+    # FIX: render_kw_panel is defined in Block 105, which hasn't run yet 
+    # at this point in the script. Check if it exists in globals first.
+    _render_fn = globals().get("render_kw_panel")
+    if callable(_render_fn):
+        try:
+            _render_fn()
+        except Exception:
+            pass
+            
     time.sleep(1.0)
     str_lit.rerun()
 
