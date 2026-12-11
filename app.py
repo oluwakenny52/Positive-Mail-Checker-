@@ -17514,16 +17514,14 @@ _kw_live_rescan = str_lit.empty()
 # globals() survives a rerun - only the re-initialisation did not. Each name is
 # kept when it already exists, so the pool, the lock and the counters stay the
 # same objects the workers are holding.
-if not hasattr(globals().get("_kw_lock"), "acquire"):
-    _kw_lock = threading.Lock()
-if not isinstance(globals().get("_kw_pool"), ThreadPoolExecutor):
+_kw_lock = STATE.setdefault("kw_lock", threading.Lock())
+_kw_pool = STATE.get("kw_pool")
+if not isinstance(_kw_pool, ThreadPoolExecutor):
     _kw_pool = None
-if not isinstance(globals().get("_kw_done"), dict):
-    _kw_done = {}
-if not isinstance(globals().get("_KW_ST"), dict):
-    _KW_ST = {}
-if not isinstance(globals().get("_KW_FUTS"), dict):
-    _KW_FUTS = {}
+    STATE["kw_pool"] = _kw_pool
+_kw_done = STATE.setdefault("kw_done", {})
+_KW_ST = STATE.setdefault("KW_ST", {})
+_KW_FUTS = STATE.setdefault("KW_FUTS", {})
 _KW_SCOPE_MAX = 32
 
 def _kw_fmt(level, step, detail=""):
@@ -17711,6 +17709,7 @@ def _kw_pool_get(pending=0):
             _kw_pool = None
         _kw_pool = ThreadPoolExecutor(max_workers=target,
                                       thread_name_prefix="kw-scan")
+        STATE["kw_pool"] = _kw_pool
         pool = _kw_pool
     if stale is not None:
         try:
@@ -18735,8 +18734,8 @@ def _kw_apply(item):
         if len(cur_l) > KW_BUCKET_MAX:
             cur_l = cur_l[-KW_BUCKET_MAX:]
         str_lit.session_state["kw_hits_results"] = cur_l
-    except Exception:
-        pass
+    except Exception as _e:
+        log_startup(f"WARN: _kw_apply hit_line failed: {_e}")
 
 def kw_drain(wait=0.0):
     """Apply every finished scan, then repaint on a TIME gate.
@@ -22000,7 +21999,7 @@ _kw_tp_resolve()
 # lists by every drain, so the panel moves while the scan moves. The per-account
 # count travels in out["sent"] so _kw_apply only appends what has not already been
 # streamed and the log cannot duplicate a line.
-_KW_LIVE = {}
+_KW_LIVE = STATE.setdefault("KW_LIVE", {})
 _KW_LIVE_MAX = 600
 
 def _kw_live_push(scope, combo, line):
