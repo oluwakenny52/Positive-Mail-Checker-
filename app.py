@@ -1218,34 +1218,20 @@ PROVIDER_BLOCKED_PORTS = (25, 110, 465, 587)
 
 # @@BLOCK 019 SETTING_DEFAULTS deps=-
 SETTING_DEFAULTS = {
-    # v13.42: the Display Fit pair. Without these, ♻️ Reset Defaults left the
-    # font size and content scale at whatever the user last dragged, and they
-    # were the only sidebar widgets with no reset target.
-    # v13.86 FIX FIT-LOCK: the pair now starts at 12 px / 80 %, which is the
-    # smallest readable pair, and both floors sit BELOW it (9 px / 70 %) so the
-    # user can still go lower. These numbers are only the reset target - the
-    # live value is owned by auth.py's fit.json and nothing here re-seeds it.
     "ui_font_size": 12,
     "ui_content_scale": 80,
     "ui_mode": "Normal Mode",
     "ui_protocols": list(PROTOCOL_SELECTION_DEFAULT),
     "ui_workers": WORKERS_NORMAL,
-    # v13.86 FIX KW-NOCAP-4: follows DEADLINE_NORMAL (600).
     "ui_deadline": int(DEADLINE_NORMAL),
     "ui_timeout": ATTEMPT_TIMEOUT_NORMAL,
-    # v13.71: 0 MEANS ALL, and 0 is the default. 5000 silently cut every list
-    # longer than that with no word anywhere - the run just stopped.
     "ui_max_acc": 0,
     "ui_blacklist_cf": BLACKLIST_CF_DEFAULT,
     "ui_dynamic_scaling": True,
-    # v13.86 FIX KW-NOCAP-3: 0 = ALL HOSTS. At 3 the ladder was cut before the
-    # working host was reached; out-mail.net and efremails.com both died with
-    # answering hosts still on the list.
     "ui_max_hosts": 0,
     "ui_alt_user": True,
     "ui_confirm_wrong": True,
     "ui_smtp_precheck": False,
-    # v13.86 FIX POOL-1: follows MIN_PROXY_SCORE_DEFAULT (1).
     "ui_min_proxy_score": MIN_PROXY_SCORE_DEFAULT,
     "ui_probe_precheck_timeout": PROXY_PRECHECK_TIMEOUT_DEFAULT,
     "ui_probe_timeout": int(PROBE_TIMEOUT_DEFAULT),
@@ -1266,17 +1252,11 @@ SETTING_DEFAULTS = {
     "ui_direct_first": True,
     "ui_same_host_retries": SAME_HOST_RETRIES_DEFAULT,
     "ui_max_rot": MAX_ROTATIONS_DEFAULT,
-    # v13.86 FIX PASS2-1: follows CHECK_PASS2_DEFAULT (True).
     "ui_pass2": CHECK_PASS2_DEFAULT,
     "ui_random_rot": True,
     "ui_geo_call": False,
     "ui_conn_hint": "Auto",
     "ui_starttls": True,
-    # v13.86 FIX MODE-1: THE UI VALUE IS THE EXPLICIT NAME NOW.
-    # The three modes are proxy_fallback / direct_only / proxy_only, and the
-    # fourth (sticky) is kept because it is a real behaviour, not a synonym.
-    # build_cfg() maps every one of them. The default is
-    # proxy_fallback - the identical behaviour the old "fallback" default had.
     "ui_proxy_mode": "proxy_fallback",
     "chk_use_proxy": True,
     "chk_retry_cf": True,
@@ -1284,37 +1264,16 @@ SETTING_DEFAULTS = {
     "chk_proxy_test_flight": True,
     "chk_skip_app": False,
     "chk_debug_mode": True,
-    # v13.61: these two text inputs carried no key at all, so they were the only
-    # settings that could be neither remembered nor reset. Keys and reset
-    # targets now.
     "bb_whitelist": "",
     "bb_blacklist": "",
-    # v13.71: BATCH MODE. OFF by default, and 0 means "the whole queue" when it
-    # is on. bb_action_mode has no entry here on purpose - its option list lives
-    # in block 105, which runs long after this block, so block 105 seeds it.
     "bb_batch_on": False,
     "bb_batch_size": 0,
-    # v13.86 FIX KW-FIELDS-1: the field set was the one setting Reset Defaults
-    # could not restore, so a dropped Body stayed dropped forever. Literal, not
-    # KW_FIELD_LABELS - block 019 runs before that constant exists. The panel
-    # filters the value back through KW_FIELD_LABELS, so a stale entry is safe.
     "bb_kw_run_fields": ["Subject", "From", "To", "Body"],
 }
 
 
 def _seed_widget(key, lo=None, hi=None, choices=None, dflt=None):
-    """Put a legal value on `key` and return it, so the widget needs key= ONLY.
-
-    A keyed widget that ALSO receives value= / index= / a positional default
-    raises "The widget with key 'x' was created with a default value but also had
-    its value set via the Session State API" on every rerun once block 045 has
-    seeded that key from this user's settings.json - which is exactly what the
-    deployed log shows for 'ui_protocols'. Seeding here and passing only key= is
-    the shape block 046 already uses for its three sliders.
-
-    Every value is clamped to the widget's own range or option list, so a value
-    saved under an older, wider widget can never make Streamlit refuse to draw.
-    """
+    """Put a legal value on `key` and return it, so the widget needs key= ONLY."""
     base = SETTING_DEFAULTS.get(key) if dflt is None else dflt
     cur = str_lit.session_state.get(key)
     if isinstance(base, bool):
@@ -1347,24 +1306,13 @@ def default_cfg() -> dict:
         "MODE_NAME": "Normal",
         "PROTOCOLS": list(PROTOCOL_SELECTION_DEFAULT),
         "MAX_WORKERS_START": WORKERS_NORMAL,
-        # v13.72: MAX_WORKERS_MAX IS GONE. Block 054 removed it from build_cfg()
-        # because nothing reads it, but this reset target still emitted it - and
-        # block 055's _settings_dirty compares build_cfg() against applied_cfg.
-        # Reset Defaults sets applied_cfg to THIS dict, so the extra key made the
-        # two differ and the sidebar shouted "You have UNAPPLIED settings changes"
-        # the instant a reset succeeded, until Apply was pressed. The key set is
-        # identical on both sides now.
         "TIMEOUT": ATTEMPT_TIMEOUT_NORMAL,
         "ACCOUNT_DEADLINE": int(DEADLINE_NORMAL),
-        # v13.71: 0 = every account. This is the reset target and the migration
-        # target, so a 5000 here would put the cap straight back.
         "MAX_ACCOUNTS": 0,
         "BLACKLIST_CF": BLACKLIST_CF_DEFAULT,
         "PROXY_MODE": "fallback",
         "RETRY_CONNECTION_FAILED": 1,
         "ALLOW_SELF_SIGNED": True,
-        # TLS_STRICT stays False so the reset target matches ALLOW_SELF_SIGNED=True.
-        # build_cfg() sets TLS_STRICT = not self_signed.
         "TLS_STRICT": False,
         "TRY_STARTTLS": True,
         "TRY_ALT_USERNAME": True,
@@ -1400,24 +1348,12 @@ def default_cfg() -> dict:
         "DYNAMIC_WORKER_SCALING": True,
         "CUSTOM_WHITELIST": [],
         "CUSTOM_BLACKLIST": [],
-        # FIX ISO-6 (v13.59): THE POOL FILES WERE SHARED. proxies.txt,
-        # proxies_all.txt, proxy_meta.json, proxy_key_map.json and
-        # domain_cache.json lived in the working directory, so every user on a
-        # deployment read, overwrote and rescued every other user's pool. They
-        # are per-user files now, named by the unlocked passkey prefix exactly
-        # like every other result file.
         "PROXY_FILE": user_file("proxies.txt"),
         "PROXY_ALL_FILE": user_file("proxies_all.txt"),
         "PROXY_KEYMAP_FILE": user_file("proxy_key_map.json"),
         "RESULTS_DIR": user_file("mail_results"),
         "CACHE_FILE": user_file("domain_cache.json"),
         "PROXY_META_FILE": user_file("proxy_meta.json"),
-        # v13.86 FIX DEAD-3: MAX_PROXY_TRIES = 2 stood here and in build_cfg(),
-        # and NOTHING reads either one - not app.py, not engine.py, not a page.
-        # The retry count that actually bites is RETRY_CONNECTION_FAILED above
-        # and SAME_HOST_RETRIES; the proxy hop count is MAX_ROTATIONS. It is
-        # removed from both sides so the reset target and the live dict stay
-        # identical (see the MAX_WORKERS_MAX note at the top of this block).
         "PROXY_CONNECT_TIMEOUT": 8.0,
         "FAST_MODE": False,
         "FAILURE_COOLDOWN": FAILURE_COOLDOWN_DEFAULT,
@@ -4583,36 +4519,9 @@ def instant_help(key_name, description_text, label_text, widget_type="label", **
 # @@END 044 HELP_WIDGET
 
 # @@BLOCK 045 SETTINGS_RESET deps=019,020,024,040,043
-# ===========================================================================
-# SETTINGS PERSISTENCE (v13.61)
-#
-# THE BUG: every settings widget key lived in session_state and NOTHING was ever
-# written to disk, so a refresh, a tab close, a reaped session or a redeploy reset
-# the whole panel to the hardcoded defaults - and "Apply Settings" only ever wrote
-# session_state, so it could not survive the thing it looked like it was saving.
-# It is a per-user file, because two people on one deployment must not inherit
-# each other's engine settings.
-#
-# ORDER IS THE POINT: this block runs BEFORE the widgets in 046-053 exist, so
-# assigning a key here is legal. Doing it in 055 would raise
-# StreamlitWidgetAlreadyInstantiatedError on every key.
-#
-# The OWNER GATE runs first. After a Forget and a second unlock in the same tab,
-# session_state still holds the previous user's values, so the new user used to
-# inherit them; on an owner change every settings key is dropped and re-seeded
-# from the new owner's own file.
-# ===========================================================================
 _SETTINGS_FILE_NAME = "settings.json"
 _SETTINGS_SCHEMA = 1
 
-# v13.86: ui_font_size / ui_content_scale are owned by fit.json now. They are
-# still in SETTING_DEFAULTS (Reset Defaults must reach them), but they are no
-# longer here - a second store that re-seeds the same pair is a fight, not a
-# memory. The Display Fit panel is the only writer.
-
-# key -> (kind, low, high, choices). A saved value is validated on the way IN, so a
-# value that no longer fits its widget (a narrowed slider, a renamed option) can
-# never raise on the way out.
 _SETTING_KINDS = {
     "ui_mode": ("choice", 0, 0, ("Normal Mode", "Fast Mode", "Deep / Aggressive Mode")),
     "ui_protocols": ("subset", 0, 0, tuple(PROTOCOL_OPTIONS)),
@@ -4651,13 +4560,7 @@ _SETTING_KINDS = {
     "ui_geo_call": ("bool", 0, 0, None),
     "ui_conn_hint": ("choice", 0, 0, ("Auto", "VPN ON", "VPN OFF")),
     "ui_starttls": ("bool", 0, 0, None),
-    # v13.86 FIX MODE-1: the option list is the three explicit names plus sticky.
-    # A value saved under the old spelling ("aggressive" / "fallback" / "off")
-    # is not in this tuple, so _settings_coerce() answers _MISSING and the key is
-    # simply not seeded - block 053's own migration then puts the right new name
-    # on it. Nothing here has to know the old words.
-    "ui_proxy_mode": ("choice", 0, 0,
-                      ("proxy_fallback", "direct_only", "proxy_only", "sticky")),
+    "ui_proxy_mode": ("choice", 0, 0, ("proxy_fallback", "direct_only", "proxy_only", "sticky")),
     "chk_use_proxy": ("bool", 0, 0, None),
     "chk_retry_cf": ("bool", 0, 0, None),
     "chk_self_signed": ("bool", 0, 0, None),
@@ -4666,28 +4569,12 @@ _SETTING_KINDS = {
     "chk_debug_mode": ("bool", 0, 0, None),
     "bb_whitelist": ("text", 0, 0, None),
     "bb_blacklist": ("text", 0, 0, None),
-    # v13.70: these two carried keys but no persistence entry, so a refresh put
-    # them back to their seed every single time - "Skip previously valid" was
-    # undone by any reload, which silently re-checked accounts the user had
-    # deliberately excluded. A bool entry is enough: the seed in 087/108 supplies
-    # the default, this supplies the memory.
     "bb_skip_prev": ("bool", 0, 0, None),
     "bb_sum_full": ("bool", 0, 0, None),
-    # v13.71: BATCH MODE. bb_action_mode is "text" rather than "choice" because
-    # its option list is built in block 105, after this dict exists; block 105
-    # validates the value against the real list when it seeds the widget.
     "bb_batch_on": ("bool", 0, 0, None),
     "bb_batch_size": ("int", 0, 5000, None),
     "bb_action_mode": ("text", 0, 0, None),
     "pool_mode": ("choice", 0, 0, ("all", "us_only", "country", "mix")),
-}
-# v13.86 FIX KW-MEM-2: THE SIX KEYWORD HIT CONTROLS HAD NO PERSISTENCE ENTRY.
-# Only the panel gate survived a reload, and only because it has its own file -
-# so keywords, folder scope, fields, depth and limit were re-seeded to their
-# defaults on every single load. They are ordinary settings: they belong here,
-# they are written by _kw_settings_save() below, and they are re-seeded from
-# disk by _seed_settings_from_disk() like every other key on the page.
-_SETTING_KINDS.update({
     "bb_kw_run_on": ("bool", 0, 0, None),
     "bb_kw_run_words": ("text", 0, 0, None),
     "bb_kw_run_folder": ("text", 0, 0, None),
@@ -4695,17 +4582,10 @@ _SETTING_KINDS.update({
     "bb_kw_run_scope": ("text", 0, 0, None),
     "bb_kw_run_limit": ("int", 0, 5000, None),
     "bb_kw_panel_show": ("bool", 0, 0, None),
-})
+}
 
 
 def _kw_settings_save():
-    """Persist the Keyword Hits controls the moment one of them moves.
-
-    Called from each widget's on_change, so no Apply Settings is needed and the
-    value is already on disk before the next paint. Scope is stored as text and
-    re-validated by block 087's own seed, so a renamed option can never make a
-    selectbox refuse to draw.
-    """
     _save_settings_to_disk("keyword settings")
 
 _MISSING = object()
@@ -4719,7 +4599,6 @@ def _settings_path():
 
 
 def _settings_coerce(key, value):
-    """A saved value made legal for its widget, or _MISSING if it is not."""
     spec = _SETTING_KINDS.get(key)
     if not spec:
         return _MISSING
@@ -4744,7 +4623,6 @@ def _settings_coerce(key, value):
 
 
 def _load_settings_file():
-    """This user's saved dict, or {}. Never raises."""
     path = _settings_path()
     if not os.path.exists(path):
         return {}
@@ -4759,7 +4637,6 @@ def _load_settings_file():
 
 
 def _seed_settings_from_disk():
-    """Put this user's saved settings into the widget keys. Once per session."""
     saved = _load_settings_file()
     applied = 0
     for key, value in saved.items():
@@ -4781,7 +4658,6 @@ def _seed_settings_from_disk():
 
 
 def _save_settings_to_disk(reason="apply", overrides=None):
-    """Persist this user's settings. Called on Apply and on Reset only."""
     vals = {}
     for key in _SETTING_KINDS:
         if key not in str_lit.session_state:
@@ -4810,7 +4686,6 @@ def _save_settings_to_disk(reason="apply", overrides=None):
         return False
 
 
-# ---- owner gate: a different unlock in this tab must not inherit the last one
 _settings_owner = _cache_owner()
 if str_lit.session_state.get("_settings_owner") != _settings_owner:
     for _sk in list(_SETTING_KINDS):
@@ -4827,12 +4702,6 @@ if not str_lit.session_state.get("_settings_seeded"):
     if _n_seeded:
         log_startup(f"Settings restored from this user's settings.json "
                     f"({_n_seeded} value(s)).")
-    # v13.61: auth.fit() at block 007 has ALREADY painted the CSS from the
-    # PRE-seed values, and a seeded Display Fit pair would otherwise only reach
-    # the CSS on the next rerun - so the slider would read the saved size while
-    # the page still rendered the default one. Repaint here so the first paint
-    # agrees with the widget. A second fit() is safe: it only assigns the two
-    # keys (fit_panel has not created the sliders yet) and re-injects the sheet.
     if (str_lit.session_state.get("ui_font_size"),
             str_lit.session_state.get("ui_content_scale")) != _fit_before:
         try:
@@ -4842,19 +4711,11 @@ if not str_lit.session_state.get("_settings_seeded"):
 
 
 def _apply_settings_reset(reason: str = "Reset Defaults"):
-    """Restore EVERY settings widget to its default and stamp applied_cfg from
-    the pure-constant default_cfg()."""
     for k, v in SETTING_DEFAULTS.items():
         try:
             str_lit.session_state[k] = list(v) if isinstance(v, list) else v
         except Exception:
             pass
-    # v13.45: ui_font_size / ui_content_scale are created by auth.fit() in block
-    # 007, which has ALREADY run by the time this executes - so assigning them in
-    # the loop above raises StreamlitWidgetAlreadyInstantiatedError and is
-    # swallowed. They were therefore the only two settings Reset Defaults could
-    # never restore. Hand the pair to auth.fit() through its own one-shot flag;
-    # fit() consumes it at the top of the next run, where assigning is legal.
     try:
         str_lit.session_state["_fit_reset"] = True
     except Exception:
@@ -4875,9 +4736,6 @@ def _apply_settings_reset(reason: str = "Reset Defaults"):
         str_lit.session_state["_bb_prefilter_cache"] = None
     except Exception:
         pass
-    # v13.61: the reset is written to disk too, otherwise the next refresh
-    # reloads the very values it just cleared. The Display Fit pair is forced into
-    # the payload because its two session assignments above are the swallowed ones.
     _save_settings_to_disk("reset", {"ui_font_size": SETTING_DEFAULTS["ui_font_size"],
                                      "ui_content_scale": SETTING_DEFAULTS["ui_content_scale"]})
     _reset_gates()
@@ -4885,16 +4743,8 @@ def _apply_settings_reset(reason: str = "Reset Defaults"):
     log_probe_event(f"settings reset to universal defaults ({reason})")
 
 
-# v13.72: `_reset_all_settings = _apply_settings_reset` stood here. Nothing in
-# app.py or in pages/ ever read that alias - the pending-flag path below and the
-# sidebar button both call _apply_settings_reset by its real name - so the alias
-# was a second, stale handle on the same function.
-
 if str_lit.session_state.pop("_bb_reset_pending", False):
     _apply_settings_reset("Reset Defaults button")
-    # The flag above is consumed by auth.fit() at block 007, which has already
-    # run. Rerun once so the widgets are rebuilt from the new values - both the
-    # ones assigned here and the Display Fit pair.
     str_lit.rerun()
 # @@END 045 SETTINGS_RESET
 
@@ -9197,25 +9047,7 @@ def _set_probe_targets_from_queue(accounts, cap=1):
 
 # @@BLOCK 077 FETCH_AND_TEST deps=012,014,015,025,026,052,058,067,070,071,072,073,074
 def _burst_probe(proxy_str):
-    """PHASE 1 validation: probe at burst width with the concurrency gates BYPASSED.
-
-    The gates exist to stop a LIVE RUN hammering one sub-user. A fetch has no run
-    behind it, so gating it just serialises the whole file behind
-    PROXY_SUBUSER_CONCURRENCY and a 182-line file takes half an hour.
-
-    A pass is credited immediately. A failure is only RECORDED (probe_stats) and
-    never struck - phase 2 re-tests it through precheck_proxy_fast() under the real
-    gates, where the accounting happens, so a 407 caused by our own burst is
-    corrected rather than believed.
-
-    FIX FETCH-3: A 402 IS A PASS HERE. precheck_proxy_fast() has returned True on
-    plan since v13.54 - a spent key is alive and authenticating - but this returned
-    bool(res["ok"]) and ok is False for a 402, so every 402 line was dropped in
-    phase 1 and, because "plan" was not in the phase-2 filter, was never re-tested.
-    Ninety live nodes were deleted before _collapse_by_hostport, whose second pass
-    exists precisely to keep them. Also: a cheap single-attempt TCP precheck first,
-    so a dead IP fails in ~3s instead of burning the whole 8s probe budget.
-    """
+    """PHASE 1 validation: probe at burst width with the concurrency gates BYPASSED."""
     try:
         _rebind_scope()
         if not proxy_str:
@@ -9255,8 +9087,6 @@ def _burst_probe(proxy_str):
             record_proxy_attempt(proxy_str, success=True)
             return True
         if res["reason"] == "plan":
-            # Alive, authenticating, out of bandwidth. KEPT, exactly as
-            # precheck_proxy_fast keeps it - never struck, never rotated away.
             record_proxy_attempt(proxy_str, success=False, is_plan=True)
             return True
         return False
@@ -9265,20 +9095,7 @@ def _burst_probe(proxy_str):
 
 
 def _fetch_targets(prev_override):
-    """The target the FETCH validates against - and only if it answers.
-
-    FIX FETCH-4: THE FETCH PROBED A HOST NOBODY HAD CONFIRMED. It used to swap in
-    imap.gmail.com:993 for the duration, but it wrote STATE["probe_targets_override"]
-    while probe_targets() prefers the PER-USER copy that a previous Start had
-    already filled with the queue domain - so the swap was invisible and every line
-    was dialled against a guessed apex on 993. All 80 timeouts in the last run were
-    the full 8025 ms budget against a host with no listener, and the whole file
-    read dead.
-
-    The queue target is used only if a direct 3s TCP dial from this host succeeds.
-    Otherwise the fetch falls back to the 443 control, which is the clean baseline
-    the probe is designed around. One dial, and the log says which way it went.
-    """
+    """The target the FETCH validates against - and only if it answers."""
     fallback = [(PROBE_CONTROL_TARGETS[0][0], PROBE_CONTROL_TARGETS[0][1], "443 control")]
     cand = None
     for _h, _p, _l in (prev_override or []):
@@ -9302,40 +9119,6 @@ def _fetch_targets(prev_override):
 
 
 def fetch_and_test_all_proxies(silent: bool = False):
-    """Fetch every configured provider's lines, validate them, write proxies.txt
-    and ARM the live pool.  Returns (alive_count, total_count).
-
-    FIX PERF-3: the batch was ONE as_completed() call under a 276s budget on the
-    Streamlit script thread, so the page was dead for minutes with a spinner and
-    no numbers. It now runs in chunks with a progress bar.
-    FIX PERF-5: the 0-alive TCP fallback was a SERIAL loop of is_proxy_alive()
-    calls - 92 nodes x 5s is ~460s of dead page. It is pooled now.
-    FIX 407-SCOPE: the completion line no longer calls a TCP-alive fallback line
-    "validated" - it reports the counts separately.
-    FIX POOL-DUP: the survivor list is collapsed to one entry per credential pair.
-
-    FIX KEY-1 (v13.58): THE LINE-TO-KEY ASSOCIATION WAS THROWN AWAY. fetch_ws()
-    was mapped over WEBSHARE_KEYS and the returned lines were flattened into one
-    list on the next line, so nothing downstream could say WHICH API key a bad
-    node belonged to - and you cannot delete a key you cannot identify. Each line
-    now carries the index of the key that produced it, the map is kept in STATE
-    and written to proxy_key_map.json, and every table names the key.
-
-    FIX ISO-6 (v13.59): the map, the raw backup and the probe budget are per user
-    now - they follow the same unlocked prefix as proxies.txt.
-
-    FIX FETCH-2 (v13.62): 24-line chunks against a 144s chunk budget, on a pool
-    whose real concurrency is the per-sub-user gate, meant every chunk timed out
-    and _run_batch returned only what happened to finish - the rest were abandoned
-    and counted dead. The whole budget was len(raw)*3.0 for ~1700s of real work.
-    Now: width from the pool's own sub-user count, chunk = one wave, budget from
-    real concurrency, nothing abandoned, and every non-pass gets a second gated
-    pass. Speed from phase 1; truth from phase 2.
-
-    FIX FETCH-3 / FETCH-4: a 402 is kept, the target must actually answer, the
-    override goes to the OWNER copy, dead IPs fail fast, and phase 2 uses the real
-    gate width instead of a hardcoded 3.
-    """
     global all_proxies, filtered_pool
 
     if requests is None:
@@ -9348,7 +9131,6 @@ def fetch_and_test_all_proxies(silent: bool = False):
     keymap = {}
 
     def fetch_ws(item):
-        """PAGINATE.  Reading page 1 and stopping loses every later line."""
         idx, key = item
         proxies = []
         try:
@@ -9397,7 +9179,6 @@ def fetch_and_test_all_proxies(silent: bool = False):
     all_raw = list(dict.fromkeys(all_raw))
     total = len(all_raw)
 
-    # Keep the association. _US survives a rerun; the JSON survives a restart.
     _US["proxy_key_map"] = keymap
     try:
         with file_write_lock:
@@ -9411,9 +9192,6 @@ def fetch_and_test_all_proxies(silent: bool = False):
             str_lit.warning("No proxies returned. Check WEBSHARE_KEYS in secrets.")
         return (0, 0)
 
-    # The write below replaces proxies.txt with ONLY the survivors, so a
-    # provider-wide 407 could shrink your pool with no way back.  proxies_all.txt
-    # is the way back - and there is a Restore button.
     try:
         with file_write_lock:
             _atomic_write_text(CFG["PROXY_ALL_FILE"],
@@ -9427,8 +9205,6 @@ def fetch_and_test_all_proxies(silent: bool = False):
         probe_stats.clear()
     clear_proxy_quarantine()
 
-    # FIX SCORE-5: a full re-test re-measures every line, so stale fail counts
-    # from a previous provider state must not survive into the new scores.
     with proxy_lock:
         for _p in all_raw:
             _m = proxy_meta.setdefault(
@@ -9437,7 +9213,6 @@ def fetch_and_test_all_proxies(silent: bool = False):
             _m["fails"] = 0
             _m["score"] = compute_real_score(_m.get("success", 0), 0)
 
-    # ---- the target swap, on the OWNER copy AND the process mirror -------------
     _us_ov = _user_state()
     _prev_owner_ov = list(_us_ov.get("probe_targets_override") or [])
     _prev_state_ov = list(STATE.get("probe_targets_override") or [])
@@ -9453,7 +9228,6 @@ def fetch_and_test_all_proxies(silent: bool = False):
     alive = []
     _ft_timed_out = False
 
-    # ---- the width: 3 in flight per SUB-USER, never below 4, never above 24 ----
     _subs = set()
     _ips = set()
     for _bp in all_raw:
@@ -9468,7 +9242,6 @@ def fetch_and_test_all_proxies(silent: bool = False):
     _n_sub = max(1, len(_subs))
     _n_ip = max(1, len(_ips))
     _burst = max(4, min(24, _n_sub * 3))
-    # Phase 2 is GATE-limited, so it is budgeted on the gate width, not on 3.
     try:
         _p2_width = max(4, min(int(live_cfg().get("PROXY_CONCURRENCY",
                                                   PROXY_CONCURRENCY_DEFAULT)),
@@ -9500,7 +9273,6 @@ def fetch_and_test_all_proxies(silent: bool = False):
         _pbar = None
 
     try:
-        # ---- PHASE 1: speed. Gates bypassed, chunk = exactly one wave. -------
         for _i in range(0, total, _burst):
             _left = batch_timeout - (time.time() - _started)
             if _left <= 1.0:
@@ -9522,10 +9294,6 @@ def fetch_and_test_all_proxies(silent: bool = False):
                 except Exception:
                     pass
 
-        # ---- PHASE 2: truth. Every non-pass, under the REAL gates. -----------
-        # Only what a burst can CAUSE is re-tested: auth and timeout. A format
-        # error, a blocked line, a TCP-dead host and a 402 are not ambiguous -
-        # 402 is already kept by phase 1, and re-dialling the rest is waste.
         try:
             with probe_stats_lock:
                 _snap_reason = {_k: (_v.get("reason") or "")
@@ -9570,8 +9338,6 @@ def fetch_and_test_all_proxies(silent: bool = False):
                     except Exception:
                         pass
     finally:
-        # Restore BOTH copies - the owner one is what probe_targets() actually
-        # reads, and the process mirror is what blocks 077/105 compare through.
         try:
             _user_state()["probe_targets_override"] = _prev_owner_ov
         except Exception:
@@ -9592,8 +9358,6 @@ def fetch_and_test_all_proxies(silent: bool = False):
 
     alive = list(dict.fromkeys(alive))
 
-    # FIX POOL-DUP + v13.58: one entry per (host:port, SUB-USER) pair, so every
-    # API key you pay for keeps its own line. See _collapse_by_hostport in block 074.
     try:
         with probe_stats_lock:
             _psnap = {k: (v.get("reason") or "") for k, v in probe_stats.items()}
@@ -9610,8 +9374,6 @@ def fetch_and_test_all_proxies(silent: bool = False):
                         f"line(s) over {_ips_seen} IP(s) and {_subs_seen} sub-user(s) "
                         f"- one entry per credential pair, no per-IP cap.")
 
-    # FIX FETCH-3: report the 402-kept count apart from the real passes, because
-    # the completion line used to call every kept line "PASSED".
     _n_plan = sum(1 for _p in alive if _psnap.get(_p) == "plan")
     _n_passed = len(alive) - _n_plan
     validated = len(alive)
@@ -9639,7 +9401,6 @@ def fetch_and_test_all_proxies(silent: bool = False):
     except Exception as ex:
         str_lit.error(f"Failed to write proxies file: {ex}")
 
-    # ARM THE POOL: no cold re-probe needed at Start
     with alive_pool_lock:
         alive_pool[:] = list(alive)
     try:
