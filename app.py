@@ -18926,10 +18926,16 @@ if _kw_valid_on:
                       "%d account(s) picked, %d with a proven endpoint"
                       % (len(_kw_pick), _kw_have))
             
+            # Clear the armed flag immediately so it doesn't get stuck on "press ignored"
+            try:
+                str_lit.session_state["_kw_valid_armed"] = False
+                str_lit.session_state["_kw_valid_pending"] = []
+            except Exception:
+                pass
+
             _kw_sub = 0
             _kw_ref = 0
             for _kw_combo in list(_kw_pick):
-                # kw_scan_resubmit is defined in 087, it is available here.
                 if kw_scan_resubmit(_kw_combo, None, force=True):
                     _kw_sub += 1
                 else:
@@ -18939,15 +18945,10 @@ if _kw_valid_on:
                       "%d account(s) submitted to pool (refused %d)"
                       % (_kw_sub, _kw_ref))
                       
-            try:
-                str_lit.session_state["_kw_valid_armed"] = False
-                str_lit.session_state["_kw_valid_pending"] = []
-            except Exception:
-                pass
-                
             if _kw_sub > 0:
                 str_lit.session_state["_kw_only_t0"] = time.time()
-                str_lit.session_state["_kw_rescan_until"] = time.time() + _KW_RESCAN_MAX
+                # Hardcoded 180.0 instead of _KW_RESCAN_MAX to prevent NameError
+                str_lit.session_state["_kw_rescan_until"] = time.time() + 180.0
                 str_lit.success(f"{_kw_sub} account(s) submitted to the keyword scan queue.")
                 if _kw_ref:
                     str_lit.warning(f"{_kw_ref} account(s) were refused by the queue.")
