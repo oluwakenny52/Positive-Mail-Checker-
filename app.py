@@ -14899,7 +14899,9 @@ def _kw_valid_save():
 # @@ENDSUB 087.P1B
 
 # @@SUB 087.P2 ACCOUNTS_INPUT_AND_KEYWORD_HITS
-# Core tables
+# ==========================================================================
+# KEYWORD SCANNER & INPUT UI
+# ==========================================================================
 PREFILTER_LABELS = [
     "Ready to Check", "Resume Unfinished", "Disposables", "Typos",
     "Skip previously valid", "App-Skipped", "Custom Filtered",
@@ -14953,7 +14955,7 @@ _NUM_RE = re.compile(r"^\d{1,4}[.)]\s+")
 _MAILTO_RE = re.compile(r"^mailto:\s*", re.IGNORECASE)
 
 def _normalise_combo_line(line):
-    """One pasted line -> `email:password`. Never raises, never adds anything."""
+    """One pasted line -> `email:password`. Handles ULP formats."""
     s = str(line or "").replace("\u00a0", " ").strip().lstrip("\ufeff").strip()
     s = _BULLET_RE.sub("", s)
     s = _NUM_RE.sub("", s)
@@ -14962,16 +14964,11 @@ def _normalise_combo_line(line):
     if "|" in s:
         s = s.split("|", 1)[0].strip()
     
-    # ULP Extractors
     if "@" in s:
-        # 1. Extract the last email-like string followed by a colon
-        # This catches: https://url.com:example@domain.com:password
         m = re.search(r'([a-zA-Z0-9._%+\-]+@[a-zA-Z0-9.\-]+\.[a-zA-Z]{2,}):(.*)$', s)
         if m:
             return f"{m.group(1)}:{m.group(2)}".rstrip(",;").strip()
-    
-    # 2. Fallback: split by colon and take the last two parts as user:pass
-    # This catches: https://url.com/:user:pass or tg://@bot:admin
+            
     parts = s.split(':')
     if len(parts) >= 2:
         user = parts[-2].strip('@')
@@ -15196,7 +15193,6 @@ if raw_text:
     for _pc, (_pl, _pv) in zip(metric_grid(_pf_metrics, per_row=3), _pf_metrics):
         _pc.metric(_pl, _pv)
 
-# Keyword scan constants
 KW_SCOPES = ("Inbox", "All Folders")
 KW_SCOPE_INBOX = KW_SCOPES[0]
 KW_SCOPE_ALL = KW_SCOPES[1]
@@ -15916,6 +15912,11 @@ if _kw_stamp_now and _kw_stamp_now != str(
         str_lit.session_state["kw_trace_full"] = []
         _kw_trace_full_save([], force=True)
 
+try:
+    _kw_saved_cfg = _load_settings_file()
+except Exception:
+    _kw_saved_cfg = {}
+
 for _k, _v in (("bb_kw_run_on", False), ("bb_kw_run_words", ""),
                ("bb_kw_run_folder", KW_SCOPE_INBOX),
                ("bb_kw_run_fields", list(KW_FIELD_LABELS)),
@@ -15923,6 +15924,13 @@ for _k, _v in (("bb_kw_run_on", False), ("bb_kw_run_words", ""),
                ("bb_kw_run_limit", 100)):
     if _k not in str_lit.session_state:
         str_lit.session_state[_k] = list(_v) if isinstance(_v, list) else _v
+        if _k in _kw_saved_cfg:
+            try:
+                _coerced = _settings_coerce(_k, _kw_saved_cfg[_k])
+                if _coerced is not _MISSING:
+                    str_lit.session_state[_k] = _coerced
+            except Exception:
+                pass
 
 _kw_pstate = _kw_panel_state_load()
 if "bb_kw_skip_words" not in str_lit.session_state:
@@ -16583,7 +16591,6 @@ def _kw_scan_pure(combo, cfg, out):
     except Exception:
         _kw_root = _kw_dom
     
-    # 1) proven endpoint from the checker (if any)
     try:
         _pe0 = None
         if isinstance(proven, dict):
@@ -16600,7 +16607,6 @@ def _kw_scan_pure(combo, cfg, out):
     except Exception:
         conf = {}
     
-    # 2) published ISP endpoints (no DNS)
     if not (conf.get("imap") or conf.get("pop") or conf.get("pop3")):
         try:
             _isp_tbl = globals().get("KW_ISP_HOSTS") or {}
@@ -16619,7 +16625,6 @@ def _kw_scan_pure(combo, cfg, out):
         except Exception:
             pass
             
-    # 3) full discovery only if still empty
     if not (conf.get("imap") or conf.get("pop") or conf.get("pop3")):
         trace("INFO", "hosts", "resolving mail hosts for %s ..." % email)
         try:
@@ -16863,6 +16868,7 @@ def _kw_scan_worker(combo, cfg, entry, scope, task_cfg):
             _st["inflight"] = max(0, int(_st.get("inflight", 0)) - 1)
 
 def _kw_scan_cfg():
+    """The job config for one scan, built ON THE SCRIPT THREAD."""
     scan = _kw_scan_window()
     _fields_raw = str_lit.session_state.get("bb_kw_run_fields") or list(KW_FIELD_LABELS)
     _fields = []
@@ -16874,8 +16880,9 @@ def _kw_scan_cfg():
             _fields.append(_s.lower())
         elif _s.lower() in ("subject", "from", "to", "body"):
             _fields.append(_s.lower())
-    if _fields and "body" not in _fields:
-        _fields.append("body")
+            
+    # REMOVED: The hardcoded force-append of "body"
+            
     if not _fields:
         _fields = ["subject", "from", "to", "body"]
     return {
@@ -17119,7 +17126,6 @@ def kw_drain(wait=0.0):
     return moved
 
 # @@SUB 087.6 KW_VALID_ONLY_TAIL
-# v13.86 FIX KW-VALID-4: THE VALID-ONLY PICKER, AT THE TAIL.
 if _kw_valid_on:
     if str_lit.button("🛑 Force Reset Stuck Queue", key="bb_kw_force_reset", help="Use this if the UI freezes at 'X still scanning' and you need to clear the queue."):
         with _kw_lock:
@@ -17248,7 +17254,6 @@ if _kw_valid_on:
                 str_lit.success(f"{_kw_sub} account(s) submitted to the keyword scan queue.")
                 if _kw_ref:
                     str_lit.warning(f"{_kw_ref} account(s) were refused by the queue.")
-                # REMOVED str_lit.rerun() HERE so the script finishes and defines get_servers
             else:
                 str_lit.error("Could not submit any accounts to the queue. The pool might be full.")
 
