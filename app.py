@@ -25607,23 +25607,14 @@ if start_engine_btn:
 # @@END 105 RUN_TRIGGER_UI
 
 # @@BLOCK 106 RUN_LOOP deps=009,014,083,105
-        # v13.86 FIX KW-PANEL-9: the copy under the controls is blanked now the tab
-        # exists - the module-level first paint already drew the whole panel there,
-        # so without this the panel would sit on the page twice during a run.
-        # KW-SLOT-1: _kw_trace_slot goes with it, or the log appears under the
-        # controls AND in the tab, and the under-controls copy is the frozen one.
-        # v13.86 FIX KW-PANEL-8/Q: the head, trace and rescan slots were created in
-        # the tab above, so the old `_kw_panel["trace"] = str_lit.empty()` here made
-        # a SECOND trace element and orphaned the tab's - the trace then painted
-        # into an element nobody was looking at.
+        # Blank the live UI slots before the tab paints so we don't render twice.
         try:
             _kw_live.empty()
             _kw_live_rescan.empty()
             _kw_trace_slot.empty()
         except Exception:
             pass
-        # First paint inside the tab, so it is populated before the first account
-        # is dispatched rather than after it.
+
         render_kw_panel()
 
         detected_stop_reason = "Interrupted / Stopped before completion"
@@ -25634,24 +25625,10 @@ if start_engine_btn:
         _last_bucket_ts = 0.0
         _last_heavy_ck_ts = 0.0
         _journal_scope = _gate_scope()
-        # v13.86 FIX KW-COVERAGE-1: HOW MANY ACCOUNTS THIS RUN MEANT TO SCAN. The
-        # submit below is fire-and-forget - kw_scan_submit() is called and its
-        # answer thrown away - so a refused submit left no trace anywhere: not in
-        # the hits, not in "scanned clean", not in the unscanned list, because
-        # _kw_note_outcome() only ever runs for a scan that STARTED. This counter
-        # is the denominator; the coverage line in the finally below is what makes
-        # the shortfall visible. It is a plain local and touches nothing.
         _kw_queued_n = 0
-        # FIX FUT-1: imported HERE, by name, rather than testing the builtin. On
-        # 3.11+ concurrent.futures.TimeoutError IS TimeoutError, but on 3.10 and
-        # below it is a separate class that the builtin test would miss - and the
-        # miss is silent, it just takes the old path again.
+        
         from concurrent.futures import TimeoutError as _FutTimeout
-        # v13.86 FIX EXEC-1: bound BEFORE the try. The pool is built inside it, and
-        # the inner finally shuts it down - so anything that raised between the
-        # outer try and the constructor (a bad CFG key, live_journal_open, the
-        # metric grid) left `executor` unbound and the finally died with
-        # UnboundLocalError instead of reporting the real fault.
+        
         executor = None
         try:
             _us_run = _user_state()
@@ -25681,31 +25658,10 @@ if start_engine_btn:
             with report_metrics_placeholder.container():
                 _metric_phs = [c.empty() for c in metric_grid(_metric_labels, per_row=3)]
 
-            # v13.86 FIX RUNBOX-1: _run_pool_box IS NEVER ASSIGNED ANYWHERE ELSE.
-            # It is read in block 105 (`_box = _run_pool_box`) and extended here,
-            # so the extend raised NameError before the executor was even built -
-            # the run died on the first submit. It is a plain list, seeded above
-            # the extend, and check_task's `_box or active_proxy_pool` fallback
-            # stays as the second line of defence.
             _run_pool_box = []
             _run_pool_box.extend(active_proxy_pool)
             executor = ThreadPoolExecutor(max_workers=current_workers)
             try:
-                # v13.86 FIX RUNBOX-2: the box is passed EXPLICITLY. check_task used
-                # to resolve _run_pool_box as a global at call time, which only
-                # holds while nothing rebinds that name - and the run path does
-                # rebind it on every start.
-                #
-                # v13.86 FIX GATE-SUBMIT-1: AND THE SUBMIT CALL IS ONE LINE AGAIN.
-                # verify_v1337.py's worker contract pins the literal
-                # `executor.submit(check_task, line)`, and v13.86 wrapped the call
-                # over three lines to carry `_box`, so the gate went red on code
-                # that was otherwise right. The box is bound to the job HERE
-                # instead - as a default argument on a run-scoped wrapper - so the
-                # call is literal, the box still travels explicitly, and no worker
-                # reads the global. The wrapper is re-made on every start, so it
-                # can never chain onto an older one, and check_task is not called
-                # again anywhere after this point.
                 _check_task_impl = check_task
 
                 def check_task(line, _box=_run_pool_box):
@@ -25726,9 +25682,7 @@ if start_engine_btn:
                             CFG["MAX_ROTATIONS"] = 0
                         except Exception:
                             pass
-                    # FIX FUT-1: res is bound BEFORE the try so the handler below
-                    # can tell "the future never answered" from "the body threw
-                    # after a result".
+
                     res = None
                     try:
                         res = future.result(
@@ -25805,13 +25759,7 @@ if start_engine_btn:
                                 str_lit.session_state.log_lines.append(
                                     f"[{st_val.upper()}] {res.get('email', '')} -> "
                                     f"{res.get('detail', '')}")
-                                # FIX RING-1: log_lines is a deque WITH
-                                # maxlen=log_cap, so the append above has already
-                                # dropped the oldest line and `len(...) > log_cap`
-                                # was never true - the trim fired on nothing and
-                                # the AttributeError arm could never run. It is
-                                # kept only for a plain list, which is what
-                                # session_state holds before block 105 replaces it.
+                                
                                 if not isinstance(str_lit.session_state.log_lines, deque):
                                     try:
                                         str_lit.session_state.log_lines.pop(0)
@@ -25830,9 +25778,7 @@ if start_engine_btn:
                                         f"Result: {res.get('detail', '')}\n"
                                         f"Steps Executed:\n  ↳ {trace_text}",
                                 })
-                                # FIX RING-1: the same dead guard, the same
-                                # treatment - this ring is a deque with
-                                # maxlen=REPORT_ENTRIES_MAX too.
+                                
                                 if not isinstance(str_lit.session_state.report_entries,
                                                   deque):
                                     try:
@@ -25840,9 +25786,7 @@ if start_engine_btn:
                                             :-REPORT_ENTRIES_MAX]
                                     except Exception:
                                         pass
-                                # v13.89: the row just appended is the one the scan
-                                # writes its trace into. Held by reference, so it is
-                                # right even after other accounts finish.
+                                
                                 if _kw_scan_line:
                                     try:
                                         _kw_entry = str_lit.session_state.report_entries[-1]
@@ -25878,22 +25822,6 @@ if start_engine_btn:
                                         bucket_snapshot[_bk] = (
                                             len(_bv), list(_bv)[-BUCKET_SNAPSHOT_TAIL:])
 
-                            # v13.89 FIX KW-11: SUBMIT, do not call. The scan used
-                            # to run right here on this thread, so the loop stood
-                            # still for the whole scan and every VALID account
-                            # serialised the run. The pool does the work now and
-                            # kw_drain() below moves the results in.
-                            #
-                            # v13.86 FIX KW-PROVEN-1: AND THE ENDPOINT THAT JUST WON
-                            # IS RECORDED FIRST. The scan used to re-derive the hosts
-                            # and start at the top of the ladder, paying for the whole
-                            # verification again - up to 96s of dead timeouts on the
-                            # providers that refuse 993. _kw_note_proven() stores
-                            # host:port:transport from the verdict detail (block 105)
-                            # and the opener tries exactly that, once, first.
-                            # v13.86 FIX KW-PROVEN-3: record the winning host on
-                            # EVERY VALID/APP verdict, not only when a keyword
-                            # scan is also queued. Valid-only scan needs this.
                             try:
                                 _entry_combo = ""
                                 if isinstance(_kw_entry, dict):
@@ -25930,8 +25858,6 @@ if start_engine_btn:
                                 except Exception as _kwe:
                                     _kw_trace("ERR", "submit", str(_kwe)[:200])
 
-                            # Drain finished scans every account, so hits land
-                            # within a tick of completing instead of in one burst.
                             try:
                                 kw_drain()
                             except Exception:
@@ -25974,19 +25900,6 @@ if start_engine_btn:
                                     log_probe_event(f"live repaint skipped: {_ui_err}")
 
                     except Exception as ex:
-                        # FIX FUT-1: A TIMED-OUT FUTURE WAS BOOKED AS A CHECKED
-                        # ACCOUNT. future.result(timeout=...) raises while the
-                        # worker is STILL RUNNING, and the handler below wrote it
-                        # into conn_results as an ordinary [EXCEPTION] - so the
-                        # account was counted as checked although nothing had
-                        # answered for it and its email never entered
-                        # checked_emails_set. checked_count could then reach
-                        # total_accs with a non-empty remaining queue, and the
-                        # finally below took the `checked_count >= total_accs`
-                        # branch: runstate.finish() plus clear_unfinished(), i.e. a
-                        # run reported COMPLETE with accounts still resumable and no
-                        # record left to resume from. The count is rolled back and
-                        # the account stays in the queue now.
                         if res is None and isinstance(ex, _FutTimeout):
                             checked_count -= 1
                             _to_line = future_to_line.get(future, "") or ""
@@ -26023,13 +25936,6 @@ if start_engine_btn:
                             continue
 
                         err_msg = f"[EXCEPTION] {str(ex)}"
-                        # FIX EXROW-1: THE REPORT TABLE AND THE COUNTER DISAGREED.
-                        # This arm appended to conn_results and log_lines and never
-                        # to report_entries, so every exception raised the Conn
-                        # Failed metric while leaving no row in the table - the two
-                        # halves of the same page described different runs, and the
-                        # account that raised was invisible in the report, the ZIP
-                        # and the Full Log page. It gets its own row now.
                         _ex_combo = _combo_only(future_to_line.get(future, "") or "")
                         with session_state_lock:
                             str_lit.session_state.conn_results.append(err_msg)
@@ -26111,8 +26017,6 @@ if start_engine_btn:
                         pass
 
             finally:
-                # v13.86 FIX EXEC-1: guarded, so the shutdown cannot mask the fault
-                # that stopped the loop.
                 if executor is not None:
                     try:
                         executor.shutdown(wait=False)
@@ -26158,31 +26062,6 @@ if start_engine_btn:
                         detected_stop_reason = f"Unexpected Error / Interruption: {be}"
             runstate.note(detected_stop_reason)
         finally:
-            # v13.89: the tail of the scans. Bounded, so a hung host cannot hold
-            # the export for ever, and drained BEFORE the journal closes so the
-            # hits land in the same session the run wrote its results into.
-            # v13.86 FIX KW-COVERAGE-1: 25.0 -> 45.0. kw_drain() applies results
-            # WHILE it waits, so this is 45s of real collection, not a sleep - but
-            # it is still a dent: the queue is three workers against 13-30s scans
-            # and a run ends with it full. Block 105 drains on every later load,
-            # which is what finishes the rest.
-            #
-            # v13.86 FIX KW-COUNT-1: AND THE COUNT IS ALLOWED TO SETTLE BEFORE
-            # ANYTHING REPORTS ON IT. The drain above returns the moment the queue
-            # empties or the 45s are gone; only then is kw_scan_settled raised and
-            # the panel repainted, so the "still scanning" figure is read against
-            # the state the drain actually left instead of the one it found. The
-            # panel then says "queued" for whatever outlived the run, and the
-            # completion line below is written after that repaint - which is what
-            # stops "3 still scanning" and "Check Complete" appearing together.
-            #
-            # v13.86 FIX KW-COUNT-2/D: AND THE LEFT-OVER FIGURE IS TAKEN BEFORE THE
-            # DRAIN. kw_drain(45.0) empties the queue, so anything read after it is
-            # zero and the "still queued when the run ended" note in block 105 was
-            # dead code. queued - hits - clean - unscanned - in-flight is what is
-            # genuinely outstanding right now; it is written back AFTER the settle
-            # so the panel explains itself instead of lying, and the coverage line
-            # below reports the same number rather than a fresh zero.
             _kw_left_snap = 0
             try:
                 _kw_left_snap = max(
@@ -26193,41 +26072,24 @@ if start_engine_btn:
                     - int(kw_pending() or 0))
             except Exception:
                 _kw_left_snap = 0
+
 # @@SUB 106.2 KW_SETTLE_AFTER_DRAIN
             try:
                 kw_drain(wait=45.0)
             except Exception:
                 pass
-            # v13.86 FIX KW-COUNT-2: the counter is cleared HERE, after the drain
-            # has flushed everything it could reach into the buckets - not when
-            # the last worker returned, and not when the loop ended.
-            # v13.86 FIX KW-COUNT-4: and the pre-drain remainder is handed IN,
-            # because kw_scan_settle() used to reference `left_n` without ever
-            # declaring it - the NameError was swallowed and the figure was
-            # never written by the settle at all.
             try:
                 kw_scan_settle(left_n=_kw_left_snap)
             except Exception:
                 pass
-            # D: the pre-drain figure goes back on the session, so block 105's
-            # footer note has something true to explain. Written after the
-            # settle, because kw_scan_settle() zeroes the live count.
             try:
                 str_lit.session_state["kw_scan_left"] = _kw_left_snap
             except Exception:
                 pass
-            # v13.86 FIX KW-EXPORT-8: and the mirror is closed with everything
-            # the run wrote, forced, so a refresh right after the run opens onto
-            # the whole log instead of the 400-line ring.
             try:
                 _kw_trace_full_save(_kw_export_lines(), force=True)
             except Exception:
                 pass
-            # v13.86 FIX KW-PAINT-1: AND THE EXPORT SLOT IS FORCED SHUT HERE. The
-            # drain above was handed a wait, so it painted the panel and the export
-            # once on its way out - but a run that ended inside a throttle window
-            # would otherwise leave the export showing a count from before the last
-            # burst. One forced render costs one frame and the run is over.
             try:
                 str_lit.session_state["_kw_export_ts"] = 0.0
                 _render_kw_export_slot()
@@ -26238,13 +26100,7 @@ if start_engine_btn:
                 render_kw_panel()
             except Exception:
                 pass
-            # v13.86 FIX KW-COVERAGE-1: THE SHORTFALL AS A NUMBER. Queued is what
-            # this run meant to scan; done is hits; clean is every finished
-            # non-hit (_kw_note_outcome increments kw_cleared_n on those);
-            # unscanned is what it tried and could not open. The remainder plus the
-            # live in-flight count is what is left - and it is the figure captured
-            # before the drain, not one read after it. Read defensively, so a
-            # session that never ran a scan cannot raise here.
+            
             _kw_done_n = 0
             _kw_clean_n = 0
             _kw_unsc_n = 0
@@ -26330,9 +26186,6 @@ if start_engine_btn:
             dns_snapshot = list(str_lit.session_state.dns_results)
             skip_snapshot = list(str_lit.session_state.skip_results)
             unknown_snapshot = list(str_lit.session_state.unknown_results)
-            # v13.86 FIX CSV-FULL-1: full traced rows for the archive CSV.
-            # The on-screen table stays capped at _DF_TAIL / _DF_TAIL_LIVE;
-            # the file must carry every report_entries row.
             report_snapshot = list(str_lit.session_state.report_entries)
 
         invalidate_valid_caches()
@@ -26349,17 +26202,12 @@ if start_engine_btn:
 
 # @@BLOCK 107 RUN_EXPORT deps=078,106
         try:
-            # FIX SPEED-11: the bar hit 100% and then the page sat still while this
-            # block wrote twelve files. Say so instead of freezing silently.
             try:
                 progress_bar.progress(1.0, text="Writing result files and bundle...")
                 status_text.text("Progress: complete - writing result files.")
             except Exception:
                 pass
 
-            # FIX SURVIVE-1 (v13.67): the journal already wrote these exact files
-            # during the run, so the export must land on the SAME stamp. A fresh
-            # stamp here would leave the live files orphaned and this export empty.
             live_journal_close(_journal_scope)
             stamp = _run_stamp
             valid_path = os.path.join(CFG["RESULTS_DIR"], f"valid_{stamp}.txt")
@@ -26374,22 +26222,13 @@ if start_engine_btn:
             dns_path = os.path.join(CFG["RESULTS_DIR"], f"dns_failed_{stamp}.txt")
             skip_path = os.path.join(CFG["RESULTS_DIR"], f"skipped_{stamp}.txt")
             unknown_path = os.path.join(CFG["RESULTS_DIR"], f"unclassified_{stamp}.txt")
-            # v13.79 WAVE 6: keyword hits belong to the same archive. They are not
-            # produced by this run, so they are read here rather than snapshotted
-            # by block 106 - and they are only written when there are any.
             kw_hits_path = os.path.join(CFG["RESULTS_DIR"], f"kw_hits_{stamp}.txt")
-            # v13.86 FIX KW-SCAN-TAIL-1: THE LAST DRAIN BEFORE THE SNAPSHOT. The
-            # scan pool outlives the run, so between block 106's tail and here more
-            # results will have finished and be sitting unapplied in _kw_done. This
-            # collects them before the files are written, so the export carries
-            # them. It applies while it waits, so the 20s is work, not a sleep.
+            
             try:
                 kw_drain(wait=20.0)
             except Exception:
                 pass
-            # And whatever is STILL running is named in the keyword file, so the
-            # archive can never look complete when the queue is not. A later page
-            # load drains the rest into the panel.
+            
             _kw_pend_n = 0
             try:
                 _kw_pend_n = int(kw_pending() or 0)
@@ -26411,12 +26250,7 @@ if start_engine_btn:
                    f"Ended: {str_lit.session_state.end_timestamp} | "
                    f"Duration: {str_lit.session_state.total_duration} | "
                    f"Protocols: {'+'.join(active_protocols())} | Build: {BUILD_TAG}\n")
-            # v13.86 FIX ATOMIC-3: THIRTEEN TRUNCATING WRITES. Each file is
-            # opened "w" and filled in two calls, so an ENOSPC or a teardown
-            # between them left a header-only or half-written result file where
-            # the journal had already put the whole bucket - and _rehydrate then
-            # restored the truncation. They go through _atomic_write_text, the
-            # same .tmp + os.replace the pool writes use.
+            
             with file_write_lock:
                 for path, snap in ((valid_path, valid_snapshot), (wrong_path, wrong_snapshot),
                                    (need_path, need_snapshot),
@@ -26429,31 +26263,17 @@ if start_engine_btn:
                     _atomic_write_text(
                         path,
                         hdr + "\n".join(str(i) for i in snap) + ("\n" if snap else ""))
-                # The keyword file is written on its own so the still-running note
-                # sits under the header, where a reader meets it first.
                 _atomic_write_text(
                     kw_hits_path,
                     hdr + _kw_pend_note
                     + "\n".join(str(i) for i in kw_hits_snapshot)
                     + ("\n" if kw_hits_snapshot else ""))
 
-            # v13.51: _write_clean_valid returns (stored_total, this_run_count), so
-            # the UI shows THIS run's valid count instead of the lifetime total.
             temp_stored, temp_run_count = _write_clean_valid(hdr, valid_snapshot)
 
-            # v13.48: the bundle used to be written to the working directory as a
-            # bare mail_results_<stamp>.zip, so two users finishing in the same
-            # second overwrote each other's file. Prefix it with the session's own
-            # user prefix - the same prefix every other per-user file carries.
-            # FIX SPEED-6: it was then read straight back into memory, so the whole
-            # archive was serialised to disk and parsed again before the page could
-            # finish. It is built in memory now and never touches the disk.
             zip_output_name = f"{_cache_owner() or 'anon'}_mail_results_{stamp}.zip"
             import io as _io
             _zbuf = _io.BytesIO()
-            # v13.80 WAVE 8: armed before the build, satisfied by real bytes. A
-            # ZIP that fails to build is the one artefact failure that leaves the
-            # screen looking finished while nothing is downloadable.
             _s9 = None
             try:
                 import sentinel as _s9
@@ -26464,8 +26284,6 @@ if start_engine_btn:
             except Exception:
                 _s9 = None
             with zipfile.ZipFile(_zbuf, "w", zipfile.ZIP_DEFLATED) as z:
-                # v13.51: written from the in-memory snapshot, not re-read from the
-                # growing on-disk merge file.
                 z.writestr("valid_email_password.txt",
                            hdr + "\n".join(str(i) for i in valid_snapshot)
                            + ("\n" if valid_snapshot else ""))
@@ -26483,20 +26301,10 @@ if start_engine_btn:
                         (os.path.basename(unknown_path), unknown_snapshot)):
                     z.writestr(_arc, hdr + "\n".join(str(i) for i in _snap)
                                + ("\n" if _snap else ""))
-                # v13.79 WAVE 6: the keyword hits, plus every body file the reader
-                # already wrote to disk under keyword_bodies/. Read from disk, so
-                # the archive carries the full message, not the trimmed view.
-                # v13.86 FIX KW-SCAN-TAIL-1: the still-running note goes in here
-                # too, so the archive cannot read as a complete scan either.
                 if kw_hits_snapshot:
                     z.writestr("keyword_hits.txt",
                                hdr + _kw_pend_note
                                + "\n".join(str(i) for i in kw_hits_snapshot) + "\n")
-                    # v13.87: CAPPED TO THE NEWEST DIRECTORIES. The body folders
-                    # are named by the READER's stamp, not this run's, so every
-                    # export used to sweep every folder ever written - a run
-                    # months later still packed month-old bodies and the archive
-                    # grew without limit.
                     _kw_dirs = sorted(
                         _d for _d in os.listdir(CFG["RESULTS_DIR"])
                         if _d.startswith("kw_hits_")
@@ -26513,9 +26321,6 @@ if start_engine_btn:
                         log_probe_event(
                             f"keyword bodies: newest 3 of {len(_kw_dirs)} folder(s) "
                             f"added to the ZIP")
-                            # v13.86 FIX CSV-FULL-1: full results CSV inside the ZIP.
-                # Screen tables use _DF_TAIL_LIVE (250) / _DF_TAIL (500) only
-                # for display. This file is uncapped.
                 try:
                     _rep = list(report_snapshot) if report_snapshot else []
                 except Exception:
@@ -26547,8 +26352,6 @@ if start_engine_btn:
                 except Exception:
                     pass
 
-            # v13.51: tell the screen the write finished, because block 108's
-            # render is what the page sits on for the next while.
             try:
                 status_text.text(f"Progress: complete - {temp_run_count} result(s) written. "
                                  f"Building the summary...")
@@ -26564,59 +26367,6 @@ if start_engine_btn:
 # @@END 107 RUN_EXPORT
 
 # @@BLOCK 108 RESULTS_SUMMARY deps=007,014,019,035,036,037,087,105,106
-# v13.51: THE 98-SECOND FREEZE.  Measured from the logs: the loop ends, the
-# page reports the run OK 98 seconds later. Block 107 writes twelve small files
-# and a twelve-entry in-memory zip in one or two seconds - the rest was THIS
-# block, which built up to 480 separate st.code widgets (12 expanders x 40
-# lines), a 2000-row dataframe and a full log re-render on every rerun, and
-# called load_persistent_valid_results() inside its own `if` condition after
-# invalidate_valid_caches() had just zeroed the cache.
-#
-# v13.52: the remaining cost was the report dataframe - up to 2000 rows, each
-# carrying a multi-line trace string, handed to st.dataframe() in one call. That
-# is a DOM payload measured in megabytes. The copy is now capped where it is
-# TAKEN, so the dataframe call itself is unchanged, and the CSV / ZIP still
-# carry every row. The block also WRITES to status_text, because until now
-# nothing here touched it: the screen sat on block 107's "writing result files"
-# line for the entire render, which is exactly what was reported as a hang.
-#
-# v13.73: THE BELL NOW HEARS ABOUT RUNS. notify.add() was only ever called for
-# RAM / disk / payload and for a batch boundary, so a clean completed run wrote
-# nothing and the bell stayed silent for its whole life. One notification per
-# run now, keyed on the run's own start stamp so a reload cannot repeat it.
-#
-# v13.74: THE TWO WARNINGS STOLE EVERY PRESS. This block is module level and
-# runs on EVERY load, after the sidebar, and both warnings below were bare
-# str_lit.warning() calls - so on any load with a finished run behind it they
-# closed the open press as WARN before its own flash could render. That is the
-# "inherits the summary warning" symptom. They now degrade to a caption while a
-# press is unanswered, the same _steal shape block 080 already uses.
-#
-# v13.75 FIX COMBO-1 / CAP-1 / INFO-1:
-#   * the buckets were drawn with st.code, which is white-space:pre with
-#     horizontal overflow - the line scrolled sideways inside the box and the
-#     email:password sat off the left of the visible area. They go through
-#     _bucket_combo_html() (block 105) now: combo bold on its own line, detail
-#     dimmed under it, both wrapping, inside one vertical scroller.
-#   * _DF_TAIL was a magic 1000 while the ring it reads is REPORT_ENTRIES_MAX,
-#     so a finished run hid two thirds of its own report table for no stated
-#     reason. It is derived from the ring now.
-#   * the skipped-accounts line was the last bare str_lit.info here. It is not a
-#     message widget (st.info never closes an entry) but it still painted a
-#     full-width box over whatever the load had to say, so it is guarded too.
-#
-# v13.79 WAVE 6: keyword hits are a bucket like the rest here. They are counted,
-# listed and downloadable, and the note under them says where the bodies are -
-# because a hit without its body is only half the answer.
-#
-# v13.86 FIX TABLE-CAP: v13.75 DERIVED THIS FROM THE WHOLE RING AND THE RING IS
-# NOW 3000. That was right when a row was a line; every row here also carries a
-# multi-line Under-The-Hood trace, so a finished run copied megabytes of strings
-# and handed a 3000-row frame to Arrow on EVERY load - on a phone, with the
-# page's own "building the results summary" line frozen above it. The live table
-# already caps at _DF_TAIL_LIVE (250). The summary shows the newest 500: the
-# caption says so, and the ZIP, the .txt exports and the Full Log page still
-# carry every row, so nothing is lost.
 _DF_TAIL = min(REPORT_ENTRIES_MAX, 500)
 
 try:
@@ -26626,15 +26376,7 @@ except Exception:
 
 _persisted_valid = load_persistent_valid_results()
 
-# v13.71: the batch banner state. Read once, at the top, so every branch below
-# agrees about it.
 _batch_hit = list(str_lit.session_state.get("_batch_hit") or [])
-# THE COUNT IS NOT total_accs. This block is MODULE level - it runs on every
-# page load - and total_accs is only bound inside the start branch, so a refresh
-# after a batch raised NameError on the first f-string and took the whole
-# summary down with it. The run record already holds this batch's own checked
-# count (the final checkpoint writes checked == total before the finally), so it
-# is read from there and nothing has to be carried across the rerun.
 _batch_done = 0
 if _batch_hit:
     try:
@@ -26642,7 +26384,6 @@ if _batch_hit:
     except Exception:
         _batch_done = 0
 
-# v13.74: the steal guard. Local, so it cannot depend on block 080's ordering.
 _p108 = str_lit.session_state.get("_audit_pending") or {}
 _steal108 = bool(_p108) and not _p108.get("outcome")
 
@@ -26669,12 +26410,7 @@ if str_lit.session_state.engine_has_run or _persisted_valid:
         dns_len_val = len(str_lit.session_state.get("pre_dns_failed", []))
         skip_len_val = len(str_lit.session_state.skip_results)
         unknown_len_val = len(str_lit.session_state.unknown_results)
-        # v13.79 WAVE 6
         kw_hits_len_val = len(str_lit.session_state.get("kw_hits_results", []))
-        # v13.72: valid_res_copy stood here - a full copy of the valid bucket on
-        # every single page load, and nothing read it. summary_buckets re-lists
-        # valid_results itself two lines below and the metric row uses
-        # clean_count_val, so the copy only cost memory.
         log_lines_copy = list(str_lit.session_state.log_lines)
         _report_total = len(str_lit.session_state.report_entries)
         report_entries_copy = list(str_lit.session_state.report_entries)[-_DF_TAIL:]
@@ -26684,8 +26420,6 @@ if str_lit.session_state.engine_has_run or _persisted_valid:
         end_ts_copy = str_lit.session_state.end_timestamp
         duration_copy = str_lit.session_state.total_duration
         _completion_copy = str_lit.session_state.run_completion_status
-        # v13.75: (tag, items), so the renderer can colour each bucket without a
-        # second parallel title->tag table to keep in step.
         summary_buckets = {
             "✅ Valid Accounts Found": ("VALID", list(str_lit.session_state.valid_results)),
             "❌ Wrong Password Found": ("WRONG_PASSWORD",
@@ -26716,14 +26450,6 @@ if str_lit.session_state.engine_has_run or _persisted_valid:
                     + ("  ·  SMTP/ManageSieve were CONFIRM-ONLY"
                        if any(p in ("SMTP", "ManageSieve") for p in active_protocols()) else ""))
 
-    # v13.86 FIX COUNT-1: ONE derivation, used by BOTH the notification and the
-    # warning. The two figures used to come from two files - `checked` from the
-    # watchdog record, the remainder from the live queue - and the writers do not
-    # tick together, so the 17:18 run printed "12/16" beside "7 still to check"
-    # on a 16-account run. The queue is the authority because it is what Resume
-    # will actually re-run, so the checked figure is DERIVED from it and the pair
-    # closes by construction. The record's own count survives only as the
-    # fallback for a record that never carried a total.
     _rec = runstate.load() or {}
     _left = list(runstate.remaining() or [])
     _left_n = len(_left)
@@ -26737,10 +26463,6 @@ if str_lit.session_state.engine_has_run or _persisted_valid:
         _checked_rec = 0
     _checked = max(0, _total - _left_n) if _total else _checked_rec
 
-    # v13.73: ONE notification per run. The key carries the run's own start
-    # stamp, so every reload of this page is the same key and the 24h window
-    # swallows the repeats - but the NEXT run is a new stamp and notifies again.
-    # A batch boundary keeps its own message in the banner below.
     if start_ts_copy and not _batch_hit:
         try:
             if _completion_copy == "Successful":
@@ -26761,15 +26483,6 @@ if str_lit.session_state.engine_has_run or _persisted_valid:
         except Exception:
             pass
 
-    # ---- v13.71 BATCH BANNER -------------------------------------------------
-    # The whole point of the feature: it stops, it says so, it keeps the rest and
-    # it offers the way on. The held queue lives in session_state and in
-    # unfinished_live.json, so a refresh here is recoverable through Resume too.
-    #
-    # v13.74: both buttons get _report_press(). They set state and rerun with no
-    # message at all, so the press could only ever close as NO RESULT - and on the
-    # load after the click _batch_hit is empty, so this whole banner (and the
-    # button the press belonged to) is gone before anything could report.
     if _batch_hit:
         str_lit.info(
             f"🔢 **Batch complete.** {_batch_done or '?'} account(s) checked in this "
@@ -26802,13 +26515,6 @@ if str_lit.session_state.engine_has_run or _persisted_valid:
 
     if (str_lit.session_state.run_completion_status == "Unfinished"
             and not _batch_hit):
-        # FIX RS-4: the reason came from list_unfinished_runs(), so the TypeError
-        # in block 083 degraded this to a bare warning with no cause and no
-        # progress. It reads the watchdog record and remaining() directly now.
-        #
-        # v13.86 FIX COUNT-1: the derivation itself lives ABOVE, beside the
-        # notification that needs the same two numbers - one source for both, so a
-        # stop can no longer be announced with one pair and reported with another.
         if _rec or _left_n:
             str_lit.warning(
                 f"⚠ **Engine Stopped Unfinished:** Reason: "
@@ -26836,10 +26542,7 @@ if str_lit.session_state.engine_has_run or _persisted_valid:
         ("📮 SMTP Failed", smtp_len_val),
         ("⏭ Skipped", skip_len_val),
         ("❓ Unclassified", unknown_len_val),
-        # v13.79 WAVE 6: printed and counted, like every other bucket row.
         ("🔎 Keyword Hits", kw_hits_len_val),
-        # v13.67: smtp/dns were missing from this sum while both rows are printed
-        # above it, so the total never matched the table.
         ("📚 Accounts In Buckets",
          clean_count_val + wrong_len_val + need_len_val + login_drop_len_val
          + conn_len_val + proxy_len_val + rbl_len_val + retry_len_val + skip_len_val
@@ -26848,8 +26551,6 @@ if str_lit.session_state.engine_has_run or _persisted_valid:
     for _sc, (_sl, _sv) in zip(metric_grid(_s_pairs, per_row=3), _s_pairs):
         _sc.metric(_sl, _sv)
 
-    # FIX UI-8 (v13.74): the two per-bucket warnings are the ones that closed
-    # every press. Guarded on _steal108 - a caption while a press is unanswered.
     if login_drop_len_val:
         (str_lit.caption if _steal108 else str_lit.warning)(
             f"🚪 **{login_drop_len_val} account(s) hit a LOGIN DROP** - the mail server "
@@ -26862,7 +26563,6 @@ if str_lit.session_state.engine_has_run or _persisted_valid:
             f"🩹 **{proxy_len_val} account(s) never reached a mailbox** - every attempt died "
             f"with 407 Proxy Authentication Required. Those passwords are still UNTESTED.")
     if skip_len_val:
-        # v13.75 FIX INFO-1: guarded like the two warnings above.
         (str_lit.caption if _steal108 else str_lit.info)(
             f"⏭ **{skip_len_val} account(s) were skipped** (bad format / disposable / "
             f"fast-mode cooldown). They were counted as checked; they are listed in the "
@@ -26879,9 +26579,6 @@ if str_lit.session_state.engine_has_run or _persisted_valid:
             "no candidate left to dial) before being accepted. Turn the sidebar guard OFF "
             "only if you need raw speed.")
 
-    # FIX SPEED-12 / v13.51: one widget per bucket instead of one per LINE. Up to
-    # 480 code widgets became 12. v13.75: the inline view is HTML now, not st.code,
-    # so a long line wraps instead of scrolling the combo out of sight.
     _seed_widget("bb_sum_full", dflt=False)
     _show_full = str_lit.toggle(
         "Show full bucket contents inline (slower on a phone)",
@@ -26915,8 +26612,6 @@ if str_lit.session_state.engine_has_run or _persisted_valid:
                 str_lit.caption(f"{len(items)} line(s) - download above, or turn on "
                                 f"'Show full bucket contents inline'.")
 
-    # v13.86 FIX TAB-DUP-1: tabs MUST sit AFTER the bucket for-loop.
-    # Inside the loop they painted once per expander (duplicate tab rows).
     exec_tab1_p, exec_tab2_p = str_lit.tabs(["⚡ Live Execution Stream",
                                              "📊 Live Report Log & Analytics"])
     with exec_tab1_p:
@@ -26925,8 +26620,6 @@ if str_lit.session_state.engine_has_run or _persisted_valid:
         else:
             str_lit.info("No logs available from previous run.")
     with exec_tab2_p:
-        # v13.86 FIX CSV-FULL-2: full CSV FIRST, above the capped table.
-        # The dataframe toolbar download only exports on-screen rows.
         try:
             _all_rep = list(str_lit.session_state.report_entries)
         except Exception:
@@ -26972,7 +26665,6 @@ if str_lit.session_state.engine_has_run or _persisted_valid:
         else:
             str_lit.info("No report logs available.")
 
-    # Full CSV next to ZIP — visible without opening the tab.
     try:
         _all_rep2 = list(str_lit.session_state.report_entries)
     except Exception:
@@ -27020,108 +26712,22 @@ if str_lit.session_state.engine_has_run or _persisted_valid:
 section_title("📬", "Mailbox Reader (Interactive Inbox Inspection)",
               "read verified inboxes without leaving the app")
 
-# v13.54: body renderer. Optional - a failed import keeps the escaped text view.
 try:
     import mailview
 except Exception:
     mailview = None
 
-# v13.86: mailsearch is imported in block 087 now, because the RUN path needs it
-# long before this block executes. The binding is kept here as well so the name
-# is defined for anything after this point even if block 087's import failed -
-# a failed import degrades to "the keyword scan stays idle", never to a dead page.
 try:
     import mailsearch
 except Exception:
     mailsearch = None
 
-# ==========================================================================
-# v13.66 - THE READER NOW SURVIVES A REFRESH
-#
-# The chosen account, the message count and the remote-image switch lived in
-# session_state ONLY, so a refresh (or a backgrounded phone tab being reaped)
-# dropped all three and the picker snapped back to the first valid account.
-# They are a per-user file now, exactly like the paste box, the settings and the
-# theme - and the picker is re-mapped by MAILBOX, so a run that rewrote the
-# password on that line still lands on the same inbox instead of resetting.
-#
-# The inbox re-opens itself ONCE after a restore (never on a plain rerun and
-# never on an account switch), so a refresh costs one fetch and not a connection
-# per rerun.
-#
-# v13.67: that re-open is a SWITCH now, persisted with the rest. Off means the
-# account is still remembered and the picker still restores, but the inbox waits
-# for the button - for anyone whose provider counts an IMAP connect against the
-# mailbox, or who does not want a login every time the page is reloaded.
-#
-# The stored account is validated against the CURRENT option list BEFORE the
-# selectbox is created. With key= and no index, a stored value that is not in
-# options is a StreamlitAPIException - which is what a stale account did.
-#
-# v13.75 FIX PAGE-1: THE READER COULD ONLY EVER SHOW THE NEWEST WINDOW.
-# The slider chose how many of the most recent messages appeared, and message 11
-# of an inbox was unreachable at every slider position - the "fetch" was the only
-# navigation that existed, and it always replaced the list with the same newest
-# slice. There is a page cursor now (bb_reader_page), the fetch takes it, and a
-# Newer / Older pair sits above the list with the page and total spelled out.
-# Page 1 is the newest, so the existing Read button keeps its old meaning.
-#
-# v13.76 FIX P0 success_read: the fetch set `fetched_msgs` and then tested
-# `ok_read` afterwards, which is the same value read twice - and the P0 patch
-# set names a tuple binding of `success_read` that never existed, so the gate had
-# nothing to hold on to. The success flag is bound WITH the list now, in one
-# statement, and both are cleared together on a failed read. `ok_read` is still
-# what the API returns; `success_read` is the local the branch tests, so the two
-# can never drift.
-#
-# v13.86 FIX KW-7: THE "Search this mailbox for keywords" EXPANDER IS GONE FROM
-# THIS PAGE. It duplicated the Deep Keyword Search the Mailbox Reader page
-# (pages/3_Mailbox_Reader.py) already ships, complete with folder scope, field
-# choice and its own pagers, and it sat three conditions deep here so it was
-# unusable without a selected account. The one keyword surface on this page is
-# the LIVE one - block 087's controls, the panel under them and the third run tab
-# - which is the only one that can scan as the engine runs. Everything the
-# expander owned (bb_kw_folders / bb_kw_folder / bb_kw_words / bb_kw_hits /
-# bb_kw_note / bb_kw_on) is still popped on an owner change below, so nothing is
-# left behind; they are simply not read any more.
-#
-# v13.89 FIX RD-1: "RE-OPEN AFTER A RELOAD" RE-FETCHED INSTEAD OF RESTORING.
-# bb_reader_msgs is session_state, so after a reload the list was empty, the
-# restore branch saw `not _r_msgs` and did the only thing it could: connected
-# and fetched the whole page again. That is a full IMAP login and up to `max`
-# message fetches for a page the user had already read, and it defeats the
-# point of the switch. The fetched page is written to a per-user file now and
-# read back on a restore, so the switch restores what it says it restores. The
-# cache carries the combo, so a different account never shows the last one's
-# mail.
-#
-# v13.90 FIX RD-2: AND THE CACHE BUILT ITS BASE64 BEFORE CHECKING THE BUDGET.
-# Every message was encoded first and only then tested against the remaining
-# budget, so a 50-message page allocated ~35 MB of base64 strings that were
-# mostly discarded - a real spike on a 1 GB container, on the page whose whole
-# purpose is a large page of mail. The estimated encoded size is compared to the
-# budget FIRST now and the encode is skipped when it will not fit.
-#
-# v13.91 FIX MEM-READ-2 - AND THE LIST ITSELF NEVER SHRANK.
-# bb_reader_msgs held every message of the last page for the life of the session,
-# and switching account REPLACED it only when the next fetch succeeded - so the
-# previous account's 40 MB sat there while a new one was selected, and a reload
-# restored a page that block 098 had already budgeted but this block then loaded
-# WHOLE. Two fixes:
-#   * switching account clears the list immediately, before anything is fetched,
-#     so two accounts' pages are never resident together;
-#   * a restored page honours the same _RAW_PAGE_BUDGET block 098 uses, newest
-#     first, and drops the raw bytes past it exactly the way a live fetch does.
-# The readable text is never dropped either way - only the rendering aid is.
-# ==========================================================================
 _READER_STATE_NAME = "reader_state.json"
 _READER_CACHE_NAME = "reader_cache.json"
 _READER_CACHE_BYTES = 8000000
 _READER_OWNER_KEY = "_reader_owner"
 _READER_DEFAULTS = {"acct": "", "max": 10, "remote": False, "auto": True}
 
-# v13.89: it is a reader artefact, not a rebuildable cache entry, so a "Delete my
-# cache files" sweep should leave it alone.
 try:
     _RES_KEEP_SUFFIX = tuple(_RES_KEEP_SUFFIX) + (_READER_CACHE_NAME,)
 except Exception:
@@ -27143,7 +26749,6 @@ def _reader_cache_path() -> str:
 
 
 def _reader_load() -> dict:
-    """This user's remembered reader state. Never raises."""
     out = dict(_READER_DEFAULTS)
     p = _reader_path()
     if not os.path.exists(p):
@@ -27162,11 +26767,6 @@ def _reader_load() -> dict:
 
 
 def _reader_save(vals) -> dict:
-    """Merge `vals` into this user's reader state and rewrite it atomically.
-
-    Self-contained on purpose: an on_change callback runs BEFORE the script
-    body, so it has no module globals from the previous run to lean on.
-    """
     p = _reader_path()
     cur = _reader_load()
     cur.update(vals or {})
@@ -27182,19 +26782,12 @@ def _reader_save(vals) -> dict:
 
 
 def _reader_cache_save(combo, msgs, total, page):
-    """Persist ONE fetched page so a reload can SHOW it. Never raises.
-
-    `raw` is base64 and is dropped once the budget is gone, so the file cannot
-    grow without limit; the readable body is always kept, and mailview falls
-    back to text when there are no raw bytes.
-    """
     try:
         rows, budget = [], _READER_CACHE_BYTES
         for m in (msgs or []):
             raw = m.get("raw") or b""
             b64 = ""
             if raw:
-                # FIX RD-2: size test BEFORE the encode, not after it.
                 if ((len(raw) * 4) // 3 + 4) <= budget:
                     try:
                         b64 = base64.b64encode(raw).decode()
@@ -27221,12 +26814,6 @@ def _reader_cache_save(combo, msgs, total, page):
 
 
 def _reader_cache_load(combo):
-    """The saved page for `combo` -> (msgs, total, page), or (None, 0, 1).
-
-    FIX MEM-READ-2: the raw bytes are re-read under _RAW_PAGE_BUDGET, newest
-    first, and dropped past it - the same rule a live fetch applies. A restored
-    page therefore costs the same as a fetched one instead of the whole file.
-    """
     p = _reader_cache_path()
     if not os.path.exists(p):
         return None, 0, 1
@@ -27259,7 +26846,6 @@ def _reader_cache_load(combo):
 
 
 def _on_reader_change():
-    """Persist the picker, the count, the image switch and the re-open switch."""
     try:
         _reader_save({"acct": str(str_lit.session_state.get("bb_reader_acct") or ""),
                       "max": int(str_lit.session_state.get("bb_reader_max") or 10),
@@ -27269,7 +26855,6 @@ def _on_reader_change():
         pass
 
 
-# ---- owner gate: a second unlock in this tab must not inherit the last one ----
 _reader_owner = _cache_owner()
 if str_lit.session_state.get(_READER_OWNER_KEY) != _reader_owner:
     for _k in ("bb_reader_acct", "bb_reader_max", "bb_reader_remote", "bb_reader_auto",
@@ -27311,12 +26896,8 @@ else:
             continue
 
     if valid_combo_options:
-        # ---- resolve the picker value BEFORE the widget exists -----------------
-        # The session value wins while it is still offered; the remembered one is
-        # next; then the same mailbox under a re-quoted line; then option 1.
         _cur_acct = str_lit.session_state.get("bb_reader_acct") or ""
         _mem_acct = str(_rdr_state.get("acct") or "")
-        # A refresh is exactly this: nothing in the session, something remembered.
         _restored = (not _cur_acct) and bool(_mem_acct)
         if _cur_acct in valid_combo_options:
             _pick = _cur_acct
@@ -27343,10 +26924,6 @@ else:
         selected_combo = str_lit.selectbox("Select Valid Account to Read:",
                                            options=valid_combo_options, key="bb_reader_acct",
                                            on_change=_on_reader_change)
-        # FIX MEM-READ-2: SWITCHING ACCOUNT DROPS THE PREVIOUS PAGE NOW. It used
-        # to survive until the next fetch succeeded, so the last account's raw
-        # bytes sat in the heap while a different inbox was selected. Cleared
-        # here, before the list is read, so nothing below can see it.
         _sel_email = selected_combo.split(":", 1)[0].strip()
         _held_for = str(str_lit.session_state.get("bb_reader_for") or "")
         if _held_for and _held_for != _sel_email:
@@ -27355,8 +26932,6 @@ else:
                 str_lit.session_state.pop(_k, None)
             str_lit.session_state["bb_reader_msgs"] = []
 
-        # FIX W-3 (v13.67): positional default removed - _seed_widget() has
-        # already written the key, and passing both warned on every load.
         _seed_widget("bb_reader_max", lo=1, hi=50, dflt=10)
         max_msgs = str_lit.slider("Number of Recent Messages to Fetch", 1, 50,
                                   key="bb_reader_max", on_change=_on_reader_change)
@@ -27367,11 +26942,6 @@ else:
             help="Inline cid: images are always shown - they are embedded in the message. "
                  "This switch is only about images hosted on the sender's server.")
 
-        # v13.67: the re-open switch. Off does NOT forget the account - the picker
-        # still restores, the inbox just waits for the button. It is saved with
-        # everything else, so it survives the reload it is about.
-        # v13.89: and ON now restores the SAVED messages instead of fetching them
-        # again. The fetch only happens when nothing was saved for that account.
         allow_auto = str_lit.checkbox(
             "Re-open this inbox automatically after a reload", key="bb_reader_auto",
             on_change=_on_reader_change,
@@ -27381,7 +26951,6 @@ else:
                  "Inbox Messages. Off saves one IMAP login per reload and keeps "
                  "provider connect counters quiet.")
 
-        # v13.56: which mailview is actually deployed. Silent on v13.55+.
         _mv_ver = getattr(mailview, "__version__", "unknown") if mailview else "missing"
         if mailview is not None and _mv_ver != "v13.55":
             str_lit.caption(f"body renderer: mailview.py {_mv_ver} - update it to v13.55 "
@@ -27392,7 +26961,6 @@ else:
         _r_note = str_lit.session_state.get("bb_reader_note") or ""
 
         def _reader_do_fetch(combo, limit, page=1):
-            """Fetch ONE PAGE of one inbox into session state. Never raises."""
             str_lit.session_state["_reader_tried"] = True
             try:
                 acc_email, acc_pass = combo.split(":", 1)
@@ -27404,8 +26972,6 @@ else:
             mailbox_proxy = (sample_alive_proxy(domain=acc_email.split("@")[-1])
                              if use_proxy else None)
 
-            # v13.55: a new fetch replaces the old list outright, so two
-            # accounts cannot bleed into each other.
             str_lit.session_state["bb_reader_msgs"] = []
             str_lit.session_state["bb_reader_for"] = acc_email
             str_lit.session_state["bb_reader_note"] = ""
@@ -27416,10 +26982,6 @@ else:
                 str_lit.session_state["bb_reader_note"] = (
                     "No IMAP host available for this provider domain name.")
                 return
-            # FIX PAGE-1: `info` carries the true total and the CLAMPED page back
-            # out, so the Newer / Older pair knows where it is. read_mailbox_messages
-            # resolves the whole host ladder itself via get_servers() and falls back
-            # to the host passed in, so this is one ladder, not one per host.
             _info = {}
             fetched_msgs = []
             try:
@@ -27432,14 +26994,7 @@ else:
                     if not ok_read:
                         fetched_msgs, success_read = [], False
                 if success_read and fetched_msgs:
-                    # v13.55: THE LIST LIVES IN SESSION STATE. It used to be a
-                    # local inside this button branch, so tapping the View
-                    # radio (or any Move-to dropdown) reran the script, the
-                    # button was False, the branch was skipped and the whole
-                    # message list disappeared - the reader "reset" itself.
                     str_lit.session_state["bb_reader_msgs"] = fetched_msgs
-                    # v13.89: and to disk, so the next reload can show this page
-                    # instead of dialling the mailbox for it again.
                     _reader_cache_save(combo, fetched_msgs,
                                        _info.get("total"), _info.get("page"))
                 else:
@@ -27447,8 +27002,6 @@ else:
             except Exception as _rf_err:
                 str_lit.session_state["bb_reader_msgs"] = []
                 str_lit.session_state["bb_reader_note"] = f"{type(_rf_err).__name__}: {_rf_err}"
-            # Always recorded, success or not, so the nav reflects the CLAMPED
-            # page the server actually answered from.
             str_lit.session_state["bb_reader_total"] = int(_info.get("total") or 0)
             str_lit.session_state["bb_reader_page"] = int(_info.get("page") or page or 1)
 
@@ -27456,9 +27009,6 @@ else:
             if selected_combo:
                 _reader_do_fetch(selected_combo, max_msgs, 1)
         elif _restored and _pick and not _r_msgs and not _r_note:
-            # ONE attempt, only on a restore, and only when the switch is on.
-            # v13.89: the saved page wins. Only an account with nothing saved
-            # falls back to a real fetch, so the switch no longer costs a login.
             if allow_auto:
                 _c_msgs, _c_total, _c_page = _reader_cache_load(_pick)
                 if _c_msgs:
@@ -27479,7 +27029,6 @@ else:
                                 "nothing was fetched. Press Read Inbox Messages when you "
                                 "want this inbox.")
 
-        # ---- render from state, OUTSIDE the button branch ----
         _r_msgs = str_lit.session_state.get("bb_reader_msgs") or []
         _r_for = str_lit.session_state.get("bb_reader_for") or ""
         _r_note = str_lit.session_state.get("bb_reader_note") or ""
@@ -27487,8 +27036,6 @@ else:
         if _r_note:
             str_lit.warning(f"Could not read mailbox: {_r_note}")
         elif _r_msgs:
-            # FIX PAGE-1: the paging cursor. Totals come from the fetch, so this
-            # describes the INBOX, not the list currently on screen.
             _r_total = int(str_lit.session_state.get("bb_reader_total") or 0)
             _r_page = max(1, int(str_lit.session_state.get("bb_reader_page") or 1))
             _r_pages = max(1, (_r_total + max(1, max_msgs) - 1) // max(1, max_msgs)) \
@@ -27512,25 +27059,17 @@ else:
                                       disabled=_r_page >= _r_pages,
                                       help="The next page of older messages."):
                         _reader_do_fetch(_r_combo, max_msgs, _r_page + 1)
-                # A page click fetched already, so the list below must be re-read
-                # or it would render the page before the click for one run.
+                
                 _r_msgs = str_lit.session_state.get("bb_reader_msgs") or _r_msgs
                 _r_for = str_lit.session_state.get("bb_reader_for") or _r_for
                 _r_note = str_lit.session_state.get("bb_reader_note") or ""
                 if _r_note:
                     str_lit.warning(f"Could not read mailbox: {_r_note}")
-            # FIX BODY-KEY (v13.57): the body key was "bbbody_%d" - POSITIONAL. Open
-            # account A, switch to account B, read: message 1 of B reused key
-            # "bbbody_1", the seed below found the key already present and skipped,
-            # and the box showed account A's message 1 body. The key carries the
-            # account and the message id now, so it cannot collide across accounts
-            # or across a re-fetch of the same account.
+            
             _acct_slug = re.sub(r"[^a-z0-9]+", "_", (_r_for or "").lower()).strip("_")[:48]
             if not _acct_slug:
                 _acct_slug = "acct"
             _keep_prefix = "bbbody_%s_" % _acct_slug
-            # Drop the bodies of any OTHER account, so the keyspace cannot grow for
-            # ever and a widget key from a previous account is never left dangling.
             for _stale in [k for k in list(str_lit.session_state.keys())
                            if str(k).startswith("bbbody_")
                            and not str(k).startswith(_keep_prefix)]:
@@ -27538,18 +27077,7 @@ else:
                     del str_lit.session_state[_stale]
                 except Exception:
                     pass
-            # v13.53: one expander per message - the CLICK that was missing. Only
-            # headers could ever appear, because the fetch never asked the server
-            # for the body. Pre-open the first so it is obvious on a phone.
-            # v13.54: mailview renders the real message - text or HTML, cid: inline
-            # images embedded.
-            # v13.56: SIGNATURE-PROOF. Three positional args plus allow_remote= is
-            # valid on BOTH the v13.54 render(st, raw, key, allow_remote) and the
-            # v13.55 render(st, raw, key, fallback, allow_remote), and the body is
-            # seeded here so the text box fills either way. A TypeError from any
-            # future mismatch degrades to a plain text area instead of a red page.
-            # v13.89: a restored page has no raw bytes once the cache budget is
-            # gone, so the seeded text is the guaranteed view either way.
+            
             for idx, m in enumerate(_r_msgs, 1):
                 _subj = (m.get("subject") or "(no subject)").strip()
                 _from = (m.get("from") or "(unknown sender)").strip()
