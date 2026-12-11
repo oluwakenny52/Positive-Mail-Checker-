@@ -15579,6 +15579,7 @@ _NUM_RE = re.compile(r"^\d{1,4}[.)]\s+")
 _MAILTO_RE = re.compile(r"^mailto:\s*", re.IGNORECASE)
 
 def _normalise_combo_line(line):
+    """One pasted line -> `email:password`. Never raises, never adds anything."""
     s = str(line or "").replace("\u00a0", " ").strip().lstrip("\ufeff").strip()
     s = _BULLET_RE.sub("", s)
     s = _NUM_RE.sub("", s)
@@ -15586,6 +15587,23 @@ def _normalise_combo_line(line):
     s = s.strip().strip("\"'").strip().strip("<>").strip()
     if "|" in s:
         s = s.split("|", 1)[0].strip()
+    
+    # ULP Extractors
+    if "@" in s:
+        # 1. Extract the last email-like string followed by a colon
+        # This catches: https://url.com:example@domain.com:password
+        m = re.search(r'([a-zA-Z0-9._%+\-]+@[a-zA-Z0-9.\-]+\.[a-zA-Z]{2,}):(.*)$', s)
+        if m:
+            return f"{m.group(1)}:{m.group(2)}".rstrip(",;").strip()
+    
+    # 2. Fallback: split by colon and take the last two parts as user:pass
+    # This catches: https://url.com/:user:pass or tg://@bot:admin
+    parts = s.split(':')
+    if len(parts) >= 2:
+        user = parts[-2].strip('@')
+        pw = parts[-1]
+        return f"{user}:{pw}".rstrip(",;").strip()
+        
     return s.rstrip(",;").strip()
 
 def _normalise_paste(text):
