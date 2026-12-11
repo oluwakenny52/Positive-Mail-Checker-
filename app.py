@@ -22462,7 +22462,7 @@ def _check_account_core(email, password, conf, domain, proxy_pool, thread_state,
                                     and (r[1], r[0], r[2]) not in app_rungs]
                 _local_app = [h for h in app_hosts if _is_local_host(h)]
                 
-                # FIX ACCURACY-1: DO NOT CONFIRM APP IF WE HAVE NETWORK FAILURES.
+                # Do not confirm APP if we have network failures.
                 _confirmed = ((len(app_hosts) >= 2) 
                               or (not _conf_pool and not _rungs_left_here and not net_failed_hosts))
                               
@@ -22500,7 +22500,7 @@ def _check_account_core(email, password, conf, domain, proxy_pool, thread_state,
                                 and (r[1], r[0], r[2]) not in app_rungs]
             _local_wrong = [h for h in wrong_hosts if _is_local_host(h)]
             
-            # FIX ACCURACY-1: DO NOT CONFIRM WRONG IF WE HAVE NETWORK FAILURES.
+            # Do not confirm WRONG if we have network failures.
             _confirmed = ((len(wrong_hosts) >= 2) 
                           or (not _conf_pool and not _rungs_left_here and not net_failed_hosts))
 
@@ -22523,49 +22523,24 @@ def _check_account_core(email, password, conf, domain, proxy_pool, thread_state,
             nonlocal acct_407_total, err_text
             had_net = False
             saw_retry = False
-            # v13.86 FIX PASS2-1: what KIND of transport failure this pass met.
-            # A Connection refused is a property of the listener, and the half
-            # second between pass 1 and pass 2 cannot change it - so repeating
-            # pass 1 against the identical host and egress is pure duplication
-            # and doubles the direct phase on every dead domain. A TIMEOUT can
-            # still flip (slow path, cold listener), so one timeout anywhere in
-            # the pass keeps pass 2 alive. The two are tracked separately and the
-            # pass reports whether a repeat is worth it as its fourth element.
             saw_refused = False
             saw_timeout = False
-            # FIX TO-2: hosts this pass has already abandoned after two timeouts.
-            # Their remaining rungs (other ports, other TLS modes) are dropped.
             _to_dead_hosts = set()
-            # FIX PASS2-2: did ANYTHING in this pass give a credential-shaped
-            # answer? If it did, pass 2 has nothing to add even on a timeout.
             _saw_answer = False
+            
             if not rungs:
                 return None, had_net, saw_retry, False
 
             left = deadline_ts - time.time()
             if left <= 1.5:
-                # v13.60: a deadline already in the past printed a NEGATIVE
-                # window ("no window left (-4.0s)"), which reads like the clock
-                # went backwards. Clamped at zero; `left` itself is left alone
-                # because the per-rung share below is computed from it.
                 trace_logs.append(f"{label}: no window left ({max(0.0, left):.1f}s).")
                 return None, had_net, saw_retry, False
 
-            # FIX RUNG-1 (v13.75): THE 3.0s FLOOR WAS EATING THE WINDOW.
-            # The share was max(3.0, min(configured_to, left / len(rungs))) - so a
-            # 12-rung ladder was promised 36s inside a DEADLINE_FAST window of 60s
-            # that also has to carry the direct phase, and every rung past the
-            # floor was then cut by the deadline check rather than by its own
-            # timeout. The floor is RUNG_COST_MIN (5.0), the same constant block
-            # 100 uses to size the work floor, and the share is capped at
-            # RUNG_COST_MAX so one rung can never claim the whole window.
             per_to = max(RUNG_COST_MIN, min(configured_to, RUNG_COST_MAX,
                                             left / max(1, len(rungs))))
             trace_logs.append(f"--- {label}: {len(rungs)} rung(s), ~{per_to:.1f}s each, "
                               f"{left:.1f}s window ---")
 
-            # FIX TO-1 (v13.75): consecutive-timeout counter. See the check after
-            # the username loop.
             _to_streak = 0
 
             for rung_idx, (proto, server, port, tls_mode) in enumerate(rungs):
@@ -22574,28 +22549,16 @@ def _check_account_core(email, password, conf, domain, proxy_pool, thread_state,
                                       f"({len(rungs) - rung_idx} rung(s) not attempted).")
                     break
 
-                # FIX TO-2: this host already burned two rungs on timeouts. Its
-                # 143 / 110 / other-mode rungs answer identically on a path that
-                # is not answering, so they are dropped rather than dialled.
                 if server in _to_dead_hosts:
                     trace_logs.append(f"{label}: skipping {server}:{port} - {server} already "
                                       f"timed out twice on this pass, remaining rungs dropped.")
                     continue
 
-                # FIX EGRESS-1: the DIRECT egress gets ONE longer opening rung.
-                # A box that answers nothing answers nothing on the short budget
-                # too, and that rung is the only thing that can tell a dead egress
-                # from a slow one - so it gets 1.5x the configured timeout, still
-                # clamped by what is left of the window.
                 _rung_to = per_to
                 if px_used is None and rung_idx == 0:
                     _rung_to = max(per_to, min(configured_to * 1.5, max(2.5, left)))
 
-                # FIX TO-3: set when THIS host has already given a credential
-                # answer in this pass. Such a host must not be declared dead by
-                # the timeout breaker - see the trip below.
                 _host_answered = False
-
                 tried_hosts.add(server)
 
                 if px_used and proxy_mode != "off" and proxy_is_quarantined(px_used):
@@ -22629,7 +22592,6 @@ def _check_account_core(email, password, conf, domain, proxy_pool, thread_state,
                     retry_same_node = False
                     proxy_dead = False
                     tls_refused = False
-                    # FIX TO-1: set by the two timeout handlers only.
                     _was_timeout = False
                     err_text = ""
 
@@ -22660,9 +22622,6 @@ def _check_account_core(email, password, conf, domain, proxy_pool, thread_state,
                                 f"{err_text[:200]} [Classified: proxy_unhealthy]")
                             proxy_dead = True
                             rotate_now = True
-                            # A 407 is a proxy answer, not a username answer: break
-                            # the username loop so the retry below is not preceded
-                            # by a second dial through the same dead node.
                             server_level_fail = True
                             _su = _subuser_of(px_used)
                             if px_used and _su and _su not in retried_407_subusers:
@@ -22672,27 +22631,6 @@ def _check_account_core(email, password, conf, domain, proxy_pool, thread_state,
                                 rotate_now = False
 
                         except ProxyPlanError as pln:
-                            # FIX PLAN-1: 402 is the provider refusing SERVICE on a
-                            # node that is alive and authenticated. It is not the
-                            # node, not the password, and not a network fault.
-                            #
-                            # v13.54: IT ALSO SETS saw_plan. Nothing else here was
-                            # set by a 402, so a wholly 402 proxy phase looked like a
-                            # clean run with no answer: block 103's direct_reason
-                            # stayed false, the DIRECT sweep was skipped, and the
-                            # account fell through to the generic tail as FAILED.
-                            #
-                            # v13.64: IT NOW ROTATES INSTEAD OF ADVANCING. The node
-                            # is parked for PROXY_PLAN_PARK by record_proxy_attempt,
-                            # but advancing the rung with the SAME spent node was
-                            # still wrong: the CONNECT never gets through, so every
-                            # later rung on that node is guaranteed to answer 402 too
-                            # and the whole ladder was burned on one spent sub-user.
-                            # A 402 is per SUB-USER, not per provider - another node
-                            # is very often on a sub-user that still has bandwidth,
-                            # so the rotation is a real chance at a real answer.
-                            # It costs nothing when the whole plan is spent: the
-                            # rotation simply fails and the rung advances as before.
                             err_text = str(pln)
                             flags["saw_nonproxy"] = True
                             flags["saw_plan"] = True
@@ -22706,25 +22644,6 @@ def _check_account_core(email, password, conf, domain, proxy_pool, thread_state,
                             rotate_now = True
 
                         except ProxyPortBlocked as pblk:
-                            # FIX 407-SCOPE: 403 means the provider refuses this
-                            # DESTINATION PORT by policy. The node is alive and its
-                            # own credential is proven, so the node is credited a
-                            # success and the ladder advances WITHOUT rotating -
-                            # another node cannot fix a blocked port either.
-                            #
-                            # FIX PORT-1 (v13.57): IT USED TO SET saw_server, and that
-                            # one flag made block 104's generic tail report "mail host
-                            # reached but the server dropped LOGIN" on a pool that had
-                            # 403'd every rung - the CONNECT never got to the mail host
-                            # at all. saw_server is now left alone; saw_port_block is
-                            # its own flag, and had_net / net_failed_hosts are set so
-                            # block 103's direct_reason sees a reason to run DIRECT
-                            #
-                            # FIX PORT-2: THE LINE CLAIMED A CREDENTIAL WAS ACCEPTED.
-                            # It is the PROXY credential, and no mail credential was
-                            # ever sent - the CONNECT was refused before the tunnel
-                            # existed. Both facts are now named, because "credential
-                            # accepted" beside a 403 read as the mailbox password.
                             err_text = str(pblk)
                             flags["saw_nonproxy"] = True
                             flags["saw_port_block"] = True
@@ -22749,14 +22668,6 @@ def _check_account_core(email, password, conf, domain, proxy_pool, thread_state,
                             net_failed_hosts.add(server)
                             record_proxy_attempt(px_used, success=False,
                                                  is_network_error=True, is_proxy_auth=False)
-                            # FIX ROTATE-1: A HOST THE PROVIDER CANNOT REACH IS NOT
-                            # A NODE PROBLEM. "0x04 Host unreachable" and "502 Bad
-                            # Gateway" mean the node could not resolve or reach THIS
-                            # HOST - another node usually cannot either, so rotating
-                            # sleeps ROTATE_SETTLE, dials a new node, gets the same
-                            # 0x04 and burns the whole phase. These two answers
-                            # advance the host instead; a timeout keeps the rotation,
-                            # because that one really can be the node.
                             _noreach = ("host unreachable" in err_text.lower()
                                         or "502" in err_text
                                         or "bad gateway" in err_text.lower())
@@ -22823,8 +22734,6 @@ def _check_account_core(email, password, conf, domain, proxy_pool, thread_state,
                             flags["saw_nonproxy"] = True
                             had_net = True
                             net_failed_hosts.add(server)
-                            # FIX TO-1: this is the only handler that feeds the
-                            # consecutive-timeout breaker below.
                             _was_timeout = True
                             saw_timeout = True
                             record_proxy_attempt(px_used, success=False, is_network_error=True)
@@ -22857,9 +22766,6 @@ def _check_account_core(email, password, conf, domain, proxy_pool, thread_state,
                             flags["saw_nonproxy"] = True
                             had_net = True
                             net_failed_hosts.add(server)
-                            # FIX PASS2-1: a refusal is the one failure that pass
-                            # 2 cannot improve on - same egress, same host, half a
-                            # second later.
                             if _is_refused(sock_err):
                                 saw_refused = True
                             record_proxy_attempt(px_used, success=False, is_network_error=True)
@@ -22872,10 +22778,6 @@ def _check_account_core(email, password, conf, domain, proxy_pool, thread_state,
                         except (imaplib.IMAP4.error, poplib.error_proto) as proto_err:
                             err_text = str(proto_err)
                             st_val = classify_error(proto_err, domain)
-                            # v13.51: "TLS not supported by server" is raised by
-                            # starttls() BEFORE any LOGIN is sent.  It was filed
-                            # as saw_server, so the tail claimed the server had
-                            # accepted LOGIN and dropped it.  It did not.
                             tls_refused = _is_tls_refused(err_text)
                             flags["saw_nonproxy"] = True
                             if tls_refused:
@@ -22942,8 +22844,6 @@ def _check_account_core(email, password, conf, domain, proxy_pool, thread_state,
                                     f"advancing the ladder (POP3 / other hosts still get a turn)")
                             else:
                                 server_level_fail = True
-                                # v13.51: a refused STARTTLS answers identically on
-                                # every retry, so it does not earn one.
                                 if (st_val == CONNECTION_FAILED and not tls_refused
                                         and retries_by_host.get(server, 0) < same_host_retries
                                         and (deadline_ts - time.time()) > 7.0):
@@ -22955,8 +22855,6 @@ def _check_account_core(email, password, conf, domain, proxy_pool, thread_state,
                             st_val = classify_error(e, domain)
                             proxy_level = _is_proxy_level_error(err_text)
                             tls_refused = _is_tls_refused(err_text)
-                            # FIX TO-1: a generic transport timeout counts too -
-                            # _is_timeout() is the same test the tail uses.
                             if _is_timeout(e):
                                 _was_timeout = True
                                 saw_timeout = True
@@ -22983,9 +22881,6 @@ def _check_account_core(email, password, conf, domain, proxy_pool, thread_state,
                             if st_val == CONNECTION_FAILED:
                                 had_net = True
                                 net_failed_hosts.add(server)
-                                # FIX PASS2-1: same rule as the socket handler -
-                                # imaplib and poplib both wrap a refused connect in
-                                # their own error type often enough to matter.
                                 if _is_refused(e):
                                     saw_refused = True
                             record_proxy_attempt(px_used, success=False,
@@ -23053,52 +22948,6 @@ def _check_account_core(email, password, conf, domain, proxy_pool, thread_state,
                         if server_level_fail:
                             break
 
-                    # FIX TO-1 (v13.75): TWO CONSECUTIVE TIMEOUTS MEAN THE PATH
-                    # TO THIS HOST IS GONE, NOT THAT THE RUNG NEEDS ANOTHER GO.
-                    # Each timed-out rung was spending its own timeout, then a
-                    # rotation, then an in-place retry - so on a dead path the
-                    # ladder walked the whole host list at 5-8s per rung, ran out
-                    # of window, and the account ended on "all hosts unreachable
-                    # (timeouts/refused)" having never left the proxy egress. Two
-                    # in a row abandon the HOST now, and a non-timeout answer
-                    # resets the count, so an alternating answer/timeout host is
-                    # unaffected.
-                    #
-                    # v13.86 FIX TO-2: IT USED TO ABANDON THE WHOLE PASS.
-                    # force_direct["flag"] = True and return, from inside sweep().
-                    # That is right for the proxy pass - DIRECT is the next
-                    # egress - but it fired IDENTICALLY inside the DIRECT pass,
-                    # where there is no next egress: the direct sweep ended after
-                    # two hosts out of a 29-rung ladder and the account landed on
-                    # FAILED having dialled two. The three cases are separated now:
-                    #   * other hosts left to dial  -> drop this host's remaining
-                    #     rungs and CONTINUE the pass (break out of the rotation
-                    #     loop; the next rung of this host is skipped at the top);
-                    #   * proxy pass, nothing left locally -> hand to DIRECT, which
-                    #     is the one case the original breaker was written for;
-                    #   * DIRECT pass, nothing left      -> keep going to the window
-                    #     or the end of the ladder, since there is nothing to hand
-                    #     over to.
-                    # Locally-resolving is the test because a public host the run
-                    # cannot reach is not a reason to keep spending the window.
-                    #
-                    # v13.86 FIX TO-3: A HOST THAT ALREADY ANSWERED IS NOT DEAD.
-                    # _to_dead_hosts dropped a host's 143/110 rungs after two
-                    # timeouts - including a host that had just given an
-                    # AUTHENTICATIONFAILED on 993 and then read-timed-out twice on
-                    # the local-part retry. The host is only marked dead when
-                    # NOTHING on it has answered in this pass; if it answered, this
-                    # rung is skipped and the host keeps its remaining rungs.
-                    #
-                    # FIX GATE-1: the wording of the first line is PINNED by
-                    # pages/5_Blocks.py. The pin is the words "consecutive
-                    # timeouts" followed by " - the path", and the ONE occurrence
-                    # of it left in this file is the trace line just below. It
-                    # used to read "...consecutive timeouts" then " - the path is
-                    # not answering", and the TO-2 rewrite put the host name
-                    # between the two, so the pin stopped matching and the
-                    # fix-check gate went red. The host name now follows the
-                    # pinned fragment instead of splitting it.
                     if _was_timeout:
                         _to_streak += 1
                         if _to_streak >= 2:
@@ -23137,18 +22986,8 @@ def _check_account_core(email, password, conf, domain, proxy_pool, thread_state,
                                 f"is no further egress to hand the account to.")
                             break
                     elif _host_answered or _saw_answer:
-                        # KW-RETRY-1: ONLY AN ANSWER CLEARS THE STREAK. It used to
-                        # be cleared by ANY non-timeout, so on fuse.net the
-                        # alternating TimeoutError / ProxyTransportError reset it
-                        # every other dial and the two-timeout breaker never
-                        # fired - the ladder dialled every rung of a path it had
-                        # already proved dead. A proxy transport failure is not
-                        # the host answering; it stays on the count.
                         _to_streak = 0
 
-                    # FIX P2-1: a same-node 407 retry only earns its slot if a REAL
-                    # attempt still fits.  The old guard asked for 3s of window and
-                    # then slept 0.8s and burned a full attempt.
                     if retry_same_node and (deadline_ts - time.time()) > (per_to * PROXY_407_RETRY_WINDOW_FACTOR):
                         trace_logs.append(
                             f"{px_tag(px_used)} 407 looks like the provider's per-sub-user cap "
@@ -23189,10 +23028,6 @@ def _check_account_core(email, password, conf, domain, proxy_pool, thread_state,
 
                     break
 
-            # FIX PASS2-2: the fourth element now means "a repeat could change
-            # this", not "every failure was a refusal". A pass where anything
-            # answered has its answer, and a pass with no timeout has nothing
-            # that a second run could flip. Only unanswered timeouts qualify.
             return None, had_net, saw_retry, (saw_timeout and not _saw_answer)
 # @@END 102 CORE_SWEEP
 
@@ -23207,20 +23042,7 @@ def _check_account_core(email, password, conf, domain, proxy_pool, thread_state,
             if res or force_direct["flag"]:
                 return res, net, ret
 
-            # ---- v13.86 FIX PASS2-1: DO NOT REPEAT A PASS THAT CANNOT CHANGE --
-            # Pass 2 re-dials the SAME hosts through the SAME egress. For a
-            # Connection refused that is byte-for-byte duplication: the listener
-            # did not come up in the half second since pass 1, so the answer is
-            # already known. On a dead domain this saved nothing and doubled the
-            # direct phase, which is exactly where the window was needed for the
-            # plaintext tail. Any timeout in the pass keeps pass 2 alive - a slow
-            # path can flip, a closed port cannot.
-            #
-            # FIX PASS2-2: THE CONDITION IS "NOTHING ANSWERED AND SOMETHING TIMED
-            # OUT" NOW, NOT JUST "EVERYTHING WAS REFUSED". A pass that produced an
-            # auth answer already has its answer and re-dialling cannot improve on
-            # it; a pass with no timeout at all has nothing that can flip. Only
-            # unanswered timeouts justify a second run.
+            # Do not repeat a pass that cannot change (e.g. connection refused).
             if not _worth_repeat:
                 trace_logs.append(
                     f"{tag} · pass 2 skipped: pass 1 produced "
@@ -23250,11 +23072,7 @@ def _check_account_core(email, password, conf, domain, proxy_pool, thread_state,
                                       f"-> auto Direct-First.")
             except Exception:
                 pass
-        # v13.54: A 402-DOMINANT POOL GOES DIRECT FIRST. The provider is refusing
-        # service on nodes that are alive, so spending the proxy phase on them
-        # before trying the direct egress is pure waste - and with the node now
-        # kept in the pool (block 071) the phase can be wholly 402 and yield
-        # nothing. This mirrors the quarantine rule above.
+
         if not direct_first and proxy_pool:
             try:
                 _ds_ok, _ds_auth, _ds_plan, _ds_to, _ds_dead = probe_summary()
@@ -23266,13 +23084,6 @@ def _check_account_core(email, password, conf, domain, proxy_pool, thread_state,
             except Exception:
                 pass
 
-        # v13.73: A POOL THAT CANNOT REACH THE MAIL PORT IS NOT USED AT ALL.
-        # The node probe dials the 443 control first, so a node that answers 443
-        # and is refused 993/143/110 is armed and then burns ladder time on every
-        # account. The MAIL-DESTINATION spot check is the only evidence that
-        # speaks about the port we actually dial, so when it reports zero passes
-        # out of a real sample the proxy phase is skipped outright. The run is
-        # unaffected - DIRECT carries it - it just stops paying for the hop.
         _ms = {}
         try:
             _ms = STATE.get("mail_spot") or {}
@@ -23294,33 +23105,10 @@ def _check_account_core(email, password, conf, domain, proxy_pool, thread_state,
                        or flags["saw_407"])
         allow_direct = bool(direct_gate)
 
-        # ---- v13.86 FIX EGRESS-1: A DEAD DIRECT EGRESS STOPS BEING DIALED ----
-        # The direct egress (a GCP box in Oregon) answered NOTHING across all 20
-        # accounts: every direct attempt on every row was a timeout or a refusal,
-        # and each one cost 200-400s of the window. Nothing was learned between
-        # row 3 and row 19 - the egress was the constant - yet every account paid
-        # it again, and the proxy phase was starved of the time.
-        #
-        # Health is per EGRESS IP, per scope, so two users never share a verdict
-        # and a box that comes back gets a fresh look. The streak counts FAILED
-        # TRANSPORT OUTCOMES, not attempts: one count per account that produced no
-        # answer on direct at all, taken from the phase result rather than from
-        # inside the handlers, so a pass that was merely cut by the window does not
-        # count against the egress. A single success clears it.
-        #
-        # The skip is for the DIRECT phase only. ran_direct stays False while the
-        # egress is parked, so the proxy-only tails that key off it keep working,
-        # and direct_first mode falls through to the proxy as it would anyway.
-        #
-        # NOTE ON BATCH SIZE: the park needs three COMPLETED accounts, so a batch
-        # that starts all at once under a high worker count pays the direct phase
-        # on every row of the first wave before the third finishes. It is a
-        # long-run saving, not a first-wave one.
         _DIRECT_FAIL_LIMIT = 3
         _DIRECT_DEAD_TTL = 900.0
 
         def _direct_health():
-            """THIS scope's direct-egress record, pruned like the other tables."""
             try:
                 who = _gate_scope()
             except Exception:
@@ -23336,7 +23124,6 @@ def _check_account_core(email, password, conf, domain, proxy_pool, thread_state,
             return rec
 
         def _direct_note(ok, ip=""):
-            """Count one account's direct outcome against this egress."""
             rec = _direct_health()
             ip = ip or (direct_geo().get("ip") or "")
             if not ip:
@@ -23355,7 +23142,6 @@ def _check_account_core(email, password, conf, domain, proxy_pool, thread_state,
             return rec
 
         def _direct_dead(ip=""):
-            """(True, record) while this egress is parked, else (False, record)."""
             rec = _direct_health()
             ip = ip or (direct_geo().get("ip") or "")
             if not ip or rec.get("ip") != ip:
@@ -23376,11 +23162,6 @@ def _check_account_core(email, password, conf, domain, proxy_pool, thread_state,
                     f"another {_left}s so the window goes to the proxy side instead of a dead "
                     f"box. A success anywhere unparks it.")
                 return None
-            # v13.73: RECORD THAT DIRECT RAN. The three proxy-hop tails in block
-            # 104 outrank retryable / saw_server, so without this a 407 or 402 in
-            # the proxy phase buried a real direct failure and a valid account was
-            # reported PROXY_UNHEALTHY. Block 104 stands those tails down when
-            # this is set.
             flags["ran_direct"] = True
             dp = [r for r in primary_plan if fast_fail_dns_check(r[1])] or primary_plan
             df = [r for r in fallback_plan if fast_fail_dns_check(r[1])]
@@ -23422,23 +23203,6 @@ def _check_account_core(email, password, conf, domain, proxy_pool, thread_state,
             return None
 
         if direct_first and allow_direct:
-            # ---- v13.86 FIX PHASE-FLOOR-1: DIRECT-FIRST STARVED THE PROXY ----
-            # Direct-First handed the direct phase DIRECT_FIRST_DIRECT_TOTAL_FRAC
-            # of the window (219-304s of 304s) and the proxy then started at a
-            # timestamp that had already passed. Row 8 got a 13.0s proxy window,
-            # row 10 got 9.9s - the proxy pass dialled ONE host and printed
-            # "window reached". The proxy phase is not slow; it was never given a
-            # turn.
-            #
-            # FIX EGRESS-2: THE CAP DID NOT BIND, FOR TWO REASONS. The line only
-            # printed when the cap was lower than the total, so a silent no-op
-            # looked exactly like a working cap in the trace; and - the real bug -
-            # only _d_total was clamped. _d_primary stayed at
-            # DIRECT_FIRST_DIRECT_PRIMARY_FRAC (0.72), sweep honours the PRIMARY
-            # deadline, and 0.72 x budget is already past a 0.60 cap, so direct
-            # took its full 219s regardless. Both deadlines are clamped now, the
-            # cap is 0.50, and the line prints UNCONDITIONALLY whenever a proxy
-            # exists so its presence in a trace is proof rather than a guess.
             _d_total = t_start + (budget * DIRECT_FIRST_DIRECT_TOTAL_FRAC)
             _d_primary = t_start + (budget * DIRECT_FIRST_DIRECT_PRIMARY_FRAC)
             if allow_proxy:
@@ -23464,13 +23228,7 @@ def _check_account_core(email, password, conf, domain, proxy_pool, thread_state,
             if force_direct["flag"]:
                 trace_logs.append("407 storm breaker tripped -> bypassing the rest of the "
                                   "proxy pool and running the DIRECT sweep now.")
-            # FIX P0-2: allow_direct was latched BEFORE the proxy phase ran, so in
-            # Proxy Mode = aggressive with Retry CF off a 407-flooded proxy phase
-            # could never fall through to DIRECT - the direct_reason fix was
-            # defeated one line later by the frozen gate.  Recompute it now that
-            # we know what actually happened.
-            # v13.54: saw_plan joins the reasons. A 402 sets none of the others, so
-            # a wholly 402 proxy phase produced no verdict AND no direct sweep.
+            
             allow_direct = (allow_direct or force_direct["flag"] or flags["saw_407"]
                             or flags.get("saw_plan") or acct_407_total > 0
                             or net_fail or retryable)
@@ -23536,7 +23294,6 @@ def _check_account_core(email, password, conf, domain, proxy_pool, thread_state,
                     + _login_dropped_detail() + _fnote
                 ), None, trace_logs
                 
-            # 🔥 FIX ACCURACY-2: PROVISIONAL WRONG + NETWORK FAILURES = RETRY.
             if (best_verdict["status"] == WRONG
                     and net_failed_hosts
                     and "(confirm-only)" not in detail):
