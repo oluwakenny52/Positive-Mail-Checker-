@@ -26447,7 +26447,7 @@ def _kw_rescan_unscanned():
         pass
     if sent:
         try:
-            str_lit.session_state["_kw_rescan_until"] = time.time() + 180.0
+            str_lit.session_state["_kw_rescan_until"] = time.time() + _KW_RESCAN_MAX
         except Exception:
             pass
         str_lit.session_state["_kw_rescan_flash"] = (
@@ -26793,7 +26793,7 @@ def render_kw_panel():
 
     if unsc_n and btn_target is not None:
         _btn_slot = "rescan" if _kw_panel.get("rescan") is not None else "live"
-        if _btn_slot not in _KW_BTN_PAINTED or _rescan_live:
+        if _btn_slot not in _KW_BTN_PAINTED:
             _KW_BTN_PAINTED.add(_btn_slot)
             btn_target.button(
                 (f"↻ Re-scanning {unsc_n}…" if _rescan_live
@@ -26835,10 +26835,6 @@ if not STATE.get("run_active"):
                 kw_drain(0.0)
             except Exception:
                 pass
-            try:
-                render_kw_panel()
-            except Exception:
-                pass
             time.sleep(0.5)
             str_lit.rerun()
         else:
@@ -26848,10 +26844,6 @@ if not STATE.get("run_active"):
                 pass
             try:
                 kw_drain(0.0)
-            except Exception:
-                pass
-            try:
-                render_kw_panel()
             except Exception:
                 pass
 
