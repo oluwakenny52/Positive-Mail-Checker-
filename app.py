@@ -12827,20 +12827,7 @@ def is_disposable(email):
 
 # @@BLOCK 083 UNFINISHED_IO deps=004,007,040,082
 def list_unfinished_runs():
-    """Every unfinished record on disk, newest first.
-
-    FIX RS-1: this used to call
-
-        glob.glob(path, reverse=True)
-
-    `reverse` is a sorted() keyword, not a glob() one, so the call raised
-    TypeError and the bare `except Exception: pass` below swallowed it. This
-    function therefore returned [] on EVERY call: the Resume Unfinished counter
-    read 0, the inspector said "No items", and the results summary could never
-    name a stop reason - while unfinished_live.json sat on disk holding the
-    remaining lines. A substring gate cannot catch that, so test_resume_io.py
-    now calls the expression.
-    """
+    """Every unfinished record on disk, newest first."""
     runs = []
     _res = user_file("mail_results")
     try:
@@ -12862,22 +12849,12 @@ def list_unfinished_runs():
 
 
 def unfinished_remaining_count():
-    """How many account LINES are resumable right now - not how many FILES.
-
-    The metric sits in a row of account counts ("Ready to Check", "Disposables"),
-    and len(list_unfinished_runs()) counts files. There is only ever one file, so
-    a fixed glob alone would print 1 for 25 accounts.
-    """
+    """How many account LINES are resumable right now - not how many FILES."""
     return len(runstate.remaining())
 
 
 def save_unfinished(reason, remaining, checked, total):
-    """Write the resume record ATOMICALLY.
-
-    runstate.interrupt() re-reads and rewrites unfinished_live.json while the
-    loop's checkpoint may be mid-write; a plain truncating write can hand it a
-    half file and the reason mirror is then lost.
-    """
+    """Write the resume record ATOMICALLY."""
     _res = user_file("mail_results")
     os.makedirs(_res, exist_ok=True)
     path = os.path.join(_res, "unfinished_live.json")
@@ -12900,62 +12877,24 @@ def clear_unfinished():
 
 
 # ==========================================================================
-# v13.67 - THE LIVE BUCKET JOURNAL
-#
-# THE BUG THIS CLOSES
-# -------------------
-# The twelve bucket files were written by ONE block only: the export block,
-# which sits BELOW the run loop and runs only after the loop has ended. Any
-# teardown - a rerun, a phone backgrounding the tab, a websocket drop, a
-# redeploy - killed the script before it, so an interrupted run left NO bucket
-# file at all.
-#
-# The only incremental writer in the whole file was _write_clean_valid(), which
-# lands in clean_valid_accounts.txt and is re-read by
-# load_persistent_valid_results(). So after a teardown the VALID bucket came
-# back on reload and EVERY OTHER BUCKET came back empty - the reported symptom
-# exactly, and it was never a crash.
-#
-# HOW IT WORKS
-# ------------
+# THE LIVE BUCKET JOURNAL
 # Each bucket gets an append handle for the life of the run, flushed per line,
-# on the SAME filename the export block already uses (<tag>_<stamp>.txt), so
-# _rehydrate_last_run() picks a live or interrupted run up with no change at
-# all. The stamp is opened once, in the run-trigger block, and the export block
-# re-uses it, so the live files and the exported files are the same files.
-#
-# ISOLATION
-# ---------
-# The directory comes from user_file("mail_results"), so the prefix is the
-# unlocked hash. The handle table is keyed by _gate_scope(), so two people
-# running at once hold separate handle sets and neither close() can shut the
-# other's files. Every append and every close is given the scope explicitly by
-# the caller, so nothing depends on a thread-local guess.
+# so an interrupted run leaves the live files on disk. The handle table is
+# keyed by scope to keep users isolated.
 # ==========================================================================
 _RUN_JOURNAL_TAGS = ("valid", "wrong", "need_app", "login_dropped", "failed",
                      "proxy_unhealthy", "retry_later", "rbl_blocked",
                      "smtp_failed", "dns_failed", "skipped", "unclassified")
 
-# Status -> bucket tag. Both transport names land in `failed`, because the run
-# loop routes FAILED and CONNECTION_FAILED to the same bucket.
 _BUCKET_TAG_BY_STATUS = {
-    VALID: "valid",
-    WRONG: "wrong",
-    APP: "need_app",
-    LOGIN_DROPPED: "login_dropped",
-    RETRY: "retry_later",
-    RBL: "rbl_blocked",
-    SMTP_FAILED: "smtp_failed",
-    DNS_FAILED: "dns_failed",
-    PROXY_UNHEALTHY: "proxy_unhealthy",
-    SKIP: "skipped",
-    UNKNOWN: "unclassified",
-    FAILED: "failed",
+    VALID: "valid", WRONG: "wrong", APP: "need_app", LOGIN_DROPPED: "login_dropped",
+    RETRY: "retry_later", RBL: "rbl_blocked", SMTP_FAILED: "smtp_failed",
+    DNS_FAILED: "dns_failed", PROXY_UNHEALTHY: "proxy_unhealthy",
+    SKIP: "skipped", UNKNOWN: "unclassified", FAILED: "failed",
     CONNECTION_FAILED: "failed",
 }
 
 _JOURNAL_LOCK = threading.Lock()
-# scope -> {"stamp": str, "handles": {tag: file handle}}
 _JOURNAL = {}
 
 
@@ -12980,11 +12919,7 @@ def live_journal_open(stamp, scope=None):
 
 
 def live_journal_append(tag, line, scope=None):
-    """Append one result line to its bucket file and flush it.
-
-    Flushed per line, so a teardown loses at most the single line in flight and
-    never a whole run.
-    """
+    """Append one result line to its bucket file and flush it."""
     if not tag or not line:
         return
     who = str(scope or _gate_scope())
@@ -22069,16 +22004,6 @@ def _check_account_core(email, password, conf, domain, proxy_pool, thread_state,
     if trace_logs is None:
         trace_logs = []
 
-    # FIX 407-SCOPE: _local_roots / _is_local_host used to be defined INSIDE the
-    # try below, but block 104's tail calls _is_local_host after the except - so an
-    # exception raised before the definition was a NameError in the verdict tail.
-    # They depend on nothing but `domain`, so they belong above the try.
-    #
-    # v13.86 FIX MS-LOCAL-2: bind roots via default arg so _is_local_host never
-    # closes over an unbound cell (the over-indented _local_roots assignment
-    # caused: cannot access free variable '_local_roots'...).
-    # v13.86 FIX MS-LOCAL-1: Office365 / Yahoo hubs ARE the authoritative hosts
-    # for their consumer domains.
     _local_roots = tuple(_domain_roots(domain))
     _MS_FAMILY_DOMAINS = frozenset({
         "hotmail.com", "outlook.com", "live.com", "msn.com",
@@ -22125,11 +22050,6 @@ def _check_account_core(email, password, conf, domain, proxy_pool, thread_state,
                 return True
         return False
 
-    # ---- v13.86 FIX DEAD-DOMAIN-4: the gate on the CORE entry point -------
-    # check_account_sync() runs this too, so on that path it has already been
-    # answered and this is a second, cheap lookup that returns None. It matters
-    # for every caller that comes straight here: without it the dead-domain memo
-    # was written by the last rung of block 104 and then never consulted again.
     _dead = _dead_domain_gate(domain, proxy_pool, trace_logs)
     if _dead is not None:
         return _dead
@@ -22140,36 +22060,13 @@ def _check_account_core(email, password, conf, domain, proxy_pool, thread_state,
     dns_ok = True
 
     best_verdict = {"status": None, "detail": "", "host": ""}
-    # v13.51: saw_tls_refused is separate from saw_server.  A server that refuses
-    # STARTTLS on 143 never issued a LOGIN, so it must not be reported as a
-    # dropped LOGIN - that was the wrong sentence on every Frontier account.
-    # v13.52: saw_auth is the missing counterpart.  Block 104 tests it, but nothing
-    # ever SET it, so the TLS-refused tail branch was always live and outranked a
-    # real RETRY / RBL answer from a later rung.  It is set wherever the server
-    # gave an auth-shaped answer.
-    # v13.54: saw_plan is new.  A 402 never reached a mailbox and sets none of the
-    # other flags, so a wholly 402 proxy phase looked like a clean run with no
-    # answer - the direct sweep was skipped and the account landed on FAILED.
-    # v13.75: saw_port_block and ran_direct are DECLARED HERE now. Both were only
-    # ever created by assignment deep inside block 102 / block 103, and block 104
-    # reads them through flags.get() in two tails - so a path that threw before
-    # the first 403 or before _run_direct left the key absent and the tail fell
-    # through on a .get() default it should never have needed. Declaring them in
-    # the literal makes the flag set complete and self-documenting: every flag the
-    # tail tests is visible in one place.
+    
     flags = {"saw_407": False, "saw_nonproxy": False, "saw_server": False,
              "saw_login_drop": False, "saw_tls_refused": False, "saw_auth": False,
              "saw_plan": False, "saw_port_block": False, "ran_direct": False}
     force_direct = {"flag": False}
     host_407 = {}
     net_failed_hosts = set()
-    # v13.86 FIX ATTEMPT-COUNT-1: what was DIALED, as opposed to what the ladder
-    # was BUILT from. net_failed_hosts alone counted a host the moment a transport
-    # exception named it - including a 403 from the proxy hop, where the mail host
-    # was never contacted - so block 104's "N host(s) timed out or refused" figure
-    # reported ladder length (4, 8) against 2 hosts actually attempted.
-    # dialled_hosts is stamped inside _do_attempt_raw, one line above the socket,
-    # and block 104 reports the intersection of the two.
     dialled_hosts = set()
     retries_by_host = {}
     conn_rotated = {}
@@ -22187,9 +22084,6 @@ def _check_account_core(email, password, conf, domain, proxy_pool, thread_state,
         prefer_insecure = bool(CFG.get("ALLOW_SELF_SIGNED", True))
         try_starttls = bool(CFG.get("TRY_STARTTLS", True))
         try_alt_user = bool(CFG.get("TRY_ALT_USERNAME", True))
-        # v13.86 FIX KW-NOCAP-5: 0 = ALL. max(1, ...) turned the slider's
-        # "0 = all" into 1 before expansion, so every run kept a single IMAP
-        # host. 0 must reach _imap_cap unchanged.
         try:
             max_hosts = int(CFG.get("MAX_HOSTS_PER_DOMAIN", 0))
         except Exception:
@@ -22211,20 +22105,6 @@ def _check_account_core(email, password, conf, domain, proxy_pool, thread_state,
         primary_user = users[0]
 
         def note_verdict(st_val, detail, host="", force=False):
-            """Record a verdict, keeping the strongest one.
-
-            force=True is for a DEFINITIVE answer that must not be suppressed by
-            an earlier, vaguer one (Microsoft XOAUTH2 AADSTS50126).
-            """
-            # v13.51: CONNECTION_FAILED is retained now.  It used to be dropped
-            # here, so a real transport answer could never be the retained
-            # verdict and every transport failure ended on the generic tail text.
-            # v13.53: RETRY is retained too.  Block 102 calls note_verdict() with
-            # it BEFORE the `elif st_val == RETRY` branch, so every RETRY was
-            # discarded here and the tail could only ever answer the generic
-            # "all hosts unreachable".  RETRY: 42 in _VERDICT_RANK (block 023)
-            # keeps it under VALID/WRONG/APP/RBL/LOGIN_DROPPED, so it can only
-            # win where nothing better was found.
             if st_val not in (VALID, WRONG, APP, RBL, LOGIN_DROPPED, UNKNOWN,
                               DNS_FAILED, SMTP_FAILED) and st_val != CONNECTION_FAILED \
                     and st_val != RETRY:
@@ -22248,26 +22128,18 @@ def _check_account_core(email, password, conf, domain, proxy_pool, thread_state,
                 used_proxies.add(px)
 
         _all_imap = [h for h in (conf.get("imap") or []) if h]
-        # v13.86 FIX KW-NOCAP-1: THE HOST CAP LIED TWICE OVER. max(1, min(4,
-        # max_hosts)) meant the eight-position slider could never exceed four,
-        # and the min() cut the candidate list BEFORE imap. and mail. got a
-        # turn - out-mail.net lost imap.out-mail.net at cap 3 and efremails.com
-        # lost mail./imap. outright, so both were marked dead with two answering
-        # hosts still undialled. Nothing is capped now: 0 means ALL, and an
-        # explicit 1..8 is still honoured.
         try:
             _want = int(max_hosts)
         except Exception:
             _want = 0
         _imap_cap = len(_all_imap) if _want <= 0 else max(1, _want)
         imap_hosts = _dedupe_hosts_by_ip(_all_imap, cap=_imap_cap)
-        # Every POP3 host is kept for the same reason. The POP rungs are the last
-        # chance on a domain whose IMAP side is walled off, and one host cannot
-        # tell "server down" from "wrong hostname".
+        
         _all_pop = [h for h in (conf.get("pop") or conf.get("pop3") or []) if h]
         _pop_only = [h for h in _all_pop if h not in imap_hosts]
         pop_hosts = _pop_only or _all_pop
         _smtp_hosts = _smtp_hosts_for(domain) if allow_smtp else []
+        
         if len(_all_imap) > len(imap_hosts):
             if _imap_cap >= len(_all_imap):
                 trace_logs.append(
@@ -22310,11 +22182,8 @@ def _check_account_core(email, password, conf, domain, proxy_pool, thread_state,
                               if _is_local_host(h)}
 
         tried_hosts = set()
-        # Hosts that already answered WRONG / NEED_APP_PASSWORD.  A verdict from
-        # ONE host is PROVISIONAL until a second independent host agrees, a second
-        # RUNG of the same host agrees, or nothing is left to dial.
         wrong_hosts = set()
-        wrong_rungs = set()          # FIX P0-1: (server, proto, port)
+        wrong_rungs = set()
         app_hosts = set()
         app_rungs = set()
         confirm_wrong = bool(CFG.get("CONFIRM_WRONG_ACROSS_HOSTS", True))
@@ -22378,19 +22247,6 @@ def _check_account_core(email, password, conf, domain, proxy_pool, thread_state,
                 fallback_plan += [(RUNG_POP, h, 110, "starttls")]
                 fallback_plan += [(RUNG_POP, h, 110, "plain")]
 
-        # ---- v13.86 FIX PLAIN-1: A PLAINTEXT RUNG INSIDE THE PRIMARY PLAN ---
-        # 143/110 PLAIN only ever existed in fallback_plan, and fallback_plan is
-        # reached by a SECOND run_phase that needs more than 4s of window left.
-        # On exactly the domains that need plaintext - walled-off, refusing, or
-        # POP3-only - the TLS ladder spends the whole budget, so the second
-        # run_phase never happens and 110 never gets a turn. A POP3-only host on
-        # 110 was therefore unreachable, which is the same class of gap KW-PLAIN-1
-        # closed in the keyword scan.
-        #
-        # It is closed the same way here: the rung goes at the END of the primary
-        # plan (every TLS rung still gets its turn first), it is built for at most
-        # _PLAIN_TAIL_HOSTS hosts so it cannot swamp the window, and 143/110 are
-        # LEGACY_PORTS so do_attempt() clamps them to LEGACY_RUNG_TIMEOUT.
         _plain_tail = []
         if try_starttls and allow_pop:
             _plain_tail += [(RUNG_POP, h, 110, "plain") for h in pop_hosts[:_PLAIN_TAIL_HOSTS]]
@@ -22410,10 +22266,7 @@ def _check_account_core(email, password, conf, domain, proxy_pool, thread_state,
         rung_cost = max(RUNG_COST_MIN, min(configured_to, RUNG_COST_MAX))
         work_floor = (len(primary_plan) * rung_cost * WORK_FLOOR_FACTOR) + WORK_FLOOR_PAD
         budget = max(12.0, float(CFG.get("ACCOUNT_DEADLINE", DEADLINE_NORMAL)) * 0.95)
-        # FIX SPEED-1: the floor exists so a slow ladder is not cut off mid-rung,
-        # but it was applied UNCONDITIONALLY - so the Deadline slider could never
-        # shorten an account, and a 45s deadline still ran a 63s account. The
-        # floor may lift the budget, but only to 1.6x what was asked for.
+        
         if work_floor > budget:
             _floor_used = min(work_floor, budget * 1.6)
             trace_logs.append(
@@ -22438,10 +22291,6 @@ def _check_account_core(email, password, conf, domain, proxy_pool, thread_state,
             return "timed out" in s or "timeout" in s
 
         def _do_attempt_raw(proto, server, port, tls_mode, user, px_used, attempt_to):
-            # FIX ATTEMPT-COUNT-1: stamped HERE, immediately above the socket, so
-            # the set means "a connection was actually attempted" and nothing
-            # else. A 403 from the proxy hop, or a rung cut by the deadline,
-            # never lands in it.
             dialled_hosts.add(server)
             if proto == RUNG_IMAP:
                 if tls_mode == "ssl":
@@ -22473,19 +22322,6 @@ def _check_account_core(email, password, conf, domain, proxy_pool, thread_state,
                                 port=port, attempt_timeout=attempt_to)
 
         def do_attempt(proto, server, port, tls_mode, user, px_used, attempt_to, deadline_ts=None):
-            """Serialised per destination host, per proxy IP, per sub-user, globally.
-
-            v13.51: the gate OBJECTS are bound once and every release is guarded.
-            Releasing through a fresh lookup and letting the release raise meant a
-            rebuilt gate turned "released too many times" into the attempt's
-            result and ate the real one.
-
-            v13.52: attempt_to is clamped to the remaining window BEFORE the first
-            gate is taken.  Each wait used to get the full _gate_wait(attempt_to)
-            on its own, so three contended gates in sequence could spend more than
-            the rung's whole slice before a single byte was dialled - which is what
-            the "N rung(s) not attempted" lines were reporting.
-            """
             if deadline_ts is not None:
                 _rem = deadline_ts - time.time()
                 attempt_to = max(2.5, min(attempt_to, _rem)) if _rem > 1.0 else 2.0
