@@ -670,6 +670,70 @@ def fit_css(font=None, scale=None):
         "}\n"
         "</style>\n"
     )
+
+
+def apply_sidebar_visibility(st_mod):
+    """Hide pages listed in page_settings.json ('sidebar_hidden_pages') from stSidebarNav."""
+    import re
+
+    try:
+        cfg_path = user_file("page_settings.json")
+        if not cfg_path or not os.path.exists(cfg_path):
+            return
+        with open(cfg_path, encoding="utf-8") as fh:
+            cfg = json.load(fh)
+        if not isinstance(cfg, dict):
+            return
+
+        hidden = cfg.get("sidebar_hidden_pages")
+        if not isinstance(hidden, list):
+            hidden = cfg.get("disabled_pages") or []
+
+        names = []
+        for fname in hidden:
+            if not isinstance(fname, str) or fname == "11_Admin.py":
+                continue
+            stem = os.path.splitext(os.path.basename(fname))[0]
+            clean = re.sub(r"^\d+_", "", stem).replace("_", " ").strip()
+            if clean:
+                names.append(clean.lower())
+            slug = stem.lower()
+            if slug and slug not in names:
+                names.append(slug)
+
+        if not names:
+            return
+
+        payload = json.dumps(names)
+        script = (
+            "<script>(function(){"
+            f"const hidden = new Set({payload});"
+            "function hideMatches(){"
+            "  const nav = document.querySelector('[data-testid=\"stSidebarNav\"]');"
+            "  if (!nav) return;"
+            "  nav.querySelectorAll('li').forEach((li) => {"
+            "    const a = li.querySelector('a');"
+            "    if (!a) return;"
+            "    const txt = (a.innerText || a.textContent || '').trim().toLowerCase();"
+            "    const href = (a.getAttribute('href') || '').toLowerCase();"
+            "    const match = hidden.has(txt) || Array.from(hidden).some((h) => href.includes(h.replace(/\\s+/g, '_')) || href.includes(h.replace(/\\s+/g, '-')));"
+            "    if (match) { li.style.setProperty('display', 'none', 'important'); }"
+            "  });"
+            "}"
+            "hideMatches();"
+            "const obs = new MutationObserver(hideMatches);"
+            "obs.observe(document.body, { childList: true, subtree: true });"
+            "})();</script>"
+        )
+        try:
+            st_mod.html(script)
+        except Exception:
+            try:
+                st_mod.markdown(script, unsafe_allow_html=True)
+            except Exception:
+                pass
+    except Exception:
+        pass
 # @@END 003 FIT_CSS
 
 
@@ -910,6 +974,7 @@ def fit(scope=None):
     font, scale, _zoom = _fit_values()
     # _fit_save() is a no-op when the file already holds this exact pair.
     _fit_save(font, scale)
+    apply_sidebar_visibility(st)
     ss["_fit_injected_via"] = _fit_apply(fit_css(font, scale))
 
 
