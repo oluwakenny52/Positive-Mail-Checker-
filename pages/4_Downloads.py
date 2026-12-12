@@ -936,8 +936,7 @@ if _tr:
                f"sources or a filter to take the rest.")
 
 if not sel:
-    st.info("Nothing matched. Widen the sources or clear a filter.")
-    st.stop()
+    st.info("Nothing matched yet. Pick a source in the sidebar, clear a filter, or paste addresses directly in the Mail Sorter tab.")
 
 st.markdown("#### Preview (first 60 lines)")
 st.code("\n".join(text.splitlines()[:60]) or "(empty)", language="text")
@@ -949,6 +948,7 @@ st.download_button(
     mime="text/plain",
     type="primary",
     width="stretch",
+    disabled=not sel,
 )
 # @@END 012 BUILD
 
@@ -963,7 +963,7 @@ with tab_txt:
     st.caption("Exactly what the download button produces. The copy icon is top-right. "
                "The box scrolls - the page does not grow to 200k lines.")
     with st.container(height=420):
-        st.code(text, language="text")
+        st.code(text or "(empty)", language="text")
 
 with tab_csv:
     sep_choice = st.radio("CSV separator", ["comma", "semicolon", "tab"], horizontal=True,
@@ -972,7 +972,7 @@ with tab_csv:
     ctext = _csv_of(sel, _sep)
     st.download_button("⬇️ Download CSV", data=ctext.encode("utf-8"),
                        file_name=fname.rsplit(".", 1)[0] + ".csv",
-                       mime="text/csv", width="stretch")
+                       mime="text/csv", width="stretch", disabled=not sel)
     st.code("\n".join(ctext.splitlines()[:30]), language="text")
 
 with tab_json:
@@ -980,12 +980,12 @@ with tab_json:
     jtext = _json_of(sel, lines=jl)
     st.download_button("⬇️ Download JSON", data=jtext.encode("utf-8"),
                        file_name=fname.rsplit(".", 1)[0] + (".jsonl" if jl else ".json"),
-                       mime="application/json", width="stretch")
-    st.code("\n".join(jtext.splitlines()[:30]), language="text")
+                       mime="application/json", width="stretch", disabled=not sel)
+    st.code("\n".join(jtext.splitlines()[:30]) or "(empty)", language="text")
 
 with tab_zip:
     st.caption("One archive containing the template file, CSV, JSON and a per-status split.")
-    if st.button("Build ZIP", type="primary"):
+    if st.button("Build ZIP", type="primary", disabled=not sel):
         buf = io.BytesIO()
         with zipfile.ZipFile(buf, "w", zipfile.ZIP_DEFLATED) as z:
             z.writestr(fname, text)
@@ -1003,6 +1003,8 @@ with tab_zip:
         st.download_button("⬇️ Download ZIP", data=_z[0], file_name=_z[1],
                            mime="application/zip", width="stretch")
         st.caption(f"{len(_z[0]):,} bytes ready - built from the rows currently on screen.")
+    elif not sel:
+        st.caption("No rows captured yet. Select or capture results first to build a ZIP.")
     else:
         st.caption("Press Build ZIP. It stays built until you change a setting.")
 
@@ -1010,14 +1012,17 @@ with tab_break:
     by = {}
     for r in sel:
         by.setdefault(r["status"], []).append(r)
-    for tag in sorted(by, key=lambda t: -_STATUS_RANK.get(t, 0)):
-        with st.expander(f"{tag} — {len(by[tag])} row(s)"):
-            body = "\n".join(r["line"] for r in by[tag])
-            st.download_button(f"⬇️ {tag}.txt", data=body.encode("utf-8"),
-                               file_name=f"{TAG_FILE_SAFE(tag)}_{len(by[tag])}.txt",
-                               mime="text/plain", key=f"dl_{tag}")
-            with st.container(height=320):
-                st.code(body, language="text")
+    if not by:
+        st.info("No rows captured yet. Per-status splits will appear here once results are available.")
+    else:
+        for tag in sorted(by, key=lambda t: -_STATUS_RANK.get(t, 0)):
+            with st.expander(f"{tag} — {len(by[tag])} row(s)"):
+                body = "\n".join(r["line"] for r in by[tag])
+                st.download_button(f"⬇️ {tag}.txt", data=body.encode("utf-8"),
+                                   file_name=f"{TAG_FILE_SAFE(tag)}_{len(by[tag])}.txt",
+                                   mime="text/plain", key=f"dl_{tag}")
+                with st.container(height=320):
+                    st.code(body, language="text")
 
 # --------------------------------------------------------------------------
 # v13.79 WAVE 7 - MAIL SORTER
@@ -1050,11 +1055,6 @@ with tab_sort:
             _paste_txt = st.text_area("Pasted addresses", height=160,
                                       key="ex_sort_paste",
                                       placeholder="someone@example.com:password")
-            # v13.86: KEEP THEM APART. Pasted rows used to be merged into the
-            # selection's groups, so a 2-line paste disappeared inside 4000 system
-            # rows and there was no way to export just what was typed. On, the
-            # pasted set is grouped on its own and every group is prefixed, so it
-            # sorts by the same key and still never mixes. ON is the default now.
             _apart = st.toggle(
                 "Keep pasted rows in their own group", value=True,
                 key="ex_sort_apart",
@@ -1070,10 +1070,6 @@ with tab_sort:
             st.caption("**%d** pasted row(s) %s." %
                        (len(_pasted), "kept apart" if _apart else "added to this sort"))
         _sort_rows = list(sel) + _pasted
-
-        if not _sort_rows:
-            st.info("Nothing to sort yet - pick a source above, or paste a list here.")
-            st.stop()
 
         # ---- teach a domain its country -----------------------------------
         with st.expander("Teach a domain its country", expanded=False):
@@ -1130,7 +1126,7 @@ with tab_sort:
                 "Network lookups per press", 0, 200, 40, 10, key="ex_auto_netcap")
             _aa1, _aa2 = st.columns(2)
             with _aa1:
-                if st.button("Run auto-assign", width="stretch"):
+                if st.button("Run auto-assign", width="stretch", disabled=not _sort_rows):
                     _bar = st.progress(0.0, text="working")
 
                     def _aprog(n, total, dom, ok):
@@ -1215,8 +1211,7 @@ with tab_sort:
                        f"Raise it to take them.")
 
         if not _groups:
-            st.info("Nothing grouped - the selection and the paste box are both "
-                    "empty.")
+            st.info("Nothing to sort yet - pick a source above, or paste a list in the expander above.")
         else:
             st.caption("Group sizes, in the order they would be written:")
             st.dataframe(
