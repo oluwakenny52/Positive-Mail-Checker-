@@ -91,6 +91,17 @@ if hasattr(audit_log, "install"):
 
 auth.require(st, "Unlock Mailbox Reader")
 
+try:
+    _page_cfg_path = user_file("page_settings.json")
+    if os.path.exists(_page_cfg_path):
+        with open(_page_cfg_path, "r", encoding="utf-8") as _pf:
+            _page_cfg = json.load(_pf)
+        if os.path.basename(__file__) in _page_cfg.get("disabled_pages", []):
+            st.error("🚫 This page has been disabled by the administrator.")
+            st.stop()
+except Exception:
+    pass
+
 # DISPLAY FIT MUST BE SEEDED BEFORE auth.fit() BUILDS ITS SLIDERS.
 # The full panel restore is in block 013 and cannot move here - it validates the
 # scope lists against mb_folders, which block 013 creates. But fit() runs right
