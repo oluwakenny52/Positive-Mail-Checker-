@@ -164,32 +164,10 @@ if hasattr(audit_log, "install"):
 
 auth.require(st, "Unlock Notifications")
 
-_DEFAULT_DISABLED_PAGES = {
-    "1_Notifications.py",
-    "2_Diagnostics.py",
-    "5_Blocks.py",
-    "6_User_Guide.py",
-    "7_Logs.py",
-    "8_Breach.py",
-    "9_AI.py",
-    "10_Debug.py",
-}
-
-try:
-    _page_cfg_path = auth.user_file("page_settings.json")
-    _disabled_pages = set(_DEFAULT_DISABLED_PAGES)
-    if _page_cfg_path and os.path.exists(_page_cfg_path):
-        with open(_page_cfg_path, "r", encoding="utf-8") as _pf:
-            _page_cfg = json.load(_pf)
-        if isinstance(_page_cfg, dict) and isinstance(_page_cfg.get("disabled_pages"), list):
-            _disabled_pages = set(_page_cfg["disabled_pages"])
-    if os.path.basename(__file__) in _disabled_pages:
-        st.error("🚫 This page has been disabled by the administrator.")
-        st.stop()
-except Exception:
-    if os.path.basename(__file__) in _DEFAULT_DISABLED_PAGES:
-        st.error("🚫 This page has been disabled by the administrator.")
-        st.stop()
+# v13.86 FIX PAGE-GATE: ONE call, owned by auth.py, and it sits BEFORE fit(),
+# fit_panel() and the notify import - so a disabled page starts nothing. The
+# nine-line inline copy that used to live here is gone.
+auth.page_gate(st, os.path.basename(__file__), "Notifications")
 
 auth.fit(st)                        # CSS only, before the first widget
 
