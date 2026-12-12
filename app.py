@@ -3171,20 +3171,19 @@ def _reset_theme():
     save_theme(d)
 
 
+# v13.86 FIX NAV-HIDE: THIS EMITTER NEVER MATCHED. It built
+#     a[href*="1_Notifications.py"]
+# from the FILENAME, but the sidebar href is the page NAME with the numeric
+# prefix stripped ("/Notifications"), so not one rule ever applied and a page you
+# had hidden stayed in the slide-out bar. _safe_name was computed and never used.
+#
+# auth.apply_sidebar_visibility() owns the token list now: it strips the number,
+# emits the underscore and hyphen forms, matches case-insensitively with href$=,
+# hides the whole row with :has(), and covers DISABLED pages as well as
+# sidebar-hidden ones - a disabled page is always hidden. One implementation, in
+# one place, used by every page through auth.fit() and by this block.
 try:
-    _page_cfg_path = user_file("page_settings.json")
-    if os.path.exists(_page_cfg_path):
-        with open(_page_cfg_path, "r", encoding="utf-8") as _pf:
-            _page_cfg = json.load(_pf)
-        _disabled = _page_cfg.get("disabled_pages", [])
-        if _disabled:
-            _css = "<style>\n"
-            for _p in _disabled:
-                _safe_name = _p.replace(".py", "").replace("_", " ")
-                # Hides the sidebar link for the specific page
-                _css += f'[data-testid="stSidebarNav"] a[href*="{_p}"] {{ display: none !important; }}\n'
-            _css += "</style>"
-            str_lit.markdown(_css, unsafe_allow_html=True)
+    auth.apply_sidebar_visibility(str_lit)
 except Exception:
     pass
 # @@END 031 THEME_DATA
