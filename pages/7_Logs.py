@@ -169,13 +169,13 @@ _CSS_TMPL = """
         font-family: ui-monospace, SFMono-Regular, Menlo, monospace;
     }
     .block-container, [data-testid="stMainBlockContainer"] {
-        padding-top: 1.2rem !important; padding-bottom: 2rem !important;
+        padding-top: 2.25rem !important; padding-bottom: 2rem !important;
         max-width: 1150px !important;
     }
     @media (max-width: 820px) {
         .block-container, [data-testid="stMainBlockContainer"] {
-            padding-top: 0.55rem !important;
-            padding-left: 0.7rem !important; padding-right: 0.7rem !important;
+            padding-top: 3.25rem !important;
+            padding-left: 0.75rem !important; padding-right: 0.75rem !important;
         }
         .lg-hero { padding: 12px 14px !important; }
         .lg-hero h1 { font-size: 1.15rem !important; }
@@ -193,28 +193,10 @@ st.markdown(_CSS, unsafe_allow_html=True)
 # @@END 004 CSS
 
 # @@BLOCK 005 HERO deps=004
-st.markdown(
-    '<div class="lg-hero"><h1>📜 Full Log &amp; Operator Trace</h1>'
-    '<p>Every line the engine produced, every dial it made, the boot ledger and the '
-    'run record - for THIS user only. Read-only. Opening this page ends a live run; '
-    'that is a Streamlit rerun, not a crash.</p></div>',
-    unsafe_allow_html=True,
-)
-
 import importlib
 
 import auth
 
-# v13.48: ledger. page() before the gate, install() before require() and before
-# fit_panel so this page's own controls are recorded too.
-#
-# FIX AU-1 (v13.49): a module imported before a redeploy stays in sys.modules and
-# keeps answering with the OLD shape. audit_log gained page() at 02:25, two hours
-# after this process had already imported it at 00:42, so this page died on the
-# next line with AttributeError - and install() below never ran, which is why the
-# ledger only ever held button presses and never a single slider. Same hasattr +
-# reload guard auth and runstate already use; both calls are optional, so a reload
-# that also fails degrades to "no ledger" instead of a dead page.
 import audit_log as _audit
 
 if not (hasattr(_audit, "page") and hasattr(_audit, "install")):
@@ -227,11 +209,6 @@ audit_log = _audit
 if hasattr(audit_log, "page"):
     audit_log.page("pages/7_Logs.py")
 
-# FIX 5a (v13.53): INSTALL BEFORE require(), exactly as app.py block 007 does.
-# require() calls st.stop() while the page is locked, so an install() placed
-# after it never runs on a locked page at all - and the Unlock box is then built
-# by an unwrapped function and is invisible to the ledger. _path() resolves
-# user_file() at WRITE time, so installing early costs nothing.
 if hasattr(audit_log, "install"):
     audit_log.install(st, "pages/7_Logs.py")
 
@@ -258,14 +235,24 @@ try:
         if isinstance(_page_cfg, dict) and isinstance(_page_cfg.get("disabled_pages"), list):
             _disabled_pages = set(_page_cfg["disabled_pages"])
     if os.path.basename(__file__) in _disabled_pages:
+        st.markdown("### 📜 Full Log & Operator Trace")
         st.error("🚫 This page has been disabled by the administrator.")
         st.stop()
 except Exception:
     if os.path.basename(__file__) in _DEFAULT_DISABLED_PAGES:
+        st.markdown("### 📜 Full Log & Operator Trace")
         st.error("🚫 This page has been disabled by the administrator.")
         st.stop()
 
 auth.fit(st)                        # CSS only, before the first widget
+
+st.markdown(
+    '<div class="lg-hero"><h1>📜 Full Log &amp; Operator Trace</h1>'
+    '<p>Every line the engine produced, every dial it made, the boot ledger and the '
+    'run record - for THIS user only. Read-only. Opening this page ends a live run; '
+    'that is a Streamlit rerun, not a crash.</p></div>',
+    unsafe_allow_html=True,
+)
 
 auth.fit_panel(st)                  # the controls; collapsed until tapped
 
