@@ -230,6 +230,33 @@ def user_dir(name=""):
 
 
 # @@BLOCK 002 GATE deps=001
+# v13.86 FIX PAGE-GATE: THE DISABLED SET LIVED IN NINE COPIES.
+# Every page carried its own _DEFAULT_DISABLED_PAGES literal and its own nine-line
+# reader, pages/3_Mailbox_Reader.py wrapped its copy in `except Exception: pass`
+# with NO default set at all, and pages/11_Admin.py had no check at all. A corrupt
+# or half-written page_settings.json therefore ran every page, and nine literals
+# could drift apart with nothing to notice.
+#
+# One owner now: PAGE_ORDER, PAGE_DEFAULT_ON, page_settings(), page_enabled(),
+# page_gate() and write_page_settings(). A page calls
+#
+#     auth.page_gate(st, os.path.basename(__file__), "<Title>")
+#
+# once, immediately after require() and BEFORE fit()/fit_panel() and before any
+# import of a heavy module - so a disabled page renders a notice, starts no
+# thread, ticks no watchdog and paints no stylesheet. It is also the only place
+# that knows an unknown page name must stay ENABLED, so a page added later works
+# before anyone edits a list.
+PAGE_ADMIN = "11_Admin.py"
+PAGE_ORDER = ("1_Notifications.py", "2_Diagnostics.py", "3_Mailbox_Reader.py",
+              "4_Downloads.py", "5_Blocks.py", "6_User_Guide.py", "7_Logs.py",
+              "8_Breach.py", "9_AI.py", "10_Debug.py", PAGE_ADMIN)
+# The three that ship enabled. Everything else ships disabled, and the Admin page
+# can never be disabled - it is the only way back to this panel.
+PAGE_DEFAULT_ON = frozenset({"3_Mailbox_Reader.py", "4_Downloads.py", PAGE_ADMIN})
+PAGE_DEFAULT_DISABLED = tuple(p for p in PAGE_ORDER if p not in PAGE_DEFAULT_ON)
+
+
 def _flash(st, outcome, text):
     """Report a press through the ledger when it is present, else directly."""
     try:
@@ -563,6 +590,148 @@ def admin_panel(st):
                                    "until a new one is created - and the new key gets "
                                    "a new prefix, so every existing file is orphaned.")
                 st.rerun()
+
+
+# ---------------------------------------------------------------------------
+# PAGE GATE - the disabled set, and the one call every page makes
+# ---------------------------------------------------------------------------
+def _page_key(fname):
+    """A bare page filename from a path, or '' for anything unusable."""
+    try:
+        return os.path.basename(str(fname or "")).strip()
+    except Exception:
+        return ""
+
+
+def _page_list(raw, default):
+    """Sanitise a stored list into PAGE_ORDER order, Admin removed, deduped."""
+    if not isinstance(raw, (list, tuple)):
+        return list(default)
+    out = []
+    for p in raw:
+        p = _page_key(p)
+        if p in PAGE_ORDER and p != PAGE_ADMIN and p not in out:
+            out.append(p)
+    return out
+
+
+def page_settings_path():
+    """This user's page_settings.json. Never bare - see _anon_id()."""
+    try:
+        return user_file("page_settings.json")
+    except Exception:
+        return ""
+
+
+def page_settings():
+    """{'disabled_pages': [...], 'sidebar_hidden_pages': [...]} for THIS user.
+
+    Never raises, and always returns both keys. An absent file, a half-written
+    one or a non-dict all fall back to the shipped defaults rather than to "on",
+    which is what the nine inline copies got wrong.
+    """
+    disabled = list(PAGE_DEFAULT_DISABLED)
+    hidden = list(PAGE_DEFAULT_DISABLED)
+    path = page_settings_path()
+    data = {}
+    if path:
+        try:
+            if os.path.exists(path):
+                with open(path, encoding="utf-8") as fh:
+                    loaded = json.load(fh)
+                if isinstance(loaded, dict):
+                    data = loaded
+        except Exception:
+            data = {}
+    if "disabled_pages" in data:
+        disabled = _page_list(data.get("disabled_pages"), PAGE_DEFAULT_DISABLED)
+    if "sidebar_hidden_pages" in data:
+        hidden = _page_list(data.get("sidebar_hidden_pages"), PAGE_DEFAULT_DISABLED)
+    else:
+        # A file written before the split carried only disabled_pages; a disabled
+        # page was also hidden, so that is what the absence means.
+        hidden = list(disabled)
+    return {"disabled_pages": disabled, "sidebar_hidden_pages": hidden}
+
+
+def write_page_settings(disabled, hidden):
+    """Persist both lists atomically. Returns the path, or ''.
+
+    Atomic because the gate reads this file on every single page load, including
+    while a save is in flight.
+    """
+    path = page_settings_path()
+    if not path:
+        return ""
+    payload = {"disabled_pages": _page_list(disabled, ()),
+               "sidebar_hidden_pages": _page_list(hidden, ())}
+    try:
+        folder = os.path.dirname(path)
+        if folder:
+            os.makedirs(folder, exist_ok=True)
+        tmp = path + ".tmp"
+        with open(tmp, "w", encoding="utf-8") as fh:
+            json.dump(payload, fh, indent=2)
+        os.replace(tmp, path)
+    except Exception:
+        pass
+    return path
+
+
+def page_enabled(fname=None):
+    """True when `fname` may run for this user.
+
+    Admin is always on. A name outside PAGE_ORDER is on, so a page added later
+    works before anyone edits a list.
+    """
+    name = _page_key(fname)
+    if not name or name == PAGE_ADMIN or name not in PAGE_ORDER:
+        return True
+    return name not in page_settings()["disabled_pages"]
+
+
+def page_gate(st, fname=None, title=None):
+    """Stop a disabled page dead. Call once, right after require().
+
+    Returns True when the page may continue. When it may not, it hides the nav
+    links, paints the notice, offers the Admin page and calls st.stop() - so no
+    fit(), no fit_panel(), no module import, no thread and no watchdog tick of
+    that page runs at all. This is a gate, not a decoration: it is placed before
+    everything the page would otherwise do.
+    """
+    name = _page_key(fname)
+    if page_enabled(name):
+        return True
+
+    try:
+        apply_sidebar_visibility(st)
+    except Exception:
+        pass
+
+    label = str(title or name).replace(".py", "").replace("_", " ").strip()
+    html = (
+        '<div style="border:1px solid rgba(255,255,255,.14);'
+        'border-left:5px solid #f59e0b;border-radius:12px;'
+        'padding:16px 18px;margin:2px 0 12px;">'
+        '<div style="font-size:1.15rem;font-weight:800;">'
+        '\U0001f6ab This page is disabled</div>'
+        '<div style="font-size:.86rem;opacity:.9;margin-top:6px;">'
+        + label.replace("<", "&lt;") +
+        ' is turned off for this account. Nothing on it is running - no imports, '
+        'no stylesheet, no watchdog, no background thread - because it is not '
+        'meant to run.</div></div>'
+    )
+    try:
+        st.markdown(html, unsafe_allow_html=True)
+    except Exception:
+        pass
+    try:
+        st.page_link("pages/" + PAGE_ADMIN, label="\U0001f6e0 Open Page Control",
+                     width="stretch")
+    except Exception:
+        st.caption("Page Control lives at pages/%s" % PAGE_ADMIN)
+    st.caption("Enable it again on the Page Control page, then reopen this one.")
+    st.stop()
 # @@END 002 GATE
 
 
@@ -672,48 +841,62 @@ def fit_css(font=None, scale=None):
     )
 
 
-def apply_sidebar_visibility(st_mod):
-    """Hide pages listed in page_settings.json ('sidebar_hidden_pages') from stSidebarNav."""
+def _nav_tokens(fnames):
+    """href tokens for a list of page filenames.
+
+    v13.86 FIX NAV-HIDE: the tokens are built from the page NAME, not the
+    filename, because Streamlit's href is the name with the numeric prefix
+    stripped ("/Notifications"). The old admin copy matched
+    href*="1_Notifications.py" and app.py block 031 matched the same shape, so
+    not one rule ever applied. Underscore and hyphen forms are both emitted, and
+    every rule matches with the case-insensitive `i` flag.
+    """
     import re
+    tokens = []
+    for fname in fnames:
+        if not isinstance(fname, str):
+            continue
+        name = _page_key(fname)
+        if not name or name == PAGE_ADMIN:
+            continue
+        stem = os.path.splitext(name)[0]
+        clean = re.sub(r"^\d+_", "", stem).replace("_", " ").strip()
+        for raw in (clean.replace(" ", "_"), clean.replace(" ", "-")):
+            val = raw.strip().lower().replace('"', "")
+            if val and val not in tokens:
+                tokens.append(val)
+    return tokens
 
+
+def apply_sidebar_visibility(st_mod):
+    """Hide DISABLED and sidebar-hidden pages from stSidebarNav.
+
+    v13.86 FIX NAV-HIDE: this read only 'sidebar_hidden_pages', so a page that
+    was disabled but not ticked hidden stayed in the slide-out bar - the exact
+    report this fixes. The union of both lists is hidden now, and a disabled page
+    is hidden whether or not anyone ticked the box.
+
+    `href$=` and not `href*=` for the short tokens: page 9's href is "/AI" and
+    "ai" is a substring of "/Mailbox_Reader", so a bare `*=` hid the Reader as
+    well whenever the AI page was hidden. `$=` anchors on the end; the substring
+    form is kept only for tokens long enough not to collide.
+    """
     try:
-        cfg_path = user_file("page_settings.json")
-        if not cfg_path or not os.path.exists(cfg_path):
-            return
-        with open(cfg_path, encoding="utf-8") as fh:
-            cfg = json.load(fh)
-        if not isinstance(cfg, dict):
-            return
-
-        hidden = cfg.get("sidebar_hidden_pages")
-        if not isinstance(hidden, list):
-            hidden = cfg.get("disabled_pages") or []
-
-        tokens = []
-        for fname in hidden:
-            if not isinstance(fname, str) or fname == "11_Admin.py":
-                continue
-            stem = os.path.splitext(os.path.basename(fname))[0]
-            clean = re.sub(r"^\d+_", "", stem).replace("_", " ").strip()
-            for raw in (stem, clean, clean.replace(" ", "_"), clean.replace(" ", "-")):
-                val = raw.strip().lower()
-                if val and val not in tokens:
-                    tokens.append(val)
-
+        cfg = page_settings()
+        tokens = _nav_tokens(list(cfg.get("disabled_pages") or [])
+                             + list(cfg.get("sidebar_hidden_pages") or []))
         if not tokens:
             return
-
+        nav = '[data-testid="stSidebarNav"]'
         rules = []
         for tok in tokens:
-            safe = tok.replace('"', "")
-            rules.append(
-                f'[data-testid="stSidebarNav"] li a[href*="{safe}" i], '
-                f'[data-testid="stSidebarNav"] a[href*="{safe}" i] {{ display: none !important; }}'
-            )
-            rules.append(
-                f'[data-testid="stSidebarNav"] li:has(a[href*="{safe}" i]) {{ display: none !important; }}'
-            )
-
+            sel = [f'{nav} a[href$="{tok}" i]', f'{nav} a[href$="{tok}/" i]',
+                   f'{nav} li:has(a[href$="{tok}" i])',
+                   f'{nav} li:has(a[href$="{tok}/" i])']
+            if len(tok) >= 6:
+                sel += [f'{nav} a[href*="{tok}" i]',
+                        f'{nav} li:has(a[href*="{tok}" i])']
+            rules.append(", ".join(sel) + " { display: none !important; }")
         css = "<style>\n" + "\n".join(rules) + "\n</style>"
         try:
             st_mod.markdown(css, unsafe_allow_html=True)
@@ -1039,6 +1222,47 @@ def _selftest() -> None:
     check("user_file('') is not empty", lambda: bool(user_file("")))
     check("user_file('') has no separator", lambda: "_" not in user_file(""))
     check("user_dir is under data/", lambda: user_dir().startswith("data/"))
+
+    # ---- the page gate: one owner, Admin exempt, unknown names on --------
+    # v13.86 FIX PAGE-GATE. Nine inline copies existed before this, one of them
+    # with no default set and one page with no check at all.
+    check("page_gate is callable", lambda: callable(page_gate))
+    check("page_enabled is callable", lambda: callable(page_enabled))
+    check("write_page_settings is callable", lambda: callable(write_page_settings))
+    check("admin is never disabled", lambda: page_enabled(PAGE_ADMIN) is True)
+    check("admin is exempt from the default set",
+          lambda: PAGE_ADMIN not in PAGE_DEFAULT_DISABLED)
+    check("the default set covers eight pages",
+          lambda: len(PAGE_DEFAULT_DISABLED) == 8)
+    check("the default set is every page but the three",
+          lambda: set(PAGE_DEFAULT_DISABLED)
+          == set(PAGE_ORDER) - set(PAGE_DEFAULT_ON))
+    check("on and disabled never overlap",
+          lambda: not (set(PAGE_DEFAULT_ON) & set(PAGE_DEFAULT_DISABLED)))
+    check("an unknown page stays enabled", lambda: page_enabled("99_New.py") is True)
+    check("page key strips a path", lambda: _page_key("pages/9_AI.py") == "9_AI.py")
+    check("page key tolerates None", lambda: _page_key(None) == "")
+    check("settings always returns both lists",
+          lambda: set(page_settings()) == {"disabled_pages", "sidebar_hidden_pages"})
+    check("settings lists are lists",
+          lambda: isinstance(page_settings()["disabled_pages"], list)
+          and isinstance(page_settings()["sidebar_hidden_pages"], list))
+    check("admin is not in a settings list",
+          lambda: PAGE_ADMIN not in page_settings()["disabled_pages"])
+    check("page list drops admin and junk",
+          lambda: _page_list(["11_Admin.py", "nope.py", "9_AI.py"], ())
+          == ["9_AI.py"])
+    check("page list keeps order, drops duplicates",
+          lambda: _page_list(["7_Logs.py", "2_Diagnostics.py", "7_Logs.py"], ())
+          == ["2_Diagnostics.py", "7_Logs.py"])
+    check("page list falls back on junk",
+          lambda: _page_list("nope", ["9_AI.py"]) == ["9_AI.py"])
+    # The nav token must be the page NAME, not the filename - the whole fault.
+    check("nav token strips the number", lambda: _nav_tokens(["9_AI.py"]) == ["ai"])
+    check("nav token uses the underscore form",
+          lambda: "mailbox_reader" in _nav_tokens(["3_Mailbox_Reader.py"]))
+    check("nav token skips admin", lambda: _nav_tokens([PAGE_ADMIN]) == [])
+    check("nav token skips junk", lambda: _nav_tokens([None, 7]) == [])
 
     # ---- the unlock mark ------------------------------------------------
     # Art, wrapper, hold and the render path are four separate facts, so a
