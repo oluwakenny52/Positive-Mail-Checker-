@@ -236,7 +236,6 @@ if hasattr(audit_log, "install"):
     audit_log.install(st, "pages/7_Logs.py")
 
 auth.require(st, "Unlock Full Log")
-auth.fit(st)                        # CSS only, before the first widget
 from auth import user_file          # after the gate, so it binds the live module
 
 try:
@@ -249,6 +248,8 @@ try:
             st.stop()
 except Exception:
     pass
+
+auth.fit(st)                        # CSS only, before the first widget
 
 auth.fit_panel(st)                  # the controls; collapsed until tapped
 
@@ -556,7 +557,7 @@ _m5.metric("Resumable", len(LIVE_REC.get("remaining") or []))
 if not RUN_REC and not LIVE_REC and not LOGS and not STARTUP:
     st.info("No run recorded yet in this session and no files of yours on disk. "
             "Run the checker first, or press Re-read.")
-elif st_lit.session_state.get("run_active"):
+elif st.session_state.get("run_active"):
     st.caption("⚠ A run is marked active. If the log looks short, the loop was torn "
                "down by the page switch - the record is still on disk.")
 else:
@@ -579,12 +580,12 @@ _lg_fp = (len(FILTERED_LOGS), len(FILTERED_REPORTS), len(STARTUP), len(FILES),
           len(LIVE_REC.get("remaining") or []), search, order, bool(strict),
           bool(hide_history), tuple(status_filter or ()),
           bool(wrap), tuple(act_filter or ()), act_search, _act_sig)
-_lg_memo = st_lit.session_state.get("_lg_export") or {}
+_lg_memo = st.session_state.get("_lg_export") or {}
 if _lg_memo.get("fp") != _lg_fp or not _lg_memo.get("text"):
     _lg_memo = {"fp": _lg_fp, "text": _as_text()}
-    st_lit.session_state["_lg_export"] = _lg_memo
+    st.session_state["_lg_export"] = _lg_memo
 
-st_lit.download_button(
+st.download_button(
     "⬇️ Download the whole filtered log as .txt",
     data=_lg_memo["text"].encode("utf-8"),
     file_name="full_log_%s.txt" % datetime.now().strftime("%Y%m%d_%H%M%S"),
@@ -685,10 +686,10 @@ with _t_files:
             st.caption("No stamped result files yet. They appear the moment a run writes "
                        "its buckets.")
         
-        _fcache = st_lit.session_state.get("_lg_filecache")
+        _fcache = st.session_state.get("_lg_filecache")
         if not isinstance(_fcache, dict):
             _fcache = {}
-            st_lit.session_state["_lg_filecache"] = _fcache
+            st.session_state["_lg_filecache"] = _fcache
         _live_paths = set()
         for _p, _tag, _stamp in FILES:
             _live_paths.add(_p)
