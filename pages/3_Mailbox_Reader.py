@@ -91,16 +91,14 @@ if hasattr(audit_log, "install"):
 
 auth.require(st, "Unlock Mailbox Reader")
 
-try:
-    _page_cfg_path = user_file("page_settings.json")
-    if os.path.exists(_page_cfg_path):
-        with open(_page_cfg_path, "r", encoding="utf-8") as _pf:
-            _page_cfg = json.load(_pf)
-        if os.path.basename(__file__) in _page_cfg.get("disabled_pages", []):
-            st.error("🚫 This page has been disabled by the administrator.")
-            st.stop()
-except Exception:
-    pass
+# v13.86 FIX PAGE-GATE: THIS WAS THE WORST COPY OF THE NINE. It had no default
+# set at all and wrapped everything in `except Exception: pass`, so a missing,
+# corrupt or half-written page_settings.json meant the page ran regardless - and
+# a page with no default set ran when the file was absent, which is the state a
+# fresh clone is in. auth.page_gate() owns the rule now and stops here, before
+# the fit seed below, before fit(), and before hosts.py/mailview/ms_oauth are
+# imported in blocks 002-003.
+auth.page_gate(st, os.path.basename(__file__), "Mailbox Reader")
 
 # DISPLAY FIT MUST BE SEEDED BEFORE auth.fit() BUILDS ITS SLIDERS.
 # The full panel restore is in block 013 and cannot move here - it validates the
