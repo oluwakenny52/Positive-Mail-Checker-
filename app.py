@@ -26743,69 +26743,58 @@ else:
 # @@BLOCK 110 FOOTER deps=008,034
 section_title("🧭", "Navigation", f"{BUILD_TAG} - block edition")
 
-_n1, _n2, _n3, _n4, _n5 = str_lit.columns(5)
-with _n1:
-    try:
-        str_lit.page_link("pages/1_Notifications.py", label="🔔 Notifications",
-                          width="stretch")
-    except Exception:
-        str_lit.caption("Notifications lives at pages/1_Notifications.py")
-with _n2:
-    try:
-        str_lit.page_link("pages/2_Diagnostics.py", label="🔍 Diagnostics",
-                          width="stretch")
-    except Exception:
-        str_lit.caption("Diagnostics lives at pages/2_Diagnostics.py")
-with _n3:
-    try:
-        str_lit.page_link("pages/3_Mailbox_Reader.py", label="📥 Mailbox Reader",
-                          width="stretch")
-    except Exception:
-        str_lit.caption("Reader lives at pages/3_Mailbox_Reader.py")
-with _n4:
-    try:
-        str_lit.page_link("pages/4_Downloads.py", label="📦 Export Studio",
-                          width="stretch")
-    except Exception:
-        str_lit.caption("Export Studio lives at pages/4_Downloads.py")
-with _n5:
-    try:
-        str_lit.page_link("pages/8_Breach.py", label="🛡 Breach Exposure",
-                          width="stretch")
-    except Exception:
-        str_lit.caption("Breach Exposure lives at pages/8_Breach.py")
+_DEFAULT_DISABLED_NAV = {
+    "1_Notifications.py",
+    "2_Diagnostics.py",
+    "5_Blocks.py",
+    "6_User_Guide.py",
+    "7_Logs.py",
+    "8_Breach.py",
+    "9_AI.py",
+    "10_Debug.py",
+}
 
-_m1, _m2, _m3, _m4, _m5 = str_lit.columns(5)
-with _m1:
+
+def _nav_page_disabled(page_filename: str) -> bool:
     try:
-        str_lit.page_link("pages/5_Blocks.py", label="🧩 Block Inspector",
-                          width="stretch")
+        cfg_path = user_file("page_settings.json")
+        disabled = set(_DEFAULT_DISABLED_NAV)
+        if cfg_path and os.path.exists(cfg_path):
+            with open(cfg_path, "r", encoding="utf-8") as fh:
+                data = json.load(fh)
+            if isinstance(data, dict) and isinstance(data.get("disabled_pages"), list):
+                disabled = set(data["disabled_pages"])
+        return page_filename in disabled
     except Exception:
-        str_lit.caption("Block Inspector lives at pages/5_Blocks.py")
-with _m2:
-    try:
-        str_lit.page_link("pages/6_User_Guide.py", label="📖 User Guide",
-                          width="stretch")
-    except Exception:
-        str_lit.caption("User Guide lives at pages/6_User_Guide.py")
-with _m3:
-    try:
-        str_lit.page_link("pages/7_Logs.py", label="🧾 Logs",
-                          width="stretch")
-    except Exception:
-        str_lit.caption("Logs lives at pages/7_Logs.py")
-with _m4:
-    try:
-        str_lit.page_link("pages/9_AI.py", label="🤖 AI Classifier",
-                          width="stretch")
-    except Exception:
-        str_lit.caption("AI Classifier lives at pages/9_AI.py")
-with _m5:
-    try:
-        str_lit.page_link("pages/10_Debug.py", label="🩺 Debug Console",
-                          width="stretch")
-    except Exception:
-        str_lit.caption("Debug Console lives at pages/10_Debug.py")
+        return page_filename in _DEFAULT_DISABLED_NAV
+
+
+_NAV_ITEMS = [
+    ("pages/1_Notifications.py", "1_Notifications.py", "🔔 Notifications", "Notifications"),
+    ("pages/2_Diagnostics.py", "2_Diagnostics.py", "🔍 Diagnostics", "Diagnostics"),
+    ("pages/3_Mailbox_Reader.py", "3_Mailbox_Reader.py", "📥 Mailbox Reader", "Reader"),
+    ("pages/4_Downloads.py", "4_Downloads.py", "📦 Export Studio", "Export Studio"),
+    ("pages/8_Breach.py", "8_Breach.py", "🛡 Breach Exposure", "Breach Exposure"),
+    ("pages/5_Blocks.py", "5_Blocks.py", "🧩 Block Inspector", "Block Inspector"),
+    ("pages/6_User_Guide.py", "6_User_Guide.py", "📖 User Guide", "User Guide"),
+    ("pages/7_Logs.py", "7_Logs.py", "🧾 Logs", "Logs"),
+    ("pages/9_AI.py", "9_AI.py", "🤖 AI Classifier", "AI Classifier"),
+    ("pages/10_Debug.py", "10_Debug.py", "🩺 Debug Console", "Debug Console"),
+]
+
+_active_nav = [
+    item for item in _NAV_ITEMS if not _nav_page_disabled(item[1])
+]
+
+for _start in range(0, len(_active_nav), 5):
+    _chunk = _active_nav[_start:_start + 5]
+    _cols = str_lit.columns(5)
+    for _idx, (_page_path, _fname, _label, _fallback_name) in enumerate(_chunk):
+        with _cols[_idx]:
+            try:
+                str_lit.page_link(_page_path, label=_label, width="stretch")
+            except Exception:
+                str_lit.caption(f"{_fallback_name} lives at {_page_path}")
 
 str_lit.caption(
     f"Build {BUILD_TAG} · CFG {CFG_VERSION} · block edition. "
