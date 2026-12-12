@@ -3169,6 +3169,24 @@ def _reset_theme():
     str_lit.session_state["th_hero_sub"] = d["hero_sub"]
     str_lit.session_state["colorize_logs"] = d["colorize_logs"]
     save_theme(d)
+
+
+try:
+    _page_cfg_path = user_file("page_settings.json")
+    if os.path.exists(_page_cfg_path):
+        with open(_page_cfg_path, "r", encoding="utf-8") as _pf:
+            _page_cfg = json.load(_pf)
+        _disabled = _page_cfg.get("disabled_pages", [])
+        if _disabled:
+            _css = "<style>\n"
+            for _p in _disabled:
+                _safe_name = _p.replace(".py", "").replace("_", " ")
+                # Hides the sidebar link for the specific page
+                _css += f'[data-testid="stSidebarNav"] a[href*="{_p}"] {{ display: none !important; }}\n'
+            _css += "</style>"
+            str_lit.markdown(_css, unsafe_allow_html=True)
+except Exception:
+    pass
 # @@END 031 THEME_DATA
 
 # @@BLOCK 032 MOBILE_CSS deps=-
