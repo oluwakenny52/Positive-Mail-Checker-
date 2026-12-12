@@ -545,31 +545,35 @@ _m5.metric("Resumable", len(LIVE_REC.get("remaining") or []))
 if not RUN_REC and not LIVE_REC and not LOGS and not STARTUP:
     st.info("No run recorded yet in this session and no files of yours on disk. "
             "Run the checker first, or press Re-read.")
-elif st.session_state.get("run_active"):
+elif st_lit.session_state.get("run_active"):
     st.caption("⚠ A run is marked active. If the log looks short, the loop was torn "
                "down by the page switch - the record is still on disk.")
 else:
     st.caption("Showing your last run and your on-disk history. Nothing is truncated "
                "here: no line cap on the log, no row cap on the traces and no line cap "
-               "on a file. The only caps that still exist are the session retention "
-               "limits in app.py block 014, and they are 2000 / 5000 / 20000 lines.")
+               "on a file.")
 
-# v13.51: _as_text() builds the ENTIRE export - every log line, every trace,
-# every startup line, the whole action ledger - and st.download_button() was
-# handed the result on EVERY rerun, so every tap on this page re-serialised
-# megabytes before it could paint. The body is memoised on a cheap fingerprint;
-# the filter controls and the file list are part of it, so a change rebuilds.
+# Optimize fingerprint: don't read the whole file, just check its mtime and size
+try:
+    _act_path = audit_log._path() if hasattr(audit_log, "_path") else ""
+    if _act_path and os.path.exists(_act_path):
+        _st = os.stat(_act_path)
+        _act_sig = (_st.st_mtime, _st.st_size)
+    else:
+        _act_sig = (0, 0)
+except Exception:
+    _act_sig = (0, 0)
+
 _lg_fp = (len(FILTERED_LOGS), len(FILTERED_REPORTS), len(STARTUP), len(FILES),
           len(LIVE_REC.get("remaining") or []), search, order, bool(strict),
           bool(hide_history), tuple(status_filter or ()),
-          bool(wrap), tuple(act_filter or ()), act_search,
-          len(audit_log.entries(limit=audit_log.MAX_LINES)))
-_lg_memo = st.session_state.get("_lg_export") or {}
+          bool(wrap), tuple(act_filter or ()), act_search, _act_sig)
+_lg_memo = st_lit.session_state.get("_lg_export") or {}
 if _lg_memo.get("fp") != _lg_fp or not _lg_memo.get("text"):
     _lg_memo = {"fp": _lg_fp, "text": _as_text()}
-    st.session_state["_lg_export"] = _lg_memo
+    st_lit.session_state["_lg_export"] = _lg_memo
 
-st.download_button(
+st_lit.download_button(
     "⬇️ Download the whole filtered log as .txt",
     data=_lg_memo["text"].encode("utf-8"),
     file_name="full_log_%s.txt" % datetime.now().strftime("%Y%m%d_%H%M%S"),
@@ -631,9 +635,6 @@ with _t_boot:
 # @@END 012 TAB_BOOT
 
 # @@BLOCK 013 TAB_RECORD_FILES deps=008
-# FIX PG7-2 (v13.53): `io` WAS NEVER IMPORTED ON THIS PAGE.
-# The CSV block reached it as `__import__("io").StringIO()` on every rerun, while
-# the header imports csv and json normally. It is a real module import now.
 import io
 
 with _t_rec:
@@ -661,18 +662,6 @@ with _t_rec:
         st.caption("The full resumable queue is on the File history tab and in the .txt "
                    "export.")
 
-# FIX LOG-TAB-1 (v13.63): THE FILE HISTORY TAB WAS CREATED AND NEVER DRAWN INTO.
-# st.tabs() in block 010 makes six containers and block 013 used five of them, so
-# _t_files was a live tab with nothing inside it - the file list sat under Run
-# record instead and the tab read blank while the "My bucket files" metric happily
-# counted twelve. This block owns it now. The 400-line display cap is gone too: a
-# result file is small, and truncating it made the download the only way to reach
-# the end of one.
-#
-# v13.49: THE DOWNLOAD IS THE RAW FILE. _read_lines() drops '#' lines and blanks
-# so the display stays readable, and the download button was handed that filtered
-# list - every file downloaded here lost its "# Started: ... | Duration: ..."
-# header. The button reads the bytes now; only the display is filtered.
 with _t_files:
     if hide_history:
         st.caption("Hidden - untick 'Hide the file history tab' in the sidebar.")
@@ -684,13 +673,11 @@ with _t_files:
         if not FILES:
             st.caption("No stamped result files yet. They appear the moment a run writes "
                        "its buckets.")
-        # v13.51: every stamped file was read IN FULL on every rerun - twelve files
-        # per run, times every run, on each tap. Memoised on (mtime, size), so an
-        # unchanged file is not read twice and the list can grow.
-        _fcache = st.session_state.get("_lg_filecache")
+        
+        _fcache = st_lit.session_state.get("_lg_filecache")
         if not isinstance(_fcache, dict):
             _fcache = {}
-            st.session_state["_lg_filecache"] = _fcache
+            st_lit.session_state["_lg_filecache"] = _fcache
         _live_paths = set()
         for _p, _tag, _stamp in FILES:
             _live_paths.add(_p)
@@ -719,7 +706,6 @@ with _t_files:
                     file_name=os.path.basename(_p), mime="text/plain",
                     key="lg_dl_%s" % os.path.basename(_p))
                 st.code("\n".join(_lines), language="text")
-        # prune cache entries for files that are gone, so it cannot grow for ever
         for _old in [k for k in list(_fcache) if k not in _live_paths]:
             _fcache.pop(_old, None)
 
@@ -738,16 +724,8 @@ with _t_files:
 
 with _t_actions:
     st.caption("Every press and every control change recorded for YOUR user, newest "
-               "first, with the outcome the run reported. NO RESULT means the action "
-               "finished without saying anything - that is the one worth looking at. "
-               "PAGE is a page visit; CHANGED is a slider / toggle / checkbox / "
-               "selectbox move with the old -> new value. The ledger is capped at "
-               f"{audit_log.MAX_LINES} lines; the oldest are trimmed.")
-    st.caption("A rerun is not an outcome: a press that ends in flash() + rerun is "
-               "attributed to the message the NEXT run renders, and only closes as "
-               "NO RESULT if none arrives. A control change is written immediately - "
-               "it has no flash to wait for.")
-
+               "first, with the outcome the run reported.")
+    
     _act_rows = audit_log.entries(limit=audit_log.MAX_LINES)
     if act_filter:
         _act_rows = [a for a in _act_rows if a.get("outcome") in act_filter]
@@ -766,11 +744,8 @@ with _t_actions:
     _c4.metric("No result", sum(1 for a in _act_rows if a.get("outcome") == "NO RESULT"))
 
     if not _act_rows:
-        st.info("No presses recorded yet for this user"
-                + (" matching the filter." if (act_filter or act_search.strip()) else
-                   ". Use the app and they will appear here."))
+        st.info("No presses recorded yet for this user.")
     else:
-        # v13.49: PAGE and CHANGED added, INFO removed.
         _ACT_COLOUR = {"PAGE": "#8b5cf6", "OK": "#22c55e", "FAILED": "#ef4444",
                        "ERROR": "#fb7185", "WARN": "#facc15", "STOPPED": "#38bdf8",
                        "NO RESULT": "#e879f9", "CHANGED": "#22d3ee"}
