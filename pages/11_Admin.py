@@ -1,147 +1,120 @@
-import json
 import os
-import re
 import streamlit as st
 import auth
 
 st.set_page_config(page_title="Admin - Page Control", layout="wide")
+
 auth.require(st, "Admin Access")
+# Admin can never be disabled, so this returns at once - it is here so the page
+# follows the same contract as every other one.
+auth.page_gate(st, os.path.basename(__file__), "Page Control")
 
-ALL_PAGES = [
-    "1_Notifications.py", "2_Diagnostics.py", "3_Mailbox_Reader.py",
-    "4_Downloads.py", "5_Blocks.py", "6_User_Guide.py", "7_Logs.py",
-    "8_Breach.py", "9_AI.py", "10_Debug.py", "11_Admin.py"
-]
-
-DEFAULT_ON = {"3_Mailbox_Reader.py", "4_Downloads.py", "11_Admin.py"}
-DEFAULT_DISABLED = [p for p in ALL_PAGES if p not in DEFAULT_ON]
-DEFAULT_SIDEBAR_HIDDEN = list(DEFAULT_DISABLED)
-
-
-def _page_slug(filename: str) -> str:
-    stem = os.path.splitext(filename)[0]
-    stem = re.sub(r"^\d+_", "", stem)
-    return stem.replace("_", " ").strip().lower()
-
-
-def _hide_sidebar_pages(hidden_pages: list[str]) -> None:
-    slugs = [_page_slug(p) for p in hidden_pages if p != "11_Admin.py"]
-    if not slugs:
-        return
-    # Hide matching links in Streamlit's sidebar navigation list
-    selectors = []
-    for slug in slugs:
-        token = slug.replace(" ", "_")
-        selectors.append(f'[data-testid="stSidebarNav"] li:has(a[href*="{token}"])')
-        selectors.append(f'[data-testid="stSidebarNav"] a[href*="{token}"]')
-    st.markdown(
-        f"<style>{', '.join(selectors)} {{ display: none !important; }}</style>",
-        unsafe_allow_html=True,
-    )
-
-
-def _load_page_cfg(cfg_path: str) -> dict:
-    if cfg_path and os.path.exists(cfg_path):
-        try:
-            with open(cfg_path, "r", encoding="utf-8") as f:
-                data = json.load(f)
-            if isinstance(data, dict):
-                return data
-        except Exception:
-            pass
-    return {}
-
-
-def _save_page_cfg(cfg_path: str, cfg: dict, disabled: list[str], hidden: list[str]) -> None:
-    cfg["disabled_pages"] = [p for p in ALL_PAGES if p in disabled and p != "11_Admin.py"]
-    cfg["sidebar_hidden_pages"] = [p for p in ALL_PAGES if p in hidden and p != "11_Admin.py"]
-    if cfg_path:
-        os.makedirs(os.path.dirname(cfg_path) or ".", exist_ok=True)
-        with open(cfg_path, "w", encoding="utf-8") as f:
-            json.dump(cfg, f, indent=2)
-
-
-def _sync_widget_state(disabled: list[str], hidden: list[str]) -> None:
-    for p in ALL_PAGES:
-        if p == "11_Admin.py":
-            st.session_state[f"pg_en_{p}"] = True
-            st.session_state[f"pg_sb_{p}"] = False
-        else:
-            st.session_state[f"pg_en_{p}"] = p not in disabled
-            st.session_state[f"pg_sb_{p}"] = p in hidden
-
+auth.fit(st)                        # CSS only, before the first widget
 
 st.title("🛠 Page Control")
-st.caption("Open a page dropdown to enable or disable it and choose whether to hide it from the slide-out sidebar.")
+st.caption("Open a page dropdown to enable or disable it, and to choose whether it "
+           "is hidden from the slide-out sidebar.")
 
-_pcfg_path = auth.user_file("page_settings.json")
-_cfg = _load_page_cfg(_pcfg_path)
+# v13.86 FIX ADMIN-NAV: THIS PAGE NEVER CALLED auth.fit(), and the whole
+# sidebar-hide mechanism lives inside it - so on the one page where the toggle
+# is, nothing hid. Its own _hide_sidebar_pages() copy also matched
+# href*="mailbox_reader" without the case-insensitive flag and matched nothing.
+# fit() is called above now, apply_sidebar_visibility() is called after every
+# save, and the private copy is gone: one implementation, in auth.py.
+#
+# A disabled page is ALWAYS hidden as well, whether or not the box is ticked -
+# a disabled page that still sits in the nav is the report this fixes.
 
-if "disabled_pages" in _cfg and isinstance(_cfg["disabled_pages"], list):
-    _disabled = [p for p in _cfg["disabled_pages"] if p in ALL_PAGES and p != "11_Admin.py"]
-else:
-    _disabled = list(DEFAULT_DISABLED)
+_cfg = auth.page_settings()
+_disabled = list(_cfg["disabled_pages"])
+_hidden = list(_cfg["sidebar_hidden_pages"])
 
-if "sidebar_hidden_pages" in _cfg and isinstance(_cfg["sidebar_hidden_pages"], list):
-    _sidebar_hidden = [p for p in _cfg["sidebar_hidden_pages"] if p in ALL_PAGES and p != "11_Admin.py"]
-else:
-    _sidebar_hidden = list(DEFAULT_SIDEBAR_HIDDEN)
-
-# Initialize widget keys once if not already present
 if "_pg_ctrl_initialized" not in st.session_state:
-    _sync_widget_state(_disabled, _sidebar_hidden)
+    for _p in auth.PAGE_ORDER:
+        if _p == auth.PAGE_ADMIN:
+            st.session_state["pg_en_" + _p] = True
+            st.session_state["pg_sb_" + _p] = False
+        else:
+            st.session_state["pg_en_" + _p] = _p not in _disabled
+            st.session_state["pg_sb_" + _p] = _p in _hidden
     st.session_state["_pg_ctrl_initialized"] = True
 
-# Apply sidebar hiding for currently saved sidebar_hidden_pages
-_hide_sidebar_pages(_sidebar_hidden)
+_on = [p for p in auth.PAGE_ORDER if p != auth.PAGE_ADMIN
+       and st.session_state.get("pg_en_" + p, True)]
 
-top_c1, top_c2 = st.columns([1, 1])
-with top_c1:
-    if st.button("♻️ Reset to Defaults", use_container_width=True, key="reset_page_defaults_btn"):
-        _sync_widget_state(DEFAULT_DISABLED, DEFAULT_SIDEBAR_HIDDEN)
-        _save_page_cfg(_pcfg_path, _cfg, DEFAULT_DISABLED, DEFAULT_SIDEBAR_HIDDEN)
-        st.session_state["_pg_ctrl_msg"] = "Reset page settings to defaults."
-        st.rerun()
+_s1, _s2 = st.columns(2)
+_s1.metric("Pages enabled", len(_on))
+_s2.metric("Pages disabled", len(auth.PAGE_ORDER) - 1 - len(_on))
+
+if st.button("♻️ Reset to Defaults", width="stretch", key="reset_page_defaults_btn"):
+    for _p in auth.PAGE_ORDER:
+        if _p == auth.PAGE_ADMIN:
+            st.session_state["pg_en_" + _p] = True
+            st.session_state["pg_sb_" + _p] = False
+        else:
+            st.session_state["pg_en_" + _p] = _p not in auth.PAGE_DEFAULT_DISABLED
+            st.session_state["pg_sb_" + _p] = _p in auth.PAGE_DEFAULT_DISABLED
+    auth.write_page_settings(auth.PAGE_DEFAULT_DISABLED, auth.PAGE_DEFAULT_DISABLED)
+    st.session_state["_pg_ctrl_msg"] = "Reset page settings to defaults."
+    st.rerun()
 
 if st.session_state.get("_pg_ctrl_msg"):
     st.success(st.session_state.pop("_pg_ctrl_msg"))
 
+auth.fit_panel(st)                  # the controls; collapsed until tapped
+
 with st.form("page_control_form"):
     st.markdown("### Pages")
 
-    for p in ALL_PAGES:
-        with st.expander(p, expanded=False):
-            if p == "11_Admin.py":
-                st.checkbox(
-                    "Enabled (Page active)",
-                    value=True,
-                    disabled=True,
-                    key=f"pg_en_{p}",
-                    help="Admin page cannot be disabled.",
-                )
-                st.checkbox(
-                    "Hide from sidebar",
-                    value=False,
-                    disabled=True,
-                    key=f"pg_sb_{p}",
-                    help="Admin page cannot be hidden from the sidebar.",
-                )
+    for _p in auth.PAGE_ORDER:
+        with st.expander(_p, expanded=False):
+            if _p == auth.PAGE_ADMIN:
+                st.checkbox("Enabled (page active)", key="pg_en_" + _p,
+                            disabled=True,
+                            help="The Admin page cannot be disabled - it is the way back.")
+                st.checkbox("Hide from sidebar", key="pg_sb_" + _p,
+                            disabled=True,
+                            help="The Admin page cannot be hidden.")
+                st.caption("Always on and always in the nav.")
             else:
-                st.checkbox("Enabled (Page active)", key=f"pg_en_{p}")
-                st.checkbox("Hide from sidebar", key=f"pg_sb_{p}")
+                st.checkbox("Enabled (page active)", key="pg_en_" + _p,
+                            help="Off: the page opens on a notice and runs NOTHING - "
+                                 "no imports, no stylesheet, no watchdog, no thread.")
+                st.checkbox("Hide from sidebar", key="pg_sb_" + _p,
+                            help="Also drops it from the slide-out bar. A disabled "
+                                 "page is hidden automatically either way.")
 
-    if st.form_submit_button("💾 Save Page Settings", type="primary", use_container_width=True):
-        new_disabled = []
-        new_hidden = []
-        for p in ALL_PAGES:
-            if p == "11_Admin.py":
+    if st.form_submit_button("💾 Save Page Settings", type="primary",
+                             width="stretch"):
+        _new_disabled = []
+        _new_hidden = []
+        for _p in auth.PAGE_ORDER:
+            if _p == auth.PAGE_ADMIN:
                 continue
-            if not st.session_state.get(f"pg_en_{p}", True):
-                new_disabled.append(p)
-            if st.session_state.get(f"pg_sb_{p}", False):
-                new_hidden.append(p)
+            if not st.session_state.get("pg_en_" + _p, True):
+                _new_disabled.append(_p)
+            # disabled implies hidden, so the nav can never offer a dead page
+            if st.session_state.get("pg_sb_" + _p, False) or _p in _new_disabled:
+                _new_hidden.append(_p)
 
-        _save_page_cfg(_pcfg_path, _cfg, new_disabled, new_hidden)
-        _hide_sidebar_pages(new_hidden)
+        auth.write_page_settings(_new_disabled, _new_hidden)
+        auth.apply_sidebar_visibility(st)
         st.session_state["_pg_ctrl_msg"] = "Page settings saved."
         st.rerun()
+
+st.caption("Settings are stored per passkey, in that user's own "
+           "`page_settings.json`. One account's choices never touch another's.")
+
+st.markdown("---")
+_c1, _c2 = st.columns(2)
+with _c1:
+    try:
+        st.page_link("app.py", label="\u26a1 Back to the Checker", width="stretch")
+    except Exception:
+        st.caption("The checker lives at app.py")
+with _c2:
+    try:
+        st.page_link("pages/2_Diagnostics.py", label="\U0001f50d Diagnostics",
+                     width="stretch")
+    except Exception:
+        st.caption("Diagnostics lives at pages/2_Diagnostics.py")
