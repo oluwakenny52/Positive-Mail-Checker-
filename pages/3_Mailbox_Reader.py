@@ -1305,17 +1305,24 @@ def _reader_ui_save(force: bool = False) -> None:
 
 
 def _reader_scope_apply(scope: str) -> None:
-    """Focus a mail scope. A different scope clears the previous mail's edits."""
+    """Focus a mail scope. Merge edits rather than dropping earlier scopes."""
     prev = st.session_state.get("_reader_scope")
     st.session_state["_reader_scope"] = scope
     if prev == scope:
         return
+    store = st.session_state.get("_reader_bodies")
+    store = dict(store) if isinstance(store, dict) else {}
+    if prev:
+        prev_edits = {k: st.session_state[k] for k in _ui_body_keys()
+                      if isinstance(st.session_state.get(k), str)}
+        if prev_edits:
+            merged_prev = dict(store.get(prev) or {})
+            merged_prev.update(prev_edits)
+            store[prev] = merged_prev
     for k in _ui_body_keys():
         st.session_state.pop(k, None)
-    store = st.session_state.get("_reader_bodies")
-    store = store if isinstance(store, dict) else {}
     keep = store.get(scope) or {}
-    st.session_state["_reader_bodies"] = {scope: keep} if keep else {}
+    st.session_state["_reader_bodies"] = store
     for k, v in keep.items():
         if isinstance(k, str) and isinstance(v, str):
             st.session_state[k] = v
@@ -4575,20 +4582,18 @@ if hub_otp_open:
                 st.error(str(e))
 
     st.markdown("#### 🔒 Standalone Security & Card Message Stream")
-    # v13.86: the blacklist removed rows from the rendered list while the pager
-    # kept counting server matches, so a page where everything was filtered
-    # rendered blank with no explanation. The removed count is now stated and an
-    # all-filtered page says so instead of looking like a failed fetch.
     _otp_all_rows = st.session_state.otp_messages or []
     otp_msgs = [m for m in _otp_all_rows if not should_blacklist_message(m, otp_blacklist_input)]
     _otp_dropped = len(_otp_all_rows) - len(otp_msgs)
     otp_total = st.session_state.get("otp_total_matched_count", len(otp_msgs))
+    _otp_show_pager = bool(otp_msgs) or (_otp_dropped > 0 and otp_total > 0)
 
-    if len(otp_msgs) > 0:
+    if _otp_show_pager:
         otp_total_pages = max(1, math.ceil(otp_total / max(1, otp_page_size)))
         otp_curr_p = max(1, min(int(st.session_state.otp_current_page or 1), otp_total_pages))
         st.session_state.otp_current_page = otp_curr_p
 
+    if len(otp_msgs) > 0:
         st.markdown(f"**Showing Page {otp_curr_p} of {otp_total_pages} (Total Security Matches: {otp_total})**")
         if _otp_dropped:
             st.caption(f"{_otp_dropped} row(s) on this page were removed by the blacklist. The pager counts "
@@ -4618,8 +4623,6 @@ if hub_otp_open:
 
                 st.markdown("---")
                 display_body = msg["body"] if otp_auto_clean_toggle else msg.get("body_raw", msg["body"])
-                # v13.86: position-free key, so a filter change no longer mints a
-                # new box and drops the edit (see block 038).
                 _ob_key = f"otp_b_{msg['folder']}_{msg['id']}"
                 if _ob_key not in st.session_state:
                     st.session_state[_ob_key] = display_body
@@ -4674,7 +4677,14 @@ if hub_otp_open:
                 with o_col4:
                     with st.popover("View Raw RFC822"):
                         st.code(msg.get("raw", b"").decode("utf-8", errors="ignore"))
+    else:
+        if _otp_dropped:
+            st.warning(f"Every row on this page was removed by the blacklist ({_otp_dropped} row(s)). "
+                       "Use Next / Previous, or clear the Blacklist Keywords box.")
+        else:
+            st.caption("No security messages scanned yet. Select categories or keywords and click 'Execute Dedicated Security Scan'.")
 
+    if _otp_show_pager:
         st.markdown("---")
         op_c1, op_c2, op_c3 = st.columns([1, 2, 1])
 
@@ -4700,12 +4710,6 @@ if hub_otp_open:
                                     "otp_messages",
                                     query=st.session_state.get("otp_exec_kw") or _otp_keywords(),
                                     field=st.session_state.get("otp_exec_field") or otp_search_field)
-    else:
-        if _otp_dropped:
-            st.warning(f"Every row on this page was removed by the blacklist ({_otp_dropped} row(s)). "
-                       "Use Next / Previous, or clear the Blacklist Keywords box.")
-        else:
-            st.caption("No security messages scanned yet. Select categories or keywords and click 'Execute Dedicated Security Scan'.")
 
     st.markdown("#### 🛠️ OTP Engine Debugging & Diagnose Log Screen")
     with st.expander("🔐 OTP Scanner IMAP Diagnostic Traces & Logs", expanded=False):
@@ -4791,25 +4795,22 @@ if hub_search_open:
                 st.error(str(e))
 
     st.markdown("#### ✉️ Search Results Message Stream")
-    # v13.86: see block 039 - filtered rows were dropped from the render while
-    # the pager kept counting server matches, so a fully filtered page looked
-    # like a broken fetch. The removal is stated and an empty page says why.
     _search_all_rows = st.session_state.search_messages or []
     search_msgs = [m for m in _search_all_rows if not should_blacklist_message(m, search_blacklist_input)]
     _search_dropped = len(_search_all_rows) - len(search_msgs)
     search_total_msgs = st.session_state.get("search_total_matched_count", len(search_msgs))
+    _search_show_pager = bool(search_msgs) or (_search_dropped > 0 and search_total_msgs > 0)
 
-    if len(search_msgs) > 0:
+    if _search_show_pager:
         search_total_pages = max(1, math.ceil(search_total_msgs / max(1, search_page_size)))
         search_curr_p = max(1, min(int(st.session_state.search_current_page or 1), search_total_pages))
         st.session_state.search_current_page = search_curr_p
 
+    if len(search_msgs) > 0:
         st.markdown(f"**Showing Page {search_curr_p} of {search_total_pages} (Total Matches Found: {search_total_msgs})**")
         if _search_dropped:
             st.caption(f"{_search_dropped} row(s) on this page were removed by the blacklist. The pager counts "
                        "server matches, so use Next / Previous to move past them.")
-        # search_page_rows was written by the fetch and never read; this is the
-        # one place the post-fetch reality belongs.
         _srows = st.session_state.get("search_page_rows")
         if _srows and _srows != search_total_msgs:
             st.caption(f"{_srows} of {search_total_msgs} server matches survived the fetch on this page.")
@@ -4833,7 +4834,6 @@ if hub_search_open:
                         st.markdown(f"- [{link}]({link})", unsafe_allow_html=True)
 
                 st.markdown("---")
-                # position-free key (see block 038)
                 _sb_key = f"s_body_{msg['folder']}_{msg['id']}"
                 if _sb_key not in st.session_state:
                     st.session_state[_sb_key] = msg["body"]
@@ -4889,7 +4889,14 @@ if hub_search_open:
                 with s_op4:
                     with st.popover("View Raw RFC822"):
                         st.code(msg.get("raw", b"").decode("utf-8", errors="ignore"))
+    else:
+        if _search_dropped:
+            st.warning(f"Every row on this page was removed by the blacklist ({_search_dropped} row(s)). "
+                       "Use Next / Previous, or clear the Blacklist Keywords box.")
+        else:
+            st.caption("No search results loaded yet. Enter a query and click 'Execute Keyword Search'.")
 
+    if _search_show_pager:
         st.markdown("---")
         sp_col1, sp_col2, sp_col3 = st.columns([1, 2, 1])
 
@@ -4915,12 +4922,6 @@ if hub_search_open:
                                     "search_messages",
                                     query=st.session_state.get("search_exec_query") or search_query_input,
                                     field=st.session_state.get("search_exec_field") or search_field_choice)
-    else:
-        if _search_dropped:
-            st.warning(f"Every row on this page was removed by the blacklist ({_search_dropped} row(s)). "
-                       "Use Next / Previous, or clear the Blacklist Keywords box.")
-        else:
-            st.caption("No search results loaded yet. Enter a query and click 'Execute Keyword Search'.")
 
     st.markdown("#### 🛠️ Deep Search Debugging & Diagnostic Log Screen")
     with st.expander("🔍 Search Engine IMAP Diagnostic Traces & Logs", expanded=False):
