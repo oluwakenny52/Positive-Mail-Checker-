@@ -7,7 +7,7 @@ st.set_page_config(page_title="Admin - Page Control", layout="wide")
 auth.require(st, "Admin Access")
 
 st.title("🛠 Page Control")
-st.caption("Enable/disable pages and optionally hide pages from the slide-out sidebar.")
+st.caption("Turn pages on or off. Disabled pages are hidden from the sidebar and blocked from loading.")
 
 ALL_PAGES = [
     "1_Notifications.py", "2_Diagnostics.py", "3_Mailbox_Reader.py",
@@ -30,74 +30,28 @@ if _pcfg_path and os.path.exists(_pcfg_path):
         _cfg = {}
 
 if "disabled_pages" in _cfg and isinstance(_cfg["disabled_pages"], list):
-    _disabled = [p for p in _cfg["disabled_pages"] if p in ALL_PAGES]
+    _disabled = _cfg["disabled_pages"]
 else:
     _disabled = list(DEFAULT_DISABLED)
 
-if "sidebar_hidden_pages" in _cfg and isinstance(_cfg["sidebar_hidden_pages"], list):
-    _sidebar_hidden = [p for p in _cfg["sidebar_hidden_pages"] if p in ALL_PAGES]
-else:
-    _sidebar_hidden = list(_disabled)
-
 with st.form("page_control_form"):
-    st.markdown("### Page Access & Slide-Out Sidebar Visibility")
-    hide_all_disabled = st.checkbox(
-        "Also hide every disabled page from the slide-out sidebar on save",
-        value=False,
-        key="hide_all_disabled_chk",
-    )
-
+    st.markdown("### Available Pages")
     new_disabled = []
-    new_sidebar_hidden = []
-
     for p in ALL_PAGES:
-        col_pg, col_sb = st.columns([3, 2])
-
-        # Don't let admin disable or hide Admin from themselves
+        # Don't let admin disable themselves
         if p == "11_Admin.py":
-            with col_pg:
-                st.checkbox(
-                    p,
-                    value=True,
-                    disabled=True,
-                    key=f"pg_{p}",
-                    help="Cannot disable the Admin page.",
-                )
-            with col_sb:
-                st.checkbox(
-                    "Hide from sidebar",
-                    value=False,
-                    disabled=True,
-                    key=f"sb_hide_{p}",
-                    help="Cannot hide the Admin page from the sidebar.",
-                )
+            st.checkbox(p, value=True, disabled=True, key=f"pg_{p}",
+                        help="Cannot disable the Admin page.")
             continue
 
         is_active = p not in _disabled
-        was_hidden = p in _sidebar_hidden
-
-        with col_pg:
-            page_enabled = st.checkbox(p, value=is_active, key=f"pg_{p}")
-        with col_sb:
-            hide_in_bar = st.checkbox(
-                "Hide from sidebar",
-                value=was_hidden,
-                key=f"sb_hide_{p}",
-            )
-
-        if not page_enabled:
+        if not st.checkbox(p, value=is_active, key=f"pg_{p}"):
             new_disabled.append(p)
-            if hide_all_disabled or hide_in_bar:
-                new_sidebar_hidden.append(p)
-        elif hide_in_bar:
-            new_sidebar_hidden.append(p)
 
     if st.form_submit_button("💾 Save Page Settings"):
         _cfg["disabled_pages"] = new_disabled
-        _cfg["sidebar_hidden_pages"] = new_sidebar_hidden
         if _pcfg_path:
             os.makedirs(os.path.dirname(_pcfg_path) or ".", exist_ok=True)
             with open(_pcfg_path, "w", encoding="utf-8") as f:
                 json.dump(_cfg, f, indent=2)
-        st.success("Page settings saved.")
-        st.rerun()
+        st.success("Page settings saved. Please refresh the page.")
