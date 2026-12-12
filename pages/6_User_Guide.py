@@ -169,6 +169,7 @@ st.markdown(_CSS, unsafe_allow_html=True)
 
 # @@BLOCK 004 AUTH deps=001
 import importlib
+import json
 
 import auth
 
@@ -219,6 +220,18 @@ if hasattr(audit_log, "install"):
     audit_log.install(st, "pages/6_User_Guide.py")
 
 auth.require(st, "Unlock User Guide")
+
+try:
+    _page_cfg_path = user_file("page_settings.json")
+    if os.path.exists(_page_cfg_path):
+        with open(_page_cfg_path, "r", encoding="utf-8") as _pf:
+            _page_cfg = json.load(_pf)
+        if os.path.basename(__file__) in _page_cfg.get("disabled_pages", []):
+            st.error("🚫 This page has been disabled by the administrator.")
+            st.stop()
+except Exception:
+    pass
+
 auth.fit(st)
 # @@END 004 AUTH
 
