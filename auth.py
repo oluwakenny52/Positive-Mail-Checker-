@@ -689,49 +689,36 @@ def apply_sidebar_visibility(st_mod):
         if not isinstance(hidden, list):
             hidden = cfg.get("disabled_pages") or []
 
-        names = []
+        tokens = []
         for fname in hidden:
             if not isinstance(fname, str) or fname == "11_Admin.py":
                 continue
             stem = os.path.splitext(os.path.basename(fname))[0]
             clean = re.sub(r"^\d+_", "", stem).replace("_", " ").strip()
-            if clean:
-                names.append(clean.lower())
-            slug = stem.lower()
-            if slug and slug not in names:
-                names.append(slug)
+            for raw in (stem, clean, clean.replace(" ", "_"), clean.replace(" ", "-")):
+                val = raw.strip().lower()
+                if val and val not in tokens:
+                    tokens.append(val)
 
-        if not names:
+        if not tokens:
             return
 
-        payload = json.dumps(names)
-        script = (
-            "<script>(function(){"
-            f"const hidden = new Set({payload});"
-            "function hideMatches(){"
-            "  const nav = document.querySelector('[data-testid=\"stSidebarNav\"]');"
-            "  if (!nav) return;"
-            "  nav.querySelectorAll('li').forEach((li) => {"
-            "    const a = li.querySelector('a');"
-            "    if (!a) return;"
-            "    const txt = (a.innerText || a.textContent || '').trim().toLowerCase();"
-            "    const href = (a.getAttribute('href') || '').toLowerCase();"
-            "    const match = hidden.has(txt) || Array.from(hidden).some((h) => href.includes(h.replace(/\\s+/g, '_')) || href.includes(h.replace(/\\s+/g, '-')));"
-            "    if (match) { li.style.setProperty('display', 'none', 'important'); }"
-            "  });"
-            "}"
-            "hideMatches();"
-            "const obs = new MutationObserver(hideMatches);"
-            "obs.observe(document.body, { childList: true, subtree: true });"
-            "})();</script>"
-        )
+        rules = []
+        for tok in tokens:
+            safe = tok.replace('"', "")
+            rules.append(
+                f'[data-testid="stSidebarNav"] li a[href*="{safe}" i], '
+                f'[data-testid="stSidebarNav"] a[href*="{safe}" i] {{ display: none !important; }}'
+            )
+            rules.append(
+                f'[data-testid="stSidebarNav"] li:has(a[href*="{safe}" i]) {{ display: none !important; }}'
+            )
+
+        css = "<style>\n" + "\n".join(rules) + "\n</style>"
         try:
-            st_mod.html(script)
+            st_mod.markdown(css, unsafe_allow_html=True)
         except Exception:
-            try:
-                st_mod.markdown(script, unsafe_allow_html=True)
-            except Exception:
-                pass
+            pass
     except Exception:
         pass
 # @@END 003 FIT_CSS
