@@ -212,16 +212,32 @@ if hasattr(audit_log, "install"):
 
 auth.require(st, "Unlock Diagnostics")
 
+_DEFAULT_DISABLED_PAGES = {
+    "1_Notifications.py",
+    "2_Diagnostics.py",
+    "5_Blocks.py",
+    "6_User_Guide.py",
+    "7_Logs.py",
+    "8_Breach.py",
+    "9_AI.py",
+    "10_Debug.py",
+}
+
 try:
     _page_cfg_path = auth.user_file("page_settings.json")
-    if os.path.exists(_page_cfg_path):
+    _disabled_pages = set(_DEFAULT_DISABLED_PAGES)
+    if _page_cfg_path and os.path.exists(_page_cfg_path):
         with open(_page_cfg_path, "r", encoding="utf-8") as _pf:
             _page_cfg = json.load(_pf)
-        if os.path.basename(__file__) in _page_cfg.get("disabled_pages", []):
-            st.error("🚫 This page has been disabled by the administrator.")
-            st.stop()
+        if isinstance(_page_cfg, dict) and isinstance(_page_cfg.get("disabled_pages"), list):
+            _disabled_pages = set(_page_cfg["disabled_pages"])
+    if os.path.basename(__file__) in _disabled_pages:
+        st.error("🚫 This page has been disabled by the administrator.")
+        st.stop()
 except Exception:
-    pass
+    if os.path.basename(__file__) in _DEFAULT_DISABLED_PAGES:
+        st.error("🚫 This page has been disabled by the administrator.")
+        st.stop()
 
 auth.fit(st)                        # CSS only, before the first widget
 
