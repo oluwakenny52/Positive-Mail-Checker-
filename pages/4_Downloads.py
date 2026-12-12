@@ -165,13 +165,13 @@ _CSS_TMPL = """
         font-family: ui-monospace, SFMono-Regular, Menlo, monospace; font-size: .74rem;
     }
     .block-container, [data-testid="stMainBlockContainer"] {
-        padding-top: 1.2rem !important; padding-bottom: 2rem !important;
+        padding-top: 2.25rem !important; padding-bottom: 2rem !important;
         max-width: 1150px !important;
     }
     @media (max-width: 820px) {
         .block-container, [data-testid="stMainBlockContainer"] {
-            padding-top: 0.55rem !important;
-            padding-left: 0.7rem !important; padding-right: 0.7rem !important;
+            padding-top: 3.25rem !important;
+            padding-left: 0.75rem !important; padding-right: 0.75rem !important;
         }
         .ex-hero { padding: 12px 14px !important; }
         .ex-hero h1 { font-size: 1.15rem !important; }
@@ -191,13 +191,6 @@ st.markdown(_CSS, unsafe_allow_html=True)
 
 
 # @@BLOCK 005 HERO deps=002,004
-st.markdown(
-    '<div class="ex-hero"><h1>📦 Export Studio</h1>'
-    '<p>Choose what to download, choose the exact format, preview it, take it. '
-    'No mailbox connection, no proxy credit spent.</p></div>',
-    unsafe_allow_html=True,
-)
-
 import sys as _sys
 
 if APP_DIR not in _sys.path:
@@ -255,14 +248,23 @@ try:
         if isinstance(_page_cfg, dict) and isinstance(_page_cfg.get("disabled_pages"), list):
             _disabled_pages = set(_page_cfg["disabled_pages"])
     if os.path.basename(__file__) in _disabled_pages:
+        st.markdown("### 📦 Export Studio")
         st.error("🚫 This page has been disabled by the administrator.")
         st.stop()
 except Exception:
     if os.path.basename(__file__) in _DEFAULT_DISABLED_PAGES:
+        st.markdown("### 📦 Export Studio")
         st.error("🚫 This page has been disabled by the administrator.")
         st.stop()
 
 auth.fit(st)                        # CSS only, before the first widget
+
+st.markdown(
+    '<div class="ex-hero"><h1>📦 Export Studio</h1>'
+    '<p>Choose what to download, choose the exact format, preview it, take it. '
+    'No mailbox connection, no proxy credit spent.</p></div>',
+    unsafe_allow_html=True,
+)
 
 auth.fit_panel(st)                  # the controls; collapsed until tapped
 
