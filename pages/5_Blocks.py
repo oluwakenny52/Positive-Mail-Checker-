@@ -155,6 +155,7 @@ st.markdown(
 # NameError is not an AttributeError, so --fix-check died here.
 if not _CLI_FIX_CHECK:
     import importlib
+    import json
 
     import auth
 
@@ -196,6 +197,18 @@ if not _CLI_FIX_CHECK:
         audit_log.install(st, "pages/5_Blocks.py")
 
     auth.require(st, "Unlock Block Inspector")
+
+    try:
+        _page_cfg_path = auth.user_file("page_settings.json")
+        if os.path.exists(_page_cfg_path):
+            with open(_page_cfg_path, "r", encoding="utf-8") as _pf:
+                _page_cfg = json.load(_pf)
+            if os.path.basename(__file__) in _page_cfg.get("disabled_pages", []):
+                st.error("🚫 This page has been disabled by the administrator.")
+                st.stop()
+    except Exception:
+        pass
+
     auth.fit(st)                        # CSS only, before the first widget
 
     auth.fit_panel(st)                  # the controls; collapsed until tapped
