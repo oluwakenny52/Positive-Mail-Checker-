@@ -68,26 +68,6 @@ _TH_DEFAULTS = {
 
 
 def _theme_candidates():
-    """The owner's file ONLY.
-
-    v13.65: THE THEME WAS NEVER LOADED. theme.json became a per-user file
-    (<hash>_theme.json) at v13.61 and this function only ever looked at
-    APP_DIR/theme.json and "theme.json", neither of which exists any more - so
-    every user's Guide rendered in the factory palette and the silent except made
-    it look like a design choice.
-
-    v13.75 FIX THEME-1: the fix added the owner's path but KEPT the two bare ones
-    behind it, and `theme.json` is committed in the repo - so on a fresh user the
-    bare file still won and the Guide painted the repo's palette while the
-    checker painted the defaults. The bare paths are a fallback for a file that
-    exists, not for a file that does not, so they are gone. One source, the same
-    one the checker and the reader read.
-
-    user_file() is read through a lazy import because this block runs before the
-    gate in block 005; on the very first load it answers with the anonymous
-    prefix, which simply does not exist and falls through to the defaults. Block
-    005 re-runs this after the gate and repaints.
-    """
     try:
         import auth as _a
         return [_a.user_file("theme.json")]
@@ -96,7 +76,6 @@ def _theme_candidates():
 
 
 def _load_theme():
-    """The owner's theme when it parses, else the defaults. Never raises."""
     base = dict(_TH_DEFAULTS)
     for cand in _theme_candidates():
         try:
@@ -115,10 +94,6 @@ def _load_theme():
 
 _TH = _load_theme()
 
-# A PLAIN string with __TOKEN__ placeholders, not an f-string. The stylesheet is
-# full of braces, and doubling every one of them is exactly what the last paste
-# got wrong - it shipped "f\"\"\" \"\"\"<style>" and then single braces, so the
-# block raised "f-string: expecting '}'".
 _CSS_TMPL = """
 <style>
     .ug-hero {
@@ -141,13 +116,13 @@ _CSS_TMPL = """
     .ug-bad { border-left-color: #ef4444 !important; }
     .ug-good { border-left-color: #22c55e !important; }
     .block-container, [data-testid="stMainBlockContainer"] {
-        padding-top: 1.2rem !important; padding-bottom: 2rem !important;
+        padding-top: 2.25rem !important; padding-bottom: 2rem !important;
         max-width: 900px !important;
     }
     @media (max-width: 820px) {
         .block-container, [data-testid="stMainBlockContainer"] {
-            padding-top: 0.55rem !important;
-            padding-left: 0.7rem !important; padding-right: 0.7rem !important;
+            padding-top: 3.25rem !important;
+            padding-left: 0.75rem !important; padding-right: 0.75rem !important;
         }
         .ug-hero { padding: 14px 16px !important; }
         .ug-hero h1 { font-size: 1.2rem !important; }
@@ -172,28 +147,11 @@ import importlib
 
 import auth
 
-# A Streamlit rerun re-uses the SAME process, so a module imported before a
-# redeploy stays in sys.modules and keeps answering with the OLD shape - which is
-# how fit_panel() answered AttributeError for hours after it existed on disk.
-# hasattr(), not a bare `auth.fit_panel` expression: the bare form is picked up by
-# Streamlit's magic-write, which routes it through st.help -> ast.parse and can
-# raise IndentationError on the enclosing `try:` - and it dumps a help panel onto
-# the page above the hero.
 if not hasattr(auth, "fit_panel"):
     auth = importlib.reload(auth)
 
-from auth import user_file         # AFTER the reload, so it binds to the live module
+from auth import user_file
 
-# v13.48: ledger. page() before the gate so even the Unlock press is attributed;
-# install() before require() and before the first widget. fit_panel() is called
-# in block 005, so install() lands ahead of it and its sliders are wrapped.
-#
-# FIX AU-1 (v13.49): audit_log gained page() at 02:25, two hours after this
-# process had already imported it at 00:42, and the process was never restarted -
-# so `import audit_log` handed back the cached module without it and every page
-# died with AttributeError. It is the same sys.modules hazard the auth guard above
-# already covers; audit_log was the one module left unguarded. Both calls are
-# optional, so a reload that also fails degrades to "no ledger", not a dead page.
 import audit_log as _audit
 
 if not (hasattr(_audit, "page") and hasattr(_audit, "install")):
@@ -206,15 +164,6 @@ audit_log = _audit
 if hasattr(audit_log, "page"):
     audit_log.page("pages/6_User_Guide.py")
 
-# FIX 5a (v13.53): INSTALL BEFORE require(), exactly as app.py block 007 does.
-# require() calls st.stop() while the page is locked, so an install() placed
-# after it never runs on a locked page at all - and the Unlock box is then built
-# by an unwrapped function and is invisible to the ledger. _path() resolves
-# user_file() at WRITE time, so installing early costs nothing.
-#
-# require() first, fit() second - and fit() is CSS-only, before the first widget.
-# Call each EXACTLY once: a second fit() raises
-# StreamlitWidgetAlreadyInstantiatedError inside its own try/except.
 if hasattr(audit_log, "install"):
     audit_log.install(st, "pages/6_User_Guide.py")
 
@@ -240,10 +189,12 @@ try:
         if isinstance(_page_cfg, dict) and isinstance(_page_cfg.get("disabled_pages"), list):
             _disabled_pages = set(_page_cfg["disabled_pages"])
     if os.path.basename(__file__) in _disabled_pages:
+        st.markdown("### 📖 User Guide")
         st.error("🚫 This page has been disabled by the administrator.")
         st.stop()
 except Exception:
     if os.path.basename(__file__) in _DEFAULT_DISABLED_PAGES:
+        st.markdown("### 📖 User Guide")
         st.error("🚫 This page has been disabled by the administrator.")
         st.stop()
 
