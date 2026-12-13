@@ -14960,6 +14960,73 @@ def _kw_valid_save():
             pick=list(str_lit.session_state.get("bb_kw_valid_pick") or []))
     except Exception:
         pass
+
+# ==========================================================================
+# v13.86 FIX KW-WIPE: THE KEYWORD PANEL RESET ITSELF ON EVERY PAGE CHANGE.
+#
+# Exactly the fault block 045 fixed for the sidebar, in the other place that
+# owns widget keys. Streamlit deletes a widget's session_state entry at the end
+# of any run in which the widget was not rendered, so a page change drops every
+# one of these - and block 087.P2 only wrote a key back `if _k not in
+# session_state`, from a dict read at that moment. It was a seed that fired once
+# and then never again on the path that matters, so the panel came back as
+# Keywords "" / Skip "" / Inbox / all four chips / Newest N / 100 while the two
+# CHECKBOXES survived - which is the fingerprint: only the text, select,
+# multiselect and number widgets reset.
+#
+# WHY UNCONDITIONAL IS SAFE HERE, WHEN THE SIDEBAR IS MISSING-KEYS-ONLY:
+# there is no Apply button in this panel. Every one of these controls persists
+# through `on_change=_kw_settings_save`, and a callback runs BEFORE the rerun -
+# so the value the user just typed is already on disk when this runs, and
+# re-asserting it from disk writes back exactly what the widget holds. A live
+# edit cannot be overwritten with a stale value; only a genuinely absent key is
+# refilled. A fresh user has an empty settings.json, this writes nothing, and
+# 087.P2's own seed supplies the documented defaults.
+#
+# It sits HERE because this sub ends immediately before 087.P2, so the values
+# are in place before any of those widgets is created. Assigning a keyed
+# widget's key after the widget exists raises.
+# ==========================================================================
+_KW_SETTING_KEYS = ("bb_kw_run_on", "bb_kw_run_words", "bb_kw_run_folder",
+                    "bb_kw_run_fields", "bb_kw_run_scope", "bb_kw_run_limit")
+
+
+def _kw_settings_reassert():
+    """Refill this user's saved keyword settings BEFORE the widgets are built."""
+    try:
+        _saved = _load_settings_file()
+    except Exception:
+        return 0
+    if not isinstance(_saved, dict) or not _saved:
+        return 0
+    _put = 0
+    for _k in _KW_SETTING_KEYS:
+        if _k not in _saved:
+            continue
+        _got = _settings_coerce(_k, _saved[_k])
+        if _got is _MISSING:
+            continue
+        try:
+            str_lit.session_state[_k] = list(_got) if isinstance(_got, list) else _got
+            _put += 1
+        except Exception:
+            pass
+    return _put
+
+
+try:
+    _kw_missing_before = sum(1 for _k in _KW_SETTING_KEYS
+                             if _k not in str_lit.session_state)
+except Exception:
+    _kw_missing_before = 0
+_kw_reasserted = _kw_settings_reassert()
+if _kw_reasserted and _kw_missing_before:
+    try:
+        log_startup(f"Keyword settings re-asserted after a page change "
+                    f"({_kw_reasserted} widget key(s) refilled from settings.json).",
+                    quiet=True)
+    except Exception:
+        pass
 # @@ENDSUB 087.P1B
 
 # @@SUB 087.P2 ACCOUNTS_INPUT_AND_KEYWORD_HITS
