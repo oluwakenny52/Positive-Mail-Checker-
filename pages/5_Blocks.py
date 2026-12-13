@@ -562,6 +562,12 @@ _FIX_CHECKS = (
     ("app.py", "importlib.reload(auth)", 1, "app survives a stale cached auth module"),
     ("auth.py", "def _anon_id(", 1, "pre-unlock identity is never a bare name"),
     ("auth.py", 'return "%s_%s" % (h, name) if name else h', 1, "user_file always prefixes"),
+    # v13.86 FIX NAV-LOCKED: THREE call sites and all three are load-bearing - the
+    # locked gate, a disabled page, and every fit() run. A row on the definition
+    # alone would stay green with the locked call deleted, which is the whole
+    # point of it.
+    ("auth.py", "apply_sidebar_visibility(st)", 3,
+     "the nav is filtered while locked, on a disabled page, and on every fit"),
     ("pages/3_Mailbox_Reader.py", "_readable_text(th)", 1,
      "text colour is contrast-checked"),
     ("runstate.py", "def begin(", 1, "unfinished run lifecycle exists"),
