@@ -1267,7 +1267,7 @@ SETTING_DEFAULTS = {
     "chk_self_signed": True,
     "chk_proxy_test_flight": True,
     "chk_skip_app": False,
-    "chk_debug_mode": True,
+    "chk_debug_mode": False,
     "bb_whitelist": "",
     "bb_blacklist": "",
     "bb_batch_on": False,
@@ -6398,8 +6398,10 @@ skip_app = instant_help(
     "Skip Strict App-Only Providers", widget_type="checkbox", value=False)
 debug_mode = instant_help(
     "debug_mode",
-    "Stream verbose logs and error tracing directly into the UI interface.",
-    "Enable Debug Mode", widget_type="checkbox", value=True)
+    "Stream verbose logs and error tracing directly into the UI interface. "
+    "OFF by default: the session log ring holds 200 lines and the report ring "
+    "400. ON restores 3000 of each for deep tracing.",
+    "Enable Debug Mode", widget_type="checkbox", value=False)
 
 # instant_help() returns None when its internal try/except fires, and `not None` is
 # True - which silently flips ALLOW_SELF_SIGNED to False and turns verification ON
@@ -6412,7 +6414,7 @@ use_proxy = True if use_proxy is None else use_proxy
 retry_cf = True if retry_cf is None else retry_cf
 proxy_test_flight = True if proxy_test_flight is None else proxy_test_flight
 skip_app = False if skip_app is None else skip_app
-debug_mode = True if debug_mode is None else debug_mode
+debug_mode = False if debug_mode is None else debug_mode
 
 _seed_widget("ui_starttls")
 try_starttls_ui = str_lit.sidebar.toggle(
@@ -25210,8 +25212,10 @@ if start_engine_btn:
             str_lit.session_state.dns_results = list(str_lit.session_state.get("pre_dns_failed", []))
             str_lit.session_state.skip_results = []
             str_lit.session_state.unknown_results = []
-            log_cap = LOG_CAP_DEBUG if CFG.get("DEBUG", False) else LOG_CAP_QUIET
-            str_lit.session_state.report_entries = deque(maxlen=REPORT_ENTRIES_MAX)
+            _dbgq = bool(CFG.get("DEBUG", False))
+            log_cap = LOG_CAP_DEBUG if _dbgq else LOG_CAP_QUIET
+            str_lit.session_state.report_entries = deque(
+                maxlen=REPORT_ENTRIES_MAX if _dbgq else REPORT_ENTRIES_QUIET)
             str_lit.session_state.log_lines = deque(maxlen=log_cap)
             str_lit.session_state.checked_emails_set = set()
             str_lit.session_state.last_checked_index = 0
