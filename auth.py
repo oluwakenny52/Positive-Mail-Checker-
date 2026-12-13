@@ -412,6 +412,23 @@ def require(st, title="Unlock Positive Mail-Checker"):
     if st.session_state.get("user_key_hash"):
         return st.session_state["user_key_hash"]
 
+    # v13.86 FIX LOCKED-NAV: HIDE THE DISABLED LINKS WHILE STILL LOCKED.
+    # Hiding was reachable only from fit(), page_gate() and app.py block 031, and
+    # every one of those sits DOWNSTREAM of the early return above - so the lock
+    # screen showed Streamlit's raw pages/ list with every default-disabled page
+    # still sitting in the slide-out bar. Called here, the bar is filtered before
+    # the gate paints a single element.
+    #
+    # There is no user file to read yet, so page_settings() falls back to
+    # PAGE_DEFAULT_DISABLED and only the shipped defaults are hidden - never a
+    # per-user choice that is not known yet. _nav_tokens() skips PAGE_ADMIN, so
+    # the way back stays visible. Once the unlock lands, fit() re-applies this
+    # with the real lists for this key on every run.
+    try:
+        apply_sidebar_visibility(st)
+    except Exception:
+        pass
+
     known = bool((_load().get("keys") or []))
     st.markdown("### %s" % title)
     st.caption("Your passphrase never leaves this device. Every account list, "
