@@ -4653,10 +4653,46 @@ def _load_settings_file():
     return vals if isinstance(vals, dict) else {}
 
 
-def _seed_settings_from_disk():
+def _seed_settings_from_disk(only_missing=False):
+    """Refill this user's saved settings into session_state.
+
+    v13.86 FIX WIDGET-WIPE: THIS RAN ONCE PER SESSION AND STREAMLIT DELETES
+    WIDGET STATE BETWEEN PAGES. Every setting below is a widget key, and
+    Streamlit drops a widget's session_state entry at the end of any run in
+    which that widget was not rendered - so leaving the page and coming back
+    found every slider, toggle and text box gone. `_settings_seeded` is a PLAIN
+    key and survives navigation, so the old once-only guard stayed True and
+    nothing ever refilled them: block 046's clamp then fell through to
+    WORKERS_NORMAL / DEADLINE_NORMAL (12 / 180), the sliders showed those, and
+    build_cfg() disagreed with applied_cfg - which is the "UNAPPLIED settings
+    changes" banner on a setting nobody touched.
+
+    `only_missing=True` (every run after the first) writes a key ONLY when it is
+    absent, so a slider the user is dragging this run is never reached over, and
+    a restore can never overwrite a live edit. What comes back is the last
+    APPLIED pair from settings.json, so the applied/unapplied contract is
+    unchanged: an unapplied drag is still discarded by navigation, it just no
+    longer takes the applied values with it.
+    """
+    # Cheap short-circuit: nothing missing, nothing to read. This is the
+    # same-page rerun path, which is most reruns.
+    if only_missing:
+        try:
+            if (all(_k in str_lit.session_state for _k in _SETTING_KINDS)
+                    and "picked_countries" in str_lit.session_state):
+                return 0
+        except Exception:
+            pass
+
     saved = _load_settings_file()
     applied = 0
     for key, value in saved.items():
+        if only_missing:
+            try:
+                if key in str_lit.session_state:
+                    continue
+            except Exception:
+                pass
         got = _settings_coerce(key, value)
         if got is _MISSING:
             continue
@@ -4667,10 +4703,11 @@ def _seed_settings_from_disk():
             pass
     picked = saved.get("picked_countries")
     if isinstance(picked, list) and picked:
-        try:
-            str_lit.session_state["picked_countries"] = [str(c) for c in picked][:40]
-        except Exception:
-            pass
+        if not only_missing or "picked_countries" not in str_lit.session_state:
+            try:
+                str_lit.session_state["picked_countries"] = [str(c) for c in picked][:40]
+            except Exception:
+                pass
     return applied
 
 
@@ -4711,20 +4748,30 @@ if str_lit.session_state.get("_settings_owner") != _settings_owner:
     str_lit.session_state["_settings_owner"] = _settings_owner
     str_lit.session_state["_settings_seeded"] = False
 
-if not str_lit.session_state.get("_settings_seeded"):
+# v13.86 FIX WIDGET-WIPE: the latch now only decides HOW to seed, never WHETHER.
+# First seed in a session (or after a user switch, which clears it) is a full
+# restore and gets the log line; every later load is a missing-keys-only repair
+# and stays quiet, because it runs on every navigation back to this page.
+_first_seed = not str_lit.session_state.get("_settings_seeded")
+if _first_seed:
     str_lit.session_state["_settings_seeded"] = True
-    _fit_before = (str_lit.session_state.get("ui_font_size"),
-                   str_lit.session_state.get("ui_content_scale"))
-    _n_seeded = _seed_settings_from_disk()
-    if _n_seeded:
+_fit_before = (str_lit.session_state.get("ui_font_size"),
+               str_lit.session_state.get("ui_content_scale"))
+_n_seeded = _seed_settings_from_disk(only_missing=not _first_seed)
+if _n_seeded:
+    if _first_seed:
         log_startup(f"Settings restored from this user's settings.json "
                     f"({_n_seeded} value(s)).")
-    if (str_lit.session_state.get("ui_font_size"),
-            str_lit.session_state.get("ui_content_scale")) != _fit_before:
-        try:
-            auth.fit(str_lit)
-        except Exception:
-            pass
+    else:
+        log_startup(f"Settings re-asserted after a page change "
+                    f"({_n_seeded} widget key(s) refilled from settings.json).",
+                    quiet=True)
+if (str_lit.session_state.get("ui_font_size"),
+        str_lit.session_state.get("ui_content_scale")) != _fit_before:
+    try:
+        auth.fit(str_lit)
+    except Exception:
+        pass
 
 
 def _apply_settings_reset(reason: str = "Reset Defaults"):
