@@ -604,15 +604,24 @@ def _page_key(fname):
 
 
 def _page_list(raw, default):
-    """Sanitise a stored list into PAGE_ORDER order, Admin removed, deduped."""
+    """Sanitise a stored list into PAGE_ORDER order, Admin removed, deduped.
+
+    v13.86 FIX PAGE-LIST: THE DOCSTRING PROMISED PAGE_ORDER ORDER AND THE CODE
+    APPENDED IN INPUT ORDER. auth.py --selftest caught it on the first push
+    ("page list keeps order, drops duplicates"), and the gate went red with
+    everything else green. The ordering is not cosmetic: write_page_settings()
+    goes through here, so PAGE_ORDER order makes the file deterministic and a
+    save that moves one box rewrites one line instead of reshuffling the JSON.
+    A set does the dedupe, then PAGE_ORDER supplies the order.
+    """
     if not isinstance(raw, (list, tuple)):
         return list(default)
-    out = []
+    keep = set()
     for p in raw:
         p = _page_key(p)
-        if p in PAGE_ORDER and p != PAGE_ADMIN and p not in out:
-            out.append(p)
-    return out
+        if p in PAGE_ORDER and p != PAGE_ADMIN:
+            keep.add(p)
+    return [p for p in PAGE_ORDER if p in keep]
 
 
 def page_settings_path():
