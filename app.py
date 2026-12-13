@@ -926,9 +926,13 @@ BUCKET_LIVE_TAIL = 300
 BUCKET_SNAPSHOT_TAIL = 300
 # Buckets get their own, slower clock than the log stream.
 BUCKET_MIN_INTERVAL = 0.6
+# v13.86 FIX DEBUG-QUIET-1: both session rings now shrink when Debug Mode is off
+# (LOG_CAP_QUIET 200, REPORT_ENTRIES_QUIET 400); Debug Mode on keeps 3000 on
+# both. Disk files, exports and the Logs page still keep the full record.
 LOG_CAP_DEBUG = 3000
-LOG_CAP_QUIET = 1200
+LOG_CAP_QUIET = 200
 REPORT_ENTRIES_MAX = 3000
+REPORT_ENTRIES_QUIET = 400
 # v13.70 MEM-1: how many rows the live report table holds at once. The full set
 # is still exported; this is only what is serialised per second.
 _DF_TAIL_LIVE = 250
