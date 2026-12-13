@@ -13,7 +13,8 @@ auth.fit(st)                        # CSS only, before the first widget
 
 st.title("🛠 Page Control")
 st.caption("Open a page dropdown to enable or disable it, and to choose whether it "
-           "is hidden from the slide-out sidebar.")
+           "is hidden from the slide-out sidebar. A disabled page is hidden "
+           "automatically either way.")
 
 # v13.86 FIX ADMIN-NAV: THIS PAGE NEVER CALLED auth.fit(), and the whole
 # sidebar-hide mechanism lives inside it - so on the one page where the toggle
@@ -22,29 +23,27 @@ st.caption("Open a page dropdown to enable or disable it, and to choose whether 
 # fit() is called above now, apply_sidebar_visibility() is called after every
 # save, and the private copy is gone: one implementation, in auth.py.
 #
-# A disabled page is ALWAYS hidden as well, whether or not the box is ticked -
-# a disabled page that still sits in the nav is the report this fixes.
-
+# v13.86 FIX ADMIN-SEED: THE SEED WAS GATED ON A MARKER KEY, and a marker key
+# outlives the widget keys it guards. A session that had ever loaded the earlier
+# version of this page kept `_pg_ctrl_initialized` while every `pg_en_*` key was
+# gone, so the seed was skipped on every run, the boxes fell back to their own
+# False default, and the two counters - which read
+# session_state.get("pg_en_...", True) - reported every absent key as ENABLED
+# (10 on / 0 off) while the nav, still reading the absent file, was correct.
+# The seed is PER KEY now and runs every run: setdefault only, so a live widget
+# value wins and a key Streamlit garbage-collected (a collapsed expander, a
+# fresh session) comes back from the saved file instead of from nowhere.
 _cfg = auth.page_settings()
 _disabled = list(_cfg["disabled_pages"])
 _hidden = list(_cfg["sidebar_hidden_pages"])
 
-if "_pg_ctrl_initialized" not in st.session_state:
-    for _p in auth.PAGE_ORDER:
-        if _p == auth.PAGE_ADMIN:
-            st.session_state["pg_en_" + _p] = True
-            st.session_state["pg_sb_" + _p] = False
-        else:
-            st.session_state["pg_en_" + _p] = _p not in _disabled
-            st.session_state["pg_sb_" + _p] = _p in _hidden
-    st.session_state["_pg_ctrl_initialized"] = True
-
-_on = [p for p in auth.PAGE_ORDER if p != auth.PAGE_ADMIN
-       and st.session_state.get("pg_en_" + p, True)]
-
-_s1, _s2 = st.columns(2)
-_s1.metric("Pages enabled", len(_on))
-_s2.metric("Pages disabled", len(auth.PAGE_ORDER) - 1 - len(_on))
+for _p in auth.PAGE_ORDER:
+    if _p == auth.PAGE_ADMIN:
+        st.session_state.setdefault("pg_en_" + _p, True)
+        st.session_state.setdefault("pg_sb_" + _p, False)
+    else:
+        st.session_state.setdefault("pg_en_" + _p, _p not in _disabled)
+        st.session_state.setdefault("pg_sb_" + _p, _p in _hidden)
 
 if st.button("♻️ Reset to Defaults", width="stretch", key="reset_page_defaults_btn"):
     for _p in auth.PAGE_ORDER:
@@ -83,6 +82,19 @@ with st.form("page_control_form"):
                 st.checkbox("Hide from sidebar", key="pg_sb_" + _p,
                             help="Also drops it from the slide-out bar. A disabled "
                                  "page is hidden automatically either way.")
+
+    # Counted from the live widget keys, at the foot of the form, so the figures
+    # describe what is on screen rather than what was saved last time. Nothing
+    # here is an input, so a form is the right place for it.
+    _on = [p for p in auth.PAGE_ORDER if p != auth.PAGE_ADMIN
+           and st.session_state.get("pg_en_" + p, True)]
+    _off = (len(auth.PAGE_ORDER) - 1) - len(_on)
+
+    st.markdown("---")
+    _s1, _s2 = st.columns(2)
+    _s1.metric("Pages enabled", len(_on))
+    _s2.metric("Pages disabled", _off)
+    st.caption("Unsaved until you press Save. Disabled pages also leave the sidebar.")
 
     if st.form_submit_button("💾 Save Page Settings", type="primary",
                              width="stretch"):
