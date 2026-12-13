@@ -894,18 +894,39 @@ def _nav_tokens(fnames):
     return tokens
 
 
+# Container selectors for the nav, most specific first. THREE of them because the
+# testid has moved between Streamlit releases: `stSidebarNav` is the wrapper,
+# `stSidebarNavItems` the list inside it, and the bare sidebar section is the
+# fallback that survives a rename of both. v13.86 FIX NAV-LOCKED.
+_NAV_SCOPES = ('[data-testid="stSidebarNav"]',
+               '[data-testid="stSidebarNavItems"]',
+               'section[data-testid="stSidebar"]')
+
+
 def apply_sidebar_visibility(st_mod):
-    """Hide DISABLED and sidebar-hidden pages from stSidebarNav.
+    """Hide DISABLED and sidebar-hidden pages from the slide-out nav.
 
     v13.86 FIX NAV-HIDE: this read only 'sidebar_hidden_pages', so a page that
     was disabled but not ticked hidden stayed in the slide-out bar - the exact
     report this fixes. The union of both lists is hidden now, and a disabled page
     is hidden whether or not anyone ticked the box.
 
+    v13.86 FIX NAV-LOCKED: also called from require() while the app is LOCKED, so
+    the gate screen stops listing every page before anyone has unlocked.
+
     `href$=` and not `href*=` for the short tokens: page 9's href is "/AI" and
     "ai" is a substring of "/Mailbox_Reader", so a bare `*=` hid the Reader as
     well whenever the AI page was hidden. `$=` anchors on the end; the substring
     form is kept only for tokens long enough not to collide.
+
+    TWO rules per token, never one. `:has()` is what collapses the whole row
+    rather than just the link, but an unsupported `:has()` invalidates its ENTIRE
+    comma-separated group - so a browser without it dropped the plain anchor
+    rules too and nothing hid at all. Anchors and rows are separate rules now and
+    fail independently.
+
+    `?navdebug=1` on the URL prints the token list, so a build where this cannot
+    work says so instead of failing silently.
     """
     try:
         cfg = page_settings()
@@ -913,19 +934,28 @@ def apply_sidebar_visibility(st_mod):
                              + list(cfg.get("sidebar_hidden_pages") or []))
         if not tokens:
             return
-        nav = '[data-testid="stSidebarNav"]'
         rules = []
         for tok in tokens:
-            sel = [f'{nav} a[href$="{tok}" i]', f'{nav} a[href$="{tok}/" i]',
-                   f'{nav} li:has(a[href$="{tok}" i])',
-                   f'{nav} li:has(a[href$="{tok}/" i])']
-            if len(tok) >= 6:
-                sel += [f'{nav} a[href*="{tok}" i]',
-                        f'{nav} li:has(a[href*="{tok}" i])']
-            rules.append(", ".join(sel) + " { display: none !important; }")
+            plain, collapse = [], []
+            for scope in _NAV_SCOPES:
+                plain += ['%s a[href$="%s" i]' % (scope, tok),
+                          '%s a[href$="%s/" i]' % (scope, tok)]
+                collapse += ['%s li:has(a[href$="%s" i])' % (scope, tok),
+                             '%s li:has(a[href$="%s/" i])' % (scope, tok)]
+                if len(tok) >= 6:
+                    plain.append('%s a[href*="%s" i]' % (scope, tok))
+                    collapse.append('%s li:has(a[href*="%s" i])' % (scope, tok))
+            rules.append(", ".join(plain) + " { display: none !important; }")
+            rules.append(", ".join(collapse) + " { display: none !important; }")
         css = "<style>\n" + "\n".join(rules) + "\n</style>"
         try:
             st_mod.markdown(css, unsafe_allow_html=True)
+        except Exception:
+            pass
+        try:
+            if str(st_mod.query_params.get("navdebug") or ""):
+                st_mod.caption("nav-hide: %d token(s): %s"
+                               % (len(tokens), ", ".join(tokens)))
         except Exception:
             pass
     except Exception:
