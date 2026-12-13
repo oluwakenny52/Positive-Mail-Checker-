@@ -4,6 +4,19 @@ import auth
 
 st.set_page_config(page_title="Admin - Page Control", layout="wide")
 
+# v13.86 FIX ADMIN-STALE: THE ONLY PAGE WITHOUT THE GUARD. A module cached from
+# before a redeploy keeps the OLD shape, and page_gate() is newer than that
+# module - so a deploy with this page already open raised AttributeError on the
+# next line and the page never rendered. hasattr() + reload, never a bare
+# expression: the bare form is magic-written by Streamlit (st.help -> ast.parse)
+# and can raise IndentationError on an enclosing try:.
+if not hasattr(auth, "fit_panel"):
+    auth = importlib.reload(auth) if "importlib" in dir() else auth
+import importlib
+
+if not hasattr(auth, "page_gate"):
+    auth = importlib.reload(auth)
+
 auth.require(st, "Admin Access")
 # Admin can never be disabled, so this returns at once - it is here so the page
 # follows the same contract as every other one.
