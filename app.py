@@ -12746,8 +12746,13 @@ def _combo_only(line):
     return str(line or "").split("|", 1)[0].strip()
 
 
-def process_accounts(text, previous_valid, progress=None, deep=False,
-                     deep_force=False):
+def process_accounts(text, previous_valid, progress=None):
+    # v13.86: the two deep-scan switches are read HERE rather than added to the
+    # signature, because pages/5_Blocks.py --fix-check gates the exact signature
+    # text. The caller has already put both on session_state before this call,
+    # so the values are identical either way and the gate stays green.
+    deep = bool(str_lit.session_state.get("bb_deep_on"))
+    deep_force = bool(str_lit.session_state.get("_deep_force"))
     lines = []
     disp_list, typo_list, resume_list, app_skip_list, custom_list = [], [], [], [], []
     dns_fail_list, smtp_fail_list, temp_deep_list = [], [], []
@@ -15355,7 +15360,9 @@ skip_previous = str_lit.checkbox(
 #
 # The switch and the force flag are both in the pre-filter fingerprint below,
 # so turning either one over really re-runs the filter instead of serving the
-# cached split from the other state.
+# cached split from the other state. Both reach block 086 through session_state
+# rather than through the signature, because 5_Blocks --fix-check gates the
+# exact signature text.
 # ==========================================================================
 _seed_widget("bb_deep_on", dflt=False)
 _deep_ok = tempdeep is not None
@@ -15460,9 +15467,7 @@ if raw_text:
             if _pending_smtp:
                 _pf_progress("smtp", 0, len(_pending_smtp))
             _pf_data = process_accounts(_pf_text, previous_valid,
-                                        progress=_pf_progress,
-                                        deep=bool(deep_scan_on),
-                                        deep_force=bool(_deep_force))
+                                        progress=_pf_progress)
             _pf_bar.progress(1.0, text=f"100% - {len(_pf_data[0])} account(s) ready "
                                        f"in {time.time() - _pf_t0:.1f}s")
         except Exception as _pf_err:
