@@ -12719,8 +12719,8 @@ try:
 except Exception:
     tempdeep = None
 
-# v13.86: this user's own deep-scan cache. Same rule every other path follows -
-# block 082 runs after auth.require(), so the unlocked prefix exists here.
+# v13.86: this user's own deep-scan cache. Block 082 runs after auth.require(),
+# so the unlocked prefix exists here.
 TEMP_DEEP_CACHE_FILE = user_file("temp_domain_cache.json")
 TEMP_DEEP_LABEL = "🧪 Temp / Disposal (deep scan)"
 
@@ -12747,15 +12747,9 @@ def _combo_only(line):
 
 
 def process_accounts(text, previous_valid, progress=None):
-    # v13.86: the two deep-scan switches are read HERE rather than added to the
-    # signature, because pages/5_Blocks.py --fix-check gates the exact signature
-    # text. The caller has already put both on session_state before this call,
-    # so the values are identical either way and the gate stays green.
-    deep = bool(str_lit.session_state.get("bb_deep_on"))
-    deep_force = bool(str_lit.session_state.get("_deep_force"))
     lines = []
     disp_list, typo_list, resume_list, app_skip_list, custom_list = [], [], [], [], []
-    dns_fail_list, smtp_fail_list, temp_deep_list = [], [], []
+    dns_fail_list, smtp_fail_list = [], []
     whitelist = CFG.get("CUSTOM_WHITELIST", [])
     blacklist = CFG.get("CUSTOM_BLACKLIST", [])
 
@@ -12843,67 +12837,6 @@ def process_accounts(text, previous_valid, progress=None):
         log_startup(f"SMTP pre-check: {len(results)} domain(s) probed, {dead} dead, "
                     f"{len(smtp_fail_list)} account(s) bucketed.")
 
-    # ---- PHASE 2: the temp / disposal DOMAIN deep scanner -------------------
-    # Runs only when the switch is on, and only over what the cascade above has
-    # already called ready. Domain-level: one sampled address per unknown
-    # domain, never one call per account. A domain the cache already answered is
-    # free, so a second pass over the same paste costs nothing. `deep_force` is
-    # the Rescan button and re-asks even answered domains.
-    #
-    # A flagged domain's accounts move to their own bucket and leave `lines`, so
-    # the engine never spends a slot on them. A failed call is NOT a verdict:
-    # the domain's accounts stay in `lines` and the next pass asks again.
-    if deep and lines and tempdeep is not None:
-        _known_dom = (set(DISPOSABLE_LIVE) | set(DISPOSABLE_EXTRA)
-                      | set(COMMON_TYPOS) | set(STRICT_APP_PROVIDERS)
-                      | set(ZERO_ACCESS_PROVIDERS))
-        _cache = tempdeep.load_cache(TEMP_DEEP_CACHE_FILE)
-        _by_domain = {}
-        for l in lines:
-            _d = l.split(":", 1)[0].split("@")[-1].lower()
-            if not _d or _d in _known_dom:
-                continue
-            if not deep_force and tempdeep.record_of(_cache, _d) is not None:
-                continue
-            if _d not in _by_domain:
-                _by_domain[_d] = l.split(":", 1)[0].strip()
-        _keys = tempdeep.keys_from_env()
-        if _by_domain and _keys:
-            _left = tempdeep.remaining(_cache)
-            if _left > 0:
-                _tick("deep", 0, len(_by_domain))
-
-                def _deep_progress(done, total):
-                    _tick("deep", done, total)
-
-                _cache, _dstats = tempdeep.classify_domains(
-                    list(_by_domain), lambda _d: _by_domain.get(_d),
-                    TEMP_DEEP_CACHE_FILE, cache=_cache, keys=_keys,
-                    force=deep_force, progress=_deep_progress)
-                _keep = []
-                for l in lines:
-                    _d = l.split(":", 1)[0].split("@")[-1].lower()
-                    _rec = tempdeep.record_of(_cache, _d)
-                    if _rec is not None and _rec.get("d"):
-                        temp_deep_list.append(l)
-                    else:
-                        _keep.append(l)
-                lines = _keep
-                log_startup(
-                    f"Temp deep scan: {_dstats.get('answered', 0)} domain(s) "
-                    f"answered, {len(temp_deep_list)} account(s) bucketed, "
-                    f"{_dstats.get('failed', 0)} call(s) failed, "
-                    f"{tempdeep.remaining(_cache)} request(s) left."
-                    + (" BUDGET SPENT." if _dstats.get("budget_hit") else "")
-                    + (" NO KEY." if _dstats.get("no_key") else ""))
-            else:
-                log_startup("Temp deep scan skipped: the request budget is spent.")
-        elif _by_domain and not _keys:
-            log_startup("Temp deep scan skipped: no CHECKMAIL_KEYS secret.")
-        # The cache is this user's own file and it changed, so the pre-filter
-        # fingerprint has to move with it or the box keeps showing the old split.
-        _tick("deep", 1, 1)
-
     _tick("dedupe", 0, 1)
     seen_email, clean = set(), []
     for line in lines:
@@ -12915,11 +12848,10 @@ def process_accounts(text, previous_valid, progress=None):
     _tick("dedupe", 1, 1)
     log_startup(
         f"Processed account input. Clean valid count ready: {len(clean)} "
-        f"(Filtered DNS failures: {len(dns_fail_list)}, SMTP failures: {len(smtp_fail_list)}, "
-        f"temp/disposal: {len(temp_deep_list)})"
+        f"(Filtered DNS failures: {len(dns_fail_list)}, SMTP failures: {len(smtp_fail_list)})"
     )
     return (clean, disp_list, typo_list, resume_list, app_skip_list, custom_list,
-            dns_fail_list, smtp_fail_list, temp_deep_list)
+            dns_fail_list, smtp_fail_list)
 # @@END 086 PROCESS_ACCOUNTS
 
 # @@BLOCK 087 INPUT_UI deps=019,034,035,039,055,082,083,085,086
@@ -15116,9 +15048,8 @@ if _kw_reasserted and _kw_missing_before:
 
 # @@SUB 087.P2 ACCOUNTS_INPUT_AND_KEYWORD_HITS
 def _deep_force_click():
-    """Rescan RTC: re-ask answered domains too, and drop the cached split."""
+    """Rescan RTC: forget the cache answers and scan the ready list again."""
     str_lit.session_state["_deep_force"] = True
-    str_lit.session_state["_bb_prefilter_cache"] = {}
 
 # ==========================================================================
 # KEYWORD SCANNER & INPUT UI
@@ -15283,6 +15214,7 @@ if str_lit.session_state.get(_INPUT_OWNER_KEY) != _input_owner:
     str_lit.session_state.pop("_paste_saved_sig", None)
     str_lit.session_state.pop("_bb_prefilter_cache", None)
     str_lit.session_state.pop("_deep_force", None)
+    str_lit.session_state.pop("_deep_trace", None)
     str_lit.session_state[_INPUT_OWNER_KEY] = _input_owner
 if "bb_raw_text" not in str_lit.session_state:
     str_lit.session_state["bb_raw_text"] = _read_paste(_input_owner)
@@ -15348,21 +15280,17 @@ skip_previous = str_lit.checkbox(
 #
 # OFF by default, and off means the filter is byte-for-byte what it was.
 #
-# On, it is a SECOND phase that runs after the cascade above has decided what
-# is ready, and before the engine ever sees it. It asks check-mail.org about
-# the DOMAIN - one sampled address per domain, never one call per account -
-# and any domain the service calls disposable has its accounts moved to their
-# own bucket. A flagged domain never reaches the engine.
+# The scan is NOT part of the filter's cached result. The filter returns the
+# whole ready list and caches it on a stable fingerprint; the split is derived
+# from the cache on every render, which costs nothing. A scan only runs when
+# there is genuinely something unscanned, and then it scans one bounded batch
+# and continues on the next pass until the unknown set is empty.
 #
-# Known domains are skipped, so nothing is spent on gmail.com. A domain the
-# cache already answered is free, so a re-paste of the same list costs nothing.
-# The Rescan button is the exception: it re-asks even answered domains.
+# That is the whole fix for "it rescans on its own": the fingerprint no longer
+# carries a counter that moved on every pass.
 #
-# The switch and the force flag are both in the pre-filter fingerprint below,
-# so turning either one over really re-runs the filter instead of serving the
-# cached split from the other state. Both reach block 086 through session_state
-# rather than through the signature, because 5_Blocks --fix-check gates the
-# exact signature text.
+# Domain-level, one sampled address per domain, never one per account. Only
+# `is_disposable` flags. A parked domain with a real MX is not temp.
 # ==========================================================================
 _seed_widget("bb_deep_on", dflt=False)
 _deep_ok = tempdeep is not None
@@ -15378,41 +15306,36 @@ deep_scan_on = str_lit.checkbox(
          "already-answered domains are skipped, and answers are cached for 30 "
          "days. Off: the filter runs exactly as it does now.")
 
-_deep_cache = None
-_deep_ver = 0
 _deep_force = bool(str_lit.session_state.get("_deep_force"))
+_deep_cache = None
+_deep_left = 0
+_deep_keys = []
 if deep_scan_on and _deep_ok:
     _deep_cache = tempdeep.load_cache(TEMP_DEEP_CACHE_FILE)
-    _deep_ver = int(_deep_cache.get("ver") or 0)
     _deep_left = tempdeep.remaining(_deep_cache)
     _deep_cap = int((_deep_cache.get("usage") or {}).get("cap") or 0)
     _deep_keys = tempdeep.keys_from_env()
-    _deep_temp_n = sum(1 for _r in (_deep_cache.get("domains") or {}).values()
-                       if isinstance(_r, dict) and _r.get("d"))
-    _deep_clean_n = sum(1 for _r in (_deep_cache.get("domains") or {}).values()
-                        if isinstance(_r, dict) and not _r.get("d"))
+    _deep_temp_n = len(tempdeep.temp_domains(_deep_cache))
     _db1, _db2 = str_lit.columns([0.62, 0.38])
     with _db1:
         str_lit.caption(
             f"**{_deep_left}** of **{_deep_cap}** request(s) left · "
             f"**{len(_deep_keys)}** key(s) · **{_deep_temp_n}** domain(s) cached as "
-            f"temp · **{_deep_clean_n}** cached as clean. One request per unknown "
-            f"domain, never per account.")
+            f"temp. One request per unknown domain, never per account - add more "
+            f"keys to widen it, since one key is one worker.")
     with _db2:
         str_lit.button("♻ Rescan Ready to Check", key="bb_deep_rescan",
                        width="stretch", on_click=_deep_force_click,
-                       help="Re-asks the service about every unknown domain "
-                            "currently in the ready list, including domains the "
-                            "cache already answered, then re-splits the list. The "
-                            "budget still applies.")
+                       help="Re-asks about every unknown domain in the ready list "
+                            "including domains already answered, then re-splits. "
+                            "The budget still applies.")
     if not _deep_keys:
         str_lit.warning("No CHECKMAIL_KEYS secret - the deep scan will not run.")
     elif not tempdeep.keys_are_plausible(_deep_keys):
         str_lit.caption("None of the CHECKMAIL_KEYS lines starts with `cmapi_` - "
                         "check the secret shape.")
     if _deep_left <= 0:
-        str_lit.warning("The request budget is spent - nothing new will be asked "
-                        "until it is reset.")
+        str_lit.warning("The request budget is spent - nothing new will be asked.")
     if _deep_force:
         str_lit.caption("♻ Rescan armed: the next pass re-asks answered domains too.")
 elif not _deep_ok:
@@ -15426,7 +15349,6 @@ if raw_text:
         tuple(CFG.get("CUSTOM_WHITELIST", [])), tuple(CFG.get("CUSTOM_BLACKLIST", [])),
         bool(CFG.get("FAST_MODE")), bool(CFG.get("SKIP_STRICT_APP_PROVIDERS")),
         bool(CFG.get("SMTP_CHECK")), _input_owner,
-        bool(deep_scan_on), bool(_deep_force), _deep_ver,
     )
     _pf_cache = str_lit.session_state.get("_bb_prefilter_cache") or {}
     _pf_data = _pf_cache.get("data") if _pf_cache.get("fp") == _pf_fp else None
@@ -15445,8 +15367,6 @@ if raw_text:
                 _frac = min(1.0, _done / max(1, _total))
                 if _phase == "smtp":
                     _pct, _lbl = 0.90 + 0.09 * _frac, "SMTP pre-check"
-                elif _phase == "deep":
-                    _pct, _lbl = 0.88 + 0.10 * _frac, "temp/disposal deep scan"
                 elif _phase == "dedupe":
                     _pct, _lbl = 0.98 + 0.02 * _frac, "de-duplicating"
                 else:
@@ -15472,13 +15392,64 @@ if raw_text:
                                        f"in {time.time() - _pf_t0:.1f}s")
         except Exception as _pf_err:
             str_lit.exception(_pf_err)
-            _pf_data = ([], [], [], [], [], [], [], [], [])
+            _pf_data = ([], [], [], [], [], [], [], [])
             _pf_bar.empty()
-        if _deep_force:
-            str_lit.session_state["_deep_force"] = False
         str_lit.session_state["_bb_prefilter_cache"] = {"fp": _pf_fp, "data": _pf_data}
     (clean_lines, disp, typo, resume, app_skip,
-     custom_skipped, dns_skipped, smtp_skipped, temp_deep) = _pf_data
+     custom_skipped, dns_skipped, smtp_skipped) = _pf_data
+
+    # ---- phase 2, derived every render ------------------------------------
+    _deep_more = False
+    if deep_scan_on and _deep_ok and clean_lines:
+        _dcache = _deep_cache if _deep_cache is not None else \
+            tempdeep.load_cache(TEMP_DEEP_CACHE_FILE)
+        _known_dom = (set(DISPOSABLE_LIVE) | set(DISPOSABLE_EXTRA) | set(COMMON_TYPOS)
+                      | set(STRICT_APP_PROVIDERS) | set(ZERO_ACCESS_PROVIDERS))
+        _unknown = {}
+        for _l in clean_lines:
+            _d = _l.split(":", 1)[0].split("@")[-1].lower()
+            if not _d or _d in _known_dom:
+                continue
+            if not _deep_force and tempdeep.record_of(_dcache, _d) is not None:
+                continue
+            _unknown.setdefault(_d, _l.split(":", 1)[0].strip())
+        _deep_left = tempdeep.remaining(_dcache)
+        _busy = bool(STATE.get("run_active"))
+        if _unknown and _deep_keys and _deep_left > 0 and not _busy:
+            _dworkers = max(1, min(tempdeep.MAX_WORKERS, len(_deep_keys)))
+            _dlimit = max(80, 40 * _dworkers)
+            _batch = list(_unknown)[:_dlimit]
+            str_lit.session_state["_deep_trace"] = []
+            with str_lit.spinner(
+                    f"Deep scan: {len(_batch)} of {len(_unknown)} unknown domain(s) "
+                    f"on {_dworkers} key(s)..."):
+                _dcache, _dstats = tempdeep.classify_domains(
+                    _batch, lambda _d: _unknown.get(_d), TEMP_DEEP_CACHE_FILE,
+                    cache=_dcache, keys=_deep_keys, force=_deep_force,
+                    limit=_dlimit)
+            str_lit.session_state["_deep_trace"] = list(_dstats.get("lines") or [])
+            _touched = int(_dstats.get("answered", 0)) + int(_dstats.get("failed", 0))
+            _deep_left = tempdeep.remaining(_dcache)
+            log_startup(
+                f"Temp deep scan: {_dstats.get('answered', 0)} answered, "
+                f"{_dstats.get('flagged', 0)} flagged, {_dstats.get('failed', 0)} "
+                f"failed, {_deep_left} request(s) left, "
+                f"{max(0, len(_unknown) - _touched)} domain(s) still unknown."
+                + (" BUDGET SPENT." if _dstats.get("budget_hit") else "")
+                + (" NO KEY." if _dstats.get("no_key") else ""))
+            _deep_more = (len(_unknown) - _touched) > 0 and _deep_left > 0
+        if _deep_force:
+            str_lit.session_state["_deep_force"] = False
+            _deep_force = False
+        _flagged_dom = tempdeep.temp_domains(_dcache)
+        _ready = []
+        for _l in clean_lines:
+            _d = _l.split(":", 1)[0].split("@")[-1].lower()
+            if _d in _flagged_dom:
+                temp_deep.append(_l)
+            else:
+                _ready.append(_l)
+        clean_lines = _ready
 
     str_lit.session_state.pre_dns_failed = list(dns_skipped)
     str_lit.session_state.pre_smtp_failed = list(smtp_skipped)
@@ -15499,6 +15470,17 @@ if raw_text:
     ]
     for _pc, (_pl, _pv) in zip(metric_grid(_pf_metrics, per_row=3), _pf_metrics):
         _pc.metric(_pl, _pv)
+
+    _deep_trace = list(str_lit.session_state.get("_deep_trace") or [])
+    if _deep_trace:
+        with str_lit.expander(f"🧪 Deep scan trace ({len(_deep_trace)} line(s))",
+                              expanded=False):
+            str_lit.caption("Session only - a refresh clears it, nothing is "
+                            "written to disk. One line per domain asked.")
+            str_lit.code("\n".join(_deep_trace[-200:]), language="text")
+
+    if _deep_more:
+        str_lit.rerun()
 
 KW_SCOPES = ("Inbox", "All Folders")
 KW_SCOPE_INBOX = KW_SCOPES[0]
