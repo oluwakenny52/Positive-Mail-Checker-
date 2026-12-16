@@ -15295,6 +15295,11 @@ skip_previous = str_lit.checkbox(
 # is retried, a cached temp flag is not, because a flagged domain is in the
 # temp bucket and not in the ready list.
 #
+# THE CUSTOM WHITELIST WINS. A whitelisted domain is never asked about and is
+# never moved, even when the cache already flags it: the whitelist means "let
+# this through", so it is subtracted from the flagged set as well as from the
+# unknown set.
+#
 # That is the whole fix for "it rescans on its own": the fingerprint no longer
 # carries a counter that moved on every pass.
 #
@@ -15314,7 +15319,8 @@ deep_scan_on = str_lit.checkbox(
          f"{TEMP_DEEP_LABEL} bucket instead of being checked. Known providers and "
          "already-answered domains are skipped, and answers are cached for 30 "
          "days. Off: no new request is made, but domains already answered stay "
-         "in the temp bucket rather than returning to the ready list.")
+         "in the temp bucket rather than returning to the ready list. Domains on "
+         "your Custom Whitelist are never asked and never moved.")
 
 _deep_force = bool(str_lit.session_state.get("_deep_force"))
 _deep_cache = None
@@ -15414,12 +15420,15 @@ if raw_text:
     # list even with the scanner switched off.
     _deep_more = False
     if _deep_ok and clean_lines:
+        _wl_dom = {str(_w).lower().strip()
+                   for _w in (CFG.get("CUSTOM_WHITELIST") or []) if str(_w).strip()}
         _dcache = _deep_cache if _deep_cache is not None else \
             tempdeep.load_cache(TEMP_DEEP_CACHE_FILE)
         _unknown = {}
         if deep_scan_on:
             _known_dom = (set(DISPOSABLE_LIVE) | set(DISPOSABLE_EXTRA) | set(COMMON_TYPOS)
-                          | set(STRICT_APP_PROVIDERS) | set(ZERO_ACCESS_PROVIDERS))
+                          | set(STRICT_APP_PROVIDERS) | set(ZERO_ACCESS_PROVIDERS)
+                          | _wl_dom)
             for _l in clean_lines:
                 _d = _l.split(":", 1)[0].split("@")[-1].lower()
                 if not _d or _d in _known_dom:
@@ -15453,7 +15462,7 @@ if raw_text:
                     + (" BUDGET SPENT." if _dstats.get("budget_hit") else "")
                     + (" NO KEY." if _dstats.get("no_key") else ""))
                 _deep_more = (len(_unknown) - _touched) > 0 and _deep_left > 0
-        _flagged_dom = tempdeep.temp_domains(_dcache)
+        _flagged_dom = tempdeep.temp_domains(_dcache) - _wl_dom
         _deep_temp_n = len(_flagged_dom)
         _ready = []
         for _l in clean_lines:
