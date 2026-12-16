@@ -15278,13 +15278,18 @@ skip_previous = str_lit.checkbox(
 # ==========================================================================
 # v13.86 - TEMP / DISPOSAL DOMAIN DEEP SCANNER (phase 2)
 #
-# OFF by default, and off means the filter is byte-for-byte what it was.
+# The toggle gates the ASKING only. The split is not gated by it: a domain the
+# cache already calls disposable stays out of the ready list whether the box is
+# ticked or not, so switching the scanner off does not dump a found domain
+# back into Ready to Check. With no cache at all, off is byte-for-byte the old
+# filter.
 #
 # The scan is NOT part of the filter's cached result. The filter returns the
 # whole ready list and caches it on a stable fingerprint; the split is derived
 # from the cache on every render, which costs nothing. A scan only runs when
-# there is genuinely something unscanned, and then it scans one bounded batch
-# and continues on the next pass until the unknown set is empty.
+# the toggle is on, there is genuinely something unscanned, and then it scans
+# one bounded batch and continues on the next pass until the unknown set is
+# empty.
 #
 # That is the whole fix for "it rescans on its own": the fingerprint no longer
 # carries a counter that moved on every pass.
@@ -15304,17 +15309,19 @@ deep_scan_on = str_lit.checkbox(
          "domain the service calls disposable is moved to the "
          f"{TEMP_DEEP_LABEL} bucket instead of being checked. Known providers and "
          "already-answered domains are skipped, and answers are cached for 30 "
-         "days. Off: the filter runs exactly as it does now.")
+         "days. Off: no new request is made, but domains already answered stay "
+         "in the temp bucket rather than returning to the ready list.")
 
 _deep_force = bool(str_lit.session_state.get("_deep_force"))
 _deep_cache = None
 _deep_left = 0
 _deep_keys = []
-if deep_scan_on and _deep_ok:
+if _deep_ok:
     _deep_cache = tempdeep.load_cache(TEMP_DEEP_CACHE_FILE)
     _deep_left = tempdeep.remaining(_deep_cache)
-    _deep_cap = int((_deep_cache.get("usage") or {}).get("cap") or 0)
     _deep_keys = tempdeep.keys_from_env()
+if deep_scan_on and _deep_ok:
+    _deep_cap = int((_deep_cache.get("usage") or {}).get("cap") or 0)
     _db1, _db2 = str_lit.columns([0.62, 0.38])
     with _db1:
         str_lit.caption(
@@ -15397,45 +15404,49 @@ if raw_text:
      custom_skipped, dns_skipped, smtp_skipped) = _pf_data
 
     # ---- phase 2, derived every render ------------------------------------
+    # The SPLIT runs whenever tempdeep is loaded, toggle or not. The toggle
+    # gates only the ASKING. A cached answer keeps its domain out of the ready
+    # list even with the scanner switched off.
     _deep_more = False
-    if deep_scan_on and _deep_ok and clean_lines:
+    if _deep_ok and clean_lines:
         _dcache = _deep_cache if _deep_cache is not None else \
             tempdeep.load_cache(TEMP_DEEP_CACHE_FILE)
-        _known_dom = (set(DISPOSABLE_LIVE) | set(DISPOSABLE_EXTRA) | set(COMMON_TYPOS)
-                      | set(STRICT_APP_PROVIDERS) | set(ZERO_ACCESS_PROVIDERS))
         _unknown = {}
-        for _l in clean_lines:
-            _d = _l.split(":", 1)[0].split("@")[-1].lower()
-            if not _d or _d in _known_dom:
-                continue
-            if not _deep_force and tempdeep.record_of(_dcache, _d) is not None:
-                continue
-            _unknown.setdefault(_d, _l.split(":", 1)[0].strip())
-        _deep_left = tempdeep.remaining(_dcache)
-        _busy = bool(STATE.get("run_active"))
-        if _unknown and _deep_keys and _deep_left > 0 and not _busy:
-            _dworkers = max(1, min(tempdeep.MAX_WORKERS, len(_deep_keys)))
-            _dlimit = max(80, 40 * _dworkers)
-            _batch = list(_unknown)[:_dlimit]
-            str_lit.session_state["_deep_trace"] = []
-            with str_lit.spinner(
-                    f"Deep scan: {len(_batch)} of {len(_unknown)} unknown domain(s) "
-                    f"on {_dworkers} key(s)..."):
-                _dcache, _dstats = tempdeep.classify_domains(
-                    _batch, lambda _d: _unknown.get(_d), TEMP_DEEP_CACHE_FILE,
-                    cache=_dcache, keys=_deep_keys, force=_deep_force,
-                    limit=_dlimit)
-            str_lit.session_state["_deep_trace"] = list(_dstats.get("lines") or [])
-            _touched = int(_dstats.get("answered", 0)) + int(_dstats.get("failed", 0))
+        if deep_scan_on:
+            _known_dom = (set(DISPOSABLE_LIVE) | set(DISPOSABLE_EXTRA) | set(COMMON_TYPOS)
+                          | set(STRICT_APP_PROVIDERS) | set(ZERO_ACCESS_PROVIDERS))
+            for _l in clean_lines:
+                _d = _l.split(":", 1)[0].split("@")[-1].lower()
+                if not _d or _d in _known_dom:
+                    continue
+                if not _deep_force and tempdeep.record_of(_dcache, _d) is not None:
+                    continue
+                _unknown.setdefault(_d, _l.split(":", 1)[0].strip())
             _deep_left = tempdeep.remaining(_dcache)
-            log_startup(
-                f"Temp deep scan: {_dstats.get('answered', 0)} answered, "
-                f"{_dstats.get('flagged', 0)} flagged, {_dstats.get('failed', 0)} "
-                f"failed, {_deep_left} request(s) left, "
-                f"{max(0, len(_unknown) - _touched)} domain(s) still unknown."
-                + (" BUDGET SPENT." if _dstats.get("budget_hit") else "")
-                + (" NO KEY." if _dstats.get("no_key") else ""))
-            _deep_more = (len(_unknown) - _touched) > 0 and _deep_left > 0
+            _busy = bool(STATE.get("run_active"))
+            if _unknown and _deep_keys and _deep_left > 0 and not _busy:
+                _dworkers = max(1, min(tempdeep.MAX_WORKERS, len(_deep_keys)))
+                _dlimit = max(80, 40 * _dworkers)
+                _batch = list(_unknown)[:_dlimit]
+                str_lit.session_state["_deep_trace"] = []
+                with str_lit.spinner(
+                        f"Deep scan: {len(_batch)} of {len(_unknown)} unknown domain(s) "
+                        f"on {_dworkers} key(s)..."):
+                    _dcache, _dstats = tempdeep.classify_domains(
+                        _batch, lambda _d: _unknown.get(_d), TEMP_DEEP_CACHE_FILE,
+                        cache=_dcache, keys=_deep_keys, force=_deep_force,
+                        limit=_dlimit)
+                str_lit.session_state["_deep_trace"] = list(_dstats.get("lines") or [])
+                _touched = int(_dstats.get("answered", 0)) + int(_dstats.get("failed", 0))
+                _deep_left = tempdeep.remaining(_dcache)
+                log_startup(
+                    f"Temp deep scan: {_dstats.get('answered', 0)} answered, "
+                    f"{_dstats.get('flagged', 0)} flagged, {_dstats.get('failed', 0)} "
+                    f"failed, {_deep_left} request(s) left, "
+                    f"{max(0, len(_unknown) - _touched)} domain(s) still unknown."
+                    + (" BUDGET SPENT." if _dstats.get("budget_hit") else "")
+                    + (" NO KEY." if _dstats.get("no_key") else ""))
+                _deep_more = (len(_unknown) - _touched) > 0 and _deep_left > 0
         _flagged_dom = tempdeep.temp_domains(_dcache)
         _deep_temp_n = len(_flagged_dom)
         _ready = []
@@ -15446,9 +15457,10 @@ if raw_text:
             else:
                 _ready.append(_l)
         clean_lines = _ready
-        str_lit.caption(
-            f"**{_deep_temp_n}** domain(s) currently cached as temp - re-derived "
-            f"every render, nothing is rescanned.")
+        if _deep_temp_n:
+            str_lit.caption(
+                f"**{_deep_temp_n}** domain(s) currently cached as temp - re-derived "
+                f"every render, nothing is rescanned.")
     if _deep_force:
         str_lit.session_state["_deep_force"] = False
         _deep_force = False
