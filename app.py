@@ -15315,14 +15315,12 @@ if deep_scan_on and _deep_ok:
     _deep_left = tempdeep.remaining(_deep_cache)
     _deep_cap = int((_deep_cache.get("usage") or {}).get("cap") or 0)
     _deep_keys = tempdeep.keys_from_env()
-    _deep_temp_n = len(tempdeep.temp_domains(_deep_cache))
     _db1, _db2 = str_lit.columns([0.62, 0.38])
     with _db1:
         str_lit.caption(
             f"**{_deep_left}** of **{_deep_cap}** request(s) left · "
-            f"**{len(_deep_keys)}** key(s) · **{_deep_temp_n}** domain(s) cached as "
-            f"temp. One request per unknown domain, never per account - add more "
-            f"keys to widen it, since one key is one worker.")
+            f"**{len(_deep_keys)}** key(s). One request per unknown domain, never "
+            f"per account - add more keys to widen it, since one key is one worker.")
     with _db2:
         str_lit.button("♻ Rescan Ready to Check", key="bb_deep_rescan",
                        width="stretch", on_click=_deep_force_click,
@@ -15438,10 +15436,8 @@ if raw_text:
                 + (" BUDGET SPENT." if _dstats.get("budget_hit") else "")
                 + (" NO KEY." if _dstats.get("no_key") else ""))
             _deep_more = (len(_unknown) - _touched) > 0 and _deep_left > 0
-        if _deep_force:
-            str_lit.session_state["_deep_force"] = False
-            _deep_force = False
         _flagged_dom = tempdeep.temp_domains(_dcache)
+        _deep_temp_n = len(_flagged_dom)
         _ready = []
         for _l in clean_lines:
             _d = _l.split(":", 1)[0].split("@")[-1].lower()
@@ -15450,6 +15446,12 @@ if raw_text:
             else:
                 _ready.append(_l)
         clean_lines = _ready
+        str_lit.caption(
+            f"**{_deep_temp_n}** domain(s) currently cached as temp - re-derived "
+            f"every render, nothing is rescanned.")
+    if _deep_force:
+        str_lit.session_state["_deep_force"] = False
+        _deep_force = False
 
     str_lit.session_state.pre_dns_failed = list(dns_skipped)
     str_lit.session_state.pre_smtp_failed = list(smtp_skipped)
