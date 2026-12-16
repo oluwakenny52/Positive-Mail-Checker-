@@ -1,9 +1,7 @@
 # @@FILE tempdeep.py version=v13.86
 """Temp / disposal DOMAIN deep scanner - phase 2 of the Accounts pre-filter.
 
-PLAIN MODULE: no block frame, no gate rows, no renumber. It is imported by
-app.py block 086 behind a try/except, so a deployment that loses this file
-simply keeps the old one-phase filter.
+PLAIN MODULE: no block frame, no gate rows, no renumber.
 
 WHAT IT IS
 ----------
@@ -12,26 +10,32 @@ that is not on the list but IS a throwaway mailbox host passes the filter and
 then burns an engine slot proving a password nobody will ever read. This asks a
 live service about the DOMAIN and nothing else.
 
+THE API'S OWN SHAPE
+-------------------
+The verdict field is `is_disposable`, NOT `disposable`. The payload also carries
+`valid`, `block`, `risk` (0-100), `text`, `reason` and `disposable_provider`.
+
+`is_disposable` decides. `reason == "disposable"` and a non-empty
+`disposable_provider` are corroborating fallbacks only, because a real payload
+can carry `disposable_provider: null` on a domain that IS disposable
+(domozmail.com) - so that field alone would miss it.
+
+`block: true` rides along on disposables and is recorded, but does not flag on
+its own: a blocklisted domain can still accept mail. `is_parked` with a live MX
+is normal and never flags. `possible_typo` is informational - email.com lists
+gmail.com and is still a real domain.
+
 THE RULES, AND WHY
 ------------------
 * DOMAIN-LEVEL ONLY. One sampled address per domain, never one call per account.
-  The plan is about 1000 requests, so a paste of 400 combos across 12 domains
-  costs 12, not 400.
-* UNKNOWN DOMAINS ONLY. Anything already known-good (a cached clean verdict) or
-  already known-junk (the static tables) is skipped, so no request is spent
-  re-asking an answered question.
-* THE ANSWER IS CACHED. `temp_domain_cache.json`, per user, 30-day TTL. The
-  second time a domain appears it costs nothing. That is what stops the scan
-  being cunning on every pass.
-* ONE KEY PER WORKER. Every key from CHECKMAIL_KEYS gets its own worker; a
-  worker keeps its key for its whole life, so two workers never share a budget
-  line and a rate-limited key only stalls its own thread.
-* THE BUDGET IS PER USER AND COUNTED. A refused call still counts. When the
-  allowance is gone the scan stops cleanly and reports it; it never overruns.
+* UNKNOWN DOMAINS ONLY. A cached answer, or the static tables, means no request.
+* THE ANSWER IS CACHED, 30 days, per user. The second time a domain appears it
+  costs nothing.
+* ONE KEY PER WORKER. A worker keeps its key for its whole life, so a
+  rate-limited key only stalls its own thread.
+* THE BUDGET IS PER USER AND COUNTED. A refused call still counts.
 
-NOTHING HERE TOUCHES STREAMLIT. Every path is passed in by the caller, already
-resolved through user_file() on the script thread, so a worker cannot pick up
-another session's prefix.
+NOTHING HERE TOUCHES STREAMLIT. Every path is passed in already resolved.
 """
 
 import json
@@ -44,13 +48,14 @@ import urllib.parse
 import urllib.request
 
 API_URL = "https://api.check-mail.org/v2"
-CACHE_SCHEMA = 1
+CACHE_SCHEMA = 2
 TTL_SECONDS = 30 * 24 * 60 * 60
 DEFAULT_CAP = 1000
-MAX_WORKERS = 8
+MAX_WORKERS = 12
 TIMEOUT = 12.0
 MAX_PER_PASS = 400
 SAVE_EVERY = 15
+LINE_MAX = 400
 
 try:
     import requests as _requests
@@ -83,7 +88,6 @@ def keys_from_env(env=None):
 
 
 def keys_are_plausible(keys):
-    """True when at least one key looks like a check-mail.org key."""
     return any(str(k).startswith(_KEY_PREFIX) for k in (keys or []))
 
 
@@ -117,7 +121,9 @@ def load_cache(path):
                     "d": bool(rec.get("d")),
                     "v": bool(rec.get("v")),
                     "b": bool(rec.get("b")),
+                    "p": bool(rec.get("p")),
                     "risk": int(rec.get("risk") or 0),
+                    "text": str(rec.get("text") or "")[:120],
                     "ts": float(rec.get("ts") or 0.0),
                 }
             except Exception:
@@ -140,12 +146,14 @@ def load_cache(path):
     return base
 
 
-def save_cache(path, cache):
-    """Atomic write. Bumps `ver` so the pre-filter cache fingerprint moves."""
+def save_cache(path, cache, bump=False):
+    """Atomic write. `ver` only moves when verdicts moved, so a fingerprint that
+    keys on it cannot churn on a pass that learned nothing."""
     if not path:
         return False
     try:
-        cache["ver"] = int(cache.get("ver") or 0) + 1
+        if bump:
+            cache["ver"] = int(cache.get("ver") or 0) + 1
         tmp = str(path) + ".tmp"
         with open(tmp, "w", encoding="utf-8") as fh:
             json.dump(cache, fh, indent=1, sort_keys=True)
@@ -156,7 +164,6 @@ def save_cache(path, cache):
 
 
 def prune(cache, now=None):
-    """Drop expired records. Returns how many went."""
     now = time.time() if now is None else now
     gone = 0
     for dom in list(cache.get("domains") or {}):
@@ -182,9 +189,14 @@ def is_known_temp(cache, domain):
     return bool(rec and rec.get("d"))
 
 
-def is_known_clean(cache, domain):
-    rec = record_of(cache, domain)
-    return bool(rec and not rec.get("d"))
+def temp_domains(cache):
+    """Every fresh domain currently flagged. Used to derive the split."""
+    out = set()
+    for dom, rec in (cache.get("domains") or {}).items():
+        if isinstance(rec, dict) and rec.get("d"):
+            if (time.time() - float(rec.get("ts") or 0.0)) <= TTL_SECONDS:
+                out.add(dom)
+    return out
 
 
 # --------------------------------------------------------------------------
@@ -255,13 +267,11 @@ def _http_post(email, key, timeout=TIMEOUT):
 
 
 def _flag(value):
-    """A JSON boolean-ish as a bool. Strings, ints and null all handled."""
     if isinstance(value, bool):
         return value
     if isinstance(value, (int, float)):
         return bool(value)
-    s = str(value or "").strip().lower()
-    return s in ("1", "true", "yes", "y", "on")
+    return str(value or "").strip().lower() in ("1", "true", "yes", "y", "on")
 
 
 def _risk(value):
@@ -269,6 +279,24 @@ def _risk(value):
         return max(0, min(100, int(float(value))))
     except Exception:
         return 0
+
+
+def _is_disposable_payload(data):
+    """The verdict, from the boolean first and the corroborating fields after.
+
+    `is_disposable` is authoritative. `reason` and `disposable_provider` are
+    fallbacks only: domozmail.com sends `disposable_provider: null` while being
+    disposable, so the provider alone would miss it. Nothing here can invent a
+    flag from `block` or `is_parked`.
+    """
+    raw = data.get("is_disposable")
+    if raw is None:
+        raw = data.get("disposable")
+    if _flag(raw):
+        return True
+    if str(data.get("reason") or "").strip().lower() == "disposable":
+        return True
+    return bool(str(data.get("disposable_provider") or "").strip())
 
 
 def parse_response(status, text):
@@ -291,10 +319,12 @@ def parse_response(status, text):
         return None, "json"
     if not isinstance(data, dict):
         return None, "json"
-    return {"d": _flag(data.get("disposable")),
+    return {"d": _is_disposable_payload(data),
             "v": _flag(data.get("valid")),
             "b": _flag(data.get("block")),
+            "p": _flag(data.get("is_parked")),
             "risk": _risk(data.get("risk")),
+            "text": str(data.get("text") or data.get("reason") or "")[:120],
             "ts": time.time()}, ""
 
 
@@ -302,12 +332,7 @@ def parse_response(status, text):
 # scan
 # --------------------------------------------------------------------------
 class _Keys:
-    """Hands each worker its own key and retires keys this pass refused.
-
-    The dead set is per instance, so a transient 403 costs one call on this
-    pass and nothing on the next one - it does not poison the key for the
-    life of the process.
-    """
+    """Hands each worker its own key and retires keys this pass refused."""
 
     def __init__(self, keys):
         self._q = queue.Queue()
@@ -318,7 +343,6 @@ class _Keys:
         self.total = len(keys or [])
 
     def take(self):
-        """The next live key, or "" when none is left. Cannot spin."""
         while True:
             try:
                 k = self._q.get_nowait()
@@ -337,8 +361,14 @@ class _Keys:
             return max(0, self.total - len(self._dead))
 
 
+def _line(stats, text):
+    lines = stats.setdefault("lines", [])
+    lines.append(text)
+    if len(lines) > LINE_MAX:
+        del lines[:-LINE_MAX]
+
+
 def _worker(jobs, sample_for, cache, cache_path, lock, out, stats, keys):
-    """One thread, one key, its own slice of the queue."""
     key = keys.take()
     if not key:
         return
@@ -373,7 +403,6 @@ def _worker(jobs, sample_for, cache, cache_path, lock, out, stats, keys):
             status, text = _http_post(sample, key)
             rec, why = parse_response(status, text)
         if rec is None and why == "rate":
-            # Back off, and move to a spare key rather than hammering this one.
             time.sleep(1.5)
             if keys.spare() > 0:
                 keys.retire(key)
@@ -387,26 +416,29 @@ def _worker(jobs, sample_for, cache, cache_path, lock, out, stats, keys):
                 stats["answered"] += 1
                 if rec.get("d"):
                     stats["flagged"] += 1
+                _line(stats, "%s  temp=%s valid=%s block=%s parked=%s risk=%s %s"
+                      % (dom, rec.get("d"), rec.get("v"), rec.get("b"),
+                         rec.get("p"), rec.get("risk"), rec.get("text") or ""))
             else:
                 stats["failed"] += 1
+                _line(stats, "%s  FAILED (%s)" % (dom, why))
             done_here += 1
             if done_here % SAVE_EVERY == 0:
-                save_cache(cache_path, cache)
+                save_cache(cache_path, cache, bump=True)
 
 
 def classify_domains(domains, sample_for, cache_path, cache=None, keys=None,
-                     force=False, progress=None):
+                     force=False, limit=None):
     """Ask the service about these domains, one sampled address each.
 
-    `sample_for(domain)` returns the address to submit. `progress(done, total)`
-    is optional. Returns (cache, stats). The cache is saved before returning on
-    every path, including the early ones.
+    Returns (cache, stats). `stats["lines"]` carries the per-domain trace. The
+    cache is saved before returning on every path.
     """
     cache = cache if isinstance(cache, dict) else load_cache(cache_path)
     cache.setdefault("domains", {})
     stats = {"total": 0, "calls": 0, "answered": 0, "flagged": 0, "failed": 0,
              "skipped": 0, "budget_hit": False, "no_key": False, "last": "",
-             "keys": 0}
+             "keys": 0, "lines": []}
     keys = list(keys or [])
     stats["keys"] = len(keys)
 
@@ -420,15 +452,15 @@ def classify_domains(domains, sample_for, cache_path, cache=None, keys=None,
             continue
         seen.add(d)
         if not force:
-            rec = record_of(cache, d)
-            if rec is not None:
+            if record_of(cache, d) is not None:
                 stats["skipped"] += 1
                 continue
         queue_domains.append(d)
 
-    if len(queue_domains) > MAX_PER_PASS:
-        stats["skipped"] += len(queue_domains) - MAX_PER_PASS
-        queue_domains = queue_domains[:MAX_PER_PASS]
+    _cap = MAX_PER_PASS if limit is None else max(1, int(limit))
+    if len(queue_domains) > _cap:
+        stats["skipped"] += len(queue_domains) - _cap
+        queue_domains = queue_domains[:_cap]
     stats["total"] = len(queue_domains)
 
     if not queue_domains or not keys:
@@ -441,9 +473,6 @@ def classify_domains(domains, sample_for, cache_path, cache=None, keys=None,
 
     lock = threading.Lock()
     out = {}
-    # ONE shared key queue, built before any thread exists, so each worker
-    # draws a different key. Building it per thread gave every worker the
-    # same first key.
     shared = _Keys(keys)
     workers = max(1, min(MAX_WORKERS, len(keys), len(queue_domains)))
     threads = []
@@ -455,19 +484,10 @@ def classify_domains(domains, sample_for, cache_path, cache=None, keys=None,
         threads.append(t)
     for t in threads:
         t.start()
-    last_done = 0
     while any(t.is_alive() for t in threads):
-        time.sleep(0.2)
-        with lock:
-            done = stats["answered"] + stats["failed"]
-        if progress is not None and done != last_done:
-            last_done = done
-            try:
-                progress(done, stats["total"])
-            except Exception:
-                pass
+        time.sleep(0.15)
     for t in threads:
         t.join(timeout=1.0)
 
-    save_cache(cache_path, cache)
+    save_cache(cache_path, cache, bump=bool(stats["answered"]))
     return cache, stats
