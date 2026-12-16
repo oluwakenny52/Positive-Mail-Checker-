@@ -15291,6 +15291,10 @@ skip_previous = str_lit.checkbox(
 # one bounded batch and continues on the next pass until the unknown set is
 # empty.
 #
+# FORCE re-asks only domains still in Ready to Check - a cached "clean" answer
+# is retried, a cached temp flag is not, because a flagged domain is in the
+# temp bucket and not in the ready list.
+#
 # That is the whole fix for "it rescans on its own": the fingerprint no longer
 # carries a counter that moved on every pass.
 #
@@ -15331,8 +15335,9 @@ if deep_scan_on and _deep_ok:
     with _db2:
         str_lit.button("♻ Rescan Ready to Check", key="bb_deep_rescan",
                        width="stretch", on_click=_deep_force_click,
-                       help="Re-asks about every unknown domain in the ready list "
-                            "including domains already answered, then re-splits. "
+                       help="Re-asks about every domain still in the ready list, "
+                            "including ones already answered clean, then re-splits. "
+                            "A domain already in the temp bucket is not re-asked. "
                             "The budget still applies.")
     if not _deep_keys:
         str_lit.warning("No CHECKMAIL_KEYS secret - the deep scan will not run.")
@@ -15342,7 +15347,7 @@ if deep_scan_on and _deep_ok:
     if _deep_left <= 0:
         str_lit.warning("The request budget is spent - nothing new will be asked.")
     if _deep_force:
-        str_lit.caption("♻ Rescan armed: the next pass re-asks answered domains too.")
+        str_lit.caption("♻ Rescan armed: the next pass re-asks the ready list.")
 elif not _deep_ok:
     str_lit.caption("tempdeep.py is not loaded - the deep scanner stays off.")
 
@@ -15419,7 +15424,8 @@ if raw_text:
                 _d = _l.split(":", 1)[0].split("@")[-1].lower()
                 if not _d or _d in _known_dom:
                     continue
-                if not _deep_force and tempdeep.record_of(_dcache, _d) is not None:
+                _drec = tempdeep.record_of(_dcache, _d)
+                if _drec is not None and (not _deep_force or _drec.get("d")):
                     continue
                 _unknown.setdefault(_d, _l.split(":", 1)[0].strip())
             _deep_left = tempdeep.remaining(_dcache)
