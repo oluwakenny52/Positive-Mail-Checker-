@@ -1,0 +1,47 @@
+.streamlit/secrets.toml
+proxies.txt
+# v13.39: proxies_all.txt is the raw fetched pool and holds proxy credentials.
+proxies_all.txt
+proxy_meta.json
+domain_cache.json
+hosts_cache.json
+session_cache.json
+app_config.json
+last_account.txt
+manual_valid_accounts.txt
+disposable_domains.txt
+clean_valid_accounts.txt
+valid_accounts.txt
+mail_results/
+# v13.47: the per-user store. runstate.py and user_file() write <hash>_mail_results/
+# under here, so a local run no longer litters the repo root with one directory per
+# unlock. The old bare mail_results/ line stays above for repos that already have one.
+data/
+data/*/shots/
+*.zip
+__pycache__/
+*.py[cod]
+.DS_Store
+# v13.39: the patch scripts leave these behind.
+*.bak
+*.bak.*
+# tier2_split.py report - regenerated on every run
+TIER2_MANIFEST.txt
+app.py.tmp_v1339*
+download_presets.json
+passkey.json
+passkey.json.tmp
+*_mail_results/
+# v13.70: the notification ring and its seen marker. They live under data/, so the
+# bare names only matter for a headless run.
+notifications.jsonl
+notify_seen.json
+*_notifications.jsonl
+*_notify_seen.json
+# v13.76: theme.json is a per-user RUNTIME file, not a committed seed. The
+# committed copy was stamped v13.40 and advertised a build that no longer existed.
+theme.json
+*_theme.json
+.pw-browsers/
+.pw-profile/
+__pycache__/

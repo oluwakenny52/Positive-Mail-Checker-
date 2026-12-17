@@ -1,9 +1,22 @@
-streamlit
-pandas
-dnspython
-requests
-PySocks
-playwright
-nest_asyncio
-aiohttp
-
+# v13.83 — playwright + greenlet added for the breach page's browser tier.
+#
+# THE PAIR IS THE POINT. greenlet below 3.2 has no cp314 wheel and its sources do
+# not compile against the 3.14 headers (Py_C_RECURSION_LIMIT removed), so an
+# unpinned install builds from source and fails. 3.5.6 ships a cp314 wheel.
+# playwright 1.55 is the first release that installs from wheels on 3.14.
+#
+# Nothing else imports playwright. breach.py guards the import and degrades to
+# HTTP-only, so if this ever fails to resolve the app still runs - it just cannot
+# resolve a Cloudflare-challenged address.
+#
+# THE ORIGINAL PINS, unchanged, for the reason recorded at v13.37:
+# pandas 2.2.3 has no cp314 wheel, and Streamlit Cloud force-replaces pyarrow
+# 26.x with <25 (apache/arrow#50471, segfault).
+streamlit==1.66.1
+pandas==3.1.0
+requests==2.34.2
+dnspython==2.9.0
+PySocks==1.7.1
+pyarrow==24.0.0
+playwright==1.55.0
+greenlet==3.5.6
