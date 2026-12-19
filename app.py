@@ -23991,11 +23991,12 @@ def _kw_render_account_groups(rows, compact, render_id):
             for value in (row.get("counts") or {}).values()
         )
         key_hash = hashlib.sha1(email.encode("utf-8")).hexdigest()[:12]
+        mode_key = "compact" if compact else "expanded"
         with str_lit.expander(
             f"📧 {email} · {len(account_rows)} hit message(s) · "
             f"{occurrence_count} occurrence(s)",
             expanded=not compact,
-            key=f"kw_account_hits_{render_id}_{key_hash}",
+            key=f"kw_account_hits_{render_id}_{mode_key}_{key_hash}",
         ):
             account_password = next(
                 (str(row.get("password") or "") for row in account_rows

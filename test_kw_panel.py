@@ -8,13 +8,13 @@ import pathlib
 
 class FakeStreamlit:
     def __init__(self):
-        self.expander_keys = set()
+        self.expanders = {}
 
     def expander(self, _label, **kwargs):
         key = kwargs["key"]
-        if key in self.expander_keys:
+        if key in self.expanders:
             raise AssertionError(f"duplicate expander key: {key}")
-        self.expander_keys.add(key)
+        self.expanders[key] = kwargs["expanded"]
         return contextlib.nullcontext()
 
     def code(self, *_args, **_kwargs):
@@ -52,8 +52,10 @@ def main():
     render_groups = namespace["_kw_render_account_groups"]
     render_groups(rows, compact=True, render_id=1)
     render_groups(rows, compact=True, render_id=2)
-    assert len(streamlit.expander_keys) == 2
-    print("PASS: repeated panel renders use distinct account expander keys")
+    render_groups(rows, compact=False, render_id=2)
+    assert len(streamlit.expanders) == 3
+    assert sorted(streamlit.expanders.values()) == [False, False, True]
+    print("PASS: renders and compact-mode changes use distinct expander keys")
 
 
 if __name__ == "__main__":
