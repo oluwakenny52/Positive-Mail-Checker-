@@ -3037,6 +3037,7 @@ def default_theme() -> dict:
         "bg": p["bg"], "panel": p["panel"], "text": p["text"],
         "radius": 14, "glow": True, "animate": True, "glass": True,
         "brightness": 100, "contrast": 100,
+        "text_weight": 400, "text_sharpness": 0.0,
         "colorize_logs": True,
         "hero_title": f"⚡ Mega Ultimate Mail Checker {BUILD_TAG}",
         "hero_sub": "Plug-and-play edition - click 📥 Fetch & Test All Proxies, then press "
@@ -3110,6 +3111,7 @@ if str_lit.session_state.get("_theme_owner") != os.path.basename(user_file("")):
     str_lit.session_state.pop("theme", None)
     for _tk in ("th_mode", "th_preset", "th_g1", "th_g2", "th_accent", "th_accent2", "th_bg",
                 "th_panel", "th_text", "th_radius", "th_brightness", "th_contrast",
+                "th_text_weight", "th_text_sharpness",
                 "th_glow", "th_glass",
                 "th_animate", "th_hero_title", "th_hero_sub", "colorize_logs"):
         str_lit.session_state.pop(_tk, None)
@@ -3140,7 +3142,8 @@ def _sync_theme_from_widgets():
         if wk in str_lit.session_state:
             th[k] = str_lit.session_state[wk]
     th["mode"] = str_lit.session_state.get("th_mode", th.get("mode", "Dark"))
-    for k in ("radius", "brightness", "contrast", "glow", "animate", "glass"):
+    for k in ("radius", "brightness", "contrast", "text_weight", "text_sharpness",
+              "glow", "animate", "glass"):
         wk = f"th_{k}"
         if wk in str_lit.session_state:
             th[k] = str_lit.session_state[wk]
@@ -3190,7 +3193,8 @@ def _reset_theme():
     for k in ("g1", "g2", "accent", "accent2", "bg", "panel", "text"):
         str_lit.session_state[f"th_{k}"] = d[k]
     str_lit.session_state["th_mode"] = d["mode"]
-    for k in ("radius", "brightness", "contrast", "glow", "animate", "glass"):
+    for k in ("radius", "brightness", "contrast", "text_weight", "text_sharpness",
+              "glow", "animate", "glass"):
         str_lit.session_state[f"th_{k}"] = d[k]
     str_lit.session_state["th_preset"] = d["preset"]
     str_lit.session_state["th_hero_title"] = d["hero_title"]
@@ -3293,6 +3297,8 @@ def theme_css(th: dict) -> str:
     r = int(th.get("radius", 14))
     brightness = max(50, min(150, int(th.get("brightness", 100)))) / 100
     contrast = max(50, min(150, int(th.get("contrast", 100)))) / 100
+    text_weight = max(300, min(700, int(th.get("text_weight", 400))))
+    text_sharpness = max(0.0, min(0.5, float(th.get("text_sharpness", 0.0))))
     light = is_light(th)
     border = "rgba(15,23,42,0.14)" if light else "rgba(255,255,255,0.10)"
     soft = "rgba(15,23,42,0.05)" if light else "rgba(255,255,255,0.04)"
@@ -3320,6 +3326,9 @@ def theme_css(th: dict) -> str:
     }}
     [data-testid="stMain"] {{
         filter: brightness({brightness:.2f}) contrast({contrast:.2f});
+        font-weight: {text_weight};
+        -webkit-text-stroke-width: {text_sharpness:.2f}px;
+        text-rendering: optimizeLegibility;
     }}
     [data-testid="stHeader"] {{ background: transparent !important; }}
     [data-testid="stSidebar"] {{
@@ -6897,6 +6906,8 @@ with str_lit.sidebar.expander("🎨 Theme Studio & Colours", expanded=False):
         "th_radius": int(th.get("radius", 14)),
         "th_brightness": int(th.get("brightness", 100)),
         "th_contrast": int(th.get("contrast", 100)),
+        "th_text_weight": int(th.get("text_weight", 400)),
+        "th_text_sharpness": float(th.get("text_sharpness", 0.0)),
         "th_glow": bool(th.get("glow", True)),
         "th_glass": bool(th.get("glass", True)),
         "th_animate": bool(th.get("animate", True)),
@@ -6942,6 +6953,14 @@ with str_lit.sidebar.expander("🎨 Theme Studio & Colours", expanded=False):
     str_lit.slider(
         "App contrast", 50, 150, step=5, key="th_contrast",
         help="Adjusts contrast across the main page and both mailbox readers.",
+    )
+    str_lit.slider(
+        "Text boldness", 300, 700, step=50, key="th_text_weight",
+        help="Sets the base text weight across the main page and both mailbox readers.",
+    )
+    str_lit.slider(
+        "Text sharpness", 0.0, 0.5, step=0.05, key="th_text_sharpness",
+        help="Adds a subtle edge stroke to text across both mailbox readers and the app.",
     )
 
     t_a, t_b = str_lit.columns(2)

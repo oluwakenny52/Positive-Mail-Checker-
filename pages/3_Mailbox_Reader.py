@@ -321,9 +321,12 @@ def default_theme() -> dict:
     p = THEME_PRESETS[DEFAULT_PRESET]
     return {
         "preset": DEFAULT_PRESET,
+        "mode": "Dark",
         "g1": p["g1"], "g2": p["g2"], "accent": p["accent"], "accent2": p["accent2"],
         "bg": p["bg"], "panel": p["panel"], "text": p["text"],
         "radius": 14, "glow": True, "animate": True, "glass": True, "colorize_logs": True,
+        "brightness": 100, "contrast": 100,
+        "text_weight": 400, "text_sharpness": 0.0,
     }
 
 def _theme_candidates() -> List[str]:
@@ -392,6 +395,10 @@ def theme_css(th: dict) -> str:
     ac, ac2 = th["accent"], th["accent2"]
     bg, panel, text = th["bg"], th["panel"], _readable_text(th)
     r = int(th.get("radius", 14))
+    brightness = max(50, min(150, int(th.get("brightness", 100)))) / 100
+    contrast = max(50, min(150, int(th.get("contrast", 100)))) / 100
+    text_weight = max(300, min(700, int(th.get("text_weight", 400))))
+    text_sharpness = max(0.0, min(0.5, float(th.get("text_sharpness", 0.0))))
     light = is_light(th)
     border = "rgba(15,23,42,0.14)" if light else "rgba(255,255,255,0.10)"
     soft = "rgba(15,23,42,0.05)" if light else "rgba(255,255,255,0.04)"
@@ -413,6 +420,12 @@ def theme_css(th: dict) -> str:
         --bb-bg: {bg}; --bb-panel: {panel}; --bb-text: {text}; --bb-r: {r}px;
     }}
     .stApp, [data-testid="stAppViewContainer"], section.main {{ background: {bg} !important; color: {text} !important; }}
+    [data-testid="stMain"] {{
+        filter: brightness({brightness:.2f}) contrast({contrast:.2f});
+        font-weight: {text_weight};
+        -webkit-text-stroke-width: {text_sharpness:.2f}px;
+        text-rendering: optimizeLegibility;
+    }}
     [data-testid="stHeader"] {{ background: transparent !important; }}
     [data-testid="stSidebar"] {{
         background: linear-gradient(180deg, {panel} 0%, {bg} 100%) !important;
@@ -757,6 +770,10 @@ with st.sidebar.expander("🎨 Theme (synced with checker)", expanded=False):
         "rd_preset": THEME.get("preset", DEFAULT_PRESET) if THEME.get("preset", DEFAULT_PRESET) in _names else DEFAULT_PRESET,
         "rd_g1": THEME["g1"], "rd_g2": THEME["g2"],
         "rd_bg": THEME["bg"], "rd_text": THEME["text"],
+        "rd_brightness": int(THEME.get("brightness", 100)),
+        "rd_contrast": int(THEME.get("contrast", 100)),
+        "rd_text_weight": int(THEME.get("text_weight", 400)),
+        "rd_text_sharpness": float(THEME.get("text_sharpness", 0.0)),
     }
     for _k, _v in _seed.items():
         if _k not in st.session_state:
@@ -779,6 +796,42 @@ with st.sidebar.expander("🎨 Theme (synced with checker)", expanded=False):
     with _cb:
         st.color_picker("Gradient End", key="rd_g2")
         st.color_picker("Body Text", key="rd_text")
+
+        def _rd_save_display_adjustments():
+            THEME["brightness"] = max(50, min(150, int(st.session_state["rd_brightness"])))
+            THEME["contrast"] = max(50, min(150, int(st.session_state["rd_contrast"])))
+            THEME["text_weight"] = max(300, min(700, int(st.session_state["rd_text_weight"])))
+            THEME["text_sharpness"] = max(
+                0.0, min(0.5, float(st.session_state["rd_text_sharpness"]))
+            )
+            save_theme(THEME)
+
+        # Keep these in sync with the shared theme file so changes made in Theme
+        # Studio on app.py are reflected when this standalone page is opened.
+        st.session_state["rd_brightness"] = int(THEME.get("brightness", 100))
+        st.session_state["rd_contrast"] = int(THEME.get("contrast", 100))
+        st.session_state["rd_text_weight"] = int(THEME.get("text_weight", 400))
+        st.session_state["rd_text_sharpness"] = float(THEME.get("text_sharpness", 0.0))
+        st.slider(
+            "App brightness", 50, 150, step=5, key="rd_brightness",
+            on_change=_rd_save_display_adjustments,
+            help="Adjusts the main page and both mailbox readers. The sidebar stays unchanged.",
+        )
+        st.slider(
+            "App contrast", 50, 150, step=5, key="rd_contrast",
+            on_change=_rd_save_display_adjustments,
+            help="Adjusts contrast across the main page and both mailbox readers.",
+        )
+        st.slider(
+            "Text boldness", 300, 700, step=50, key="rd_text_weight",
+            on_change=_rd_save_display_adjustments,
+            help="Sets the base text weight across the main page and both mailbox readers.",
+        )
+        st.slider(
+            "Text sharpness", 0.0, 0.5, step=0.05, key="rd_text_sharpness",
+            on_change=_rd_save_display_adjustments,
+            help="Adds a subtle edge stroke to text across both mailbox readers and the app.",
+        )
 
     if (
         st.session_state["rd_g1"] != THEME["g1"]
