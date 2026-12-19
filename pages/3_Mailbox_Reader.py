@@ -1859,19 +1859,21 @@ def _ensure_file(m):
     except Exception:
         pass
     try:
-        if getattr(m, "file", None) is not None:
+        if m.__dict__.get("file") is not None:
             return
     except Exception:
         pass
     try:
-        m.file = m.sock.makefile("rb")
-        return
+        stream = m.sock.makefile("rb")
+        if isinstance(getattr(type(m), "file", None), property):
+            m._file = stream
+        else:
+            m.file = stream
     except Exception:
-        pass
-    try:
-        m._file = m.sock.makefile("rb")
-    except Exception:
-        pass
+        try:
+            m._file = m.sock.makefile("rb")
+        except Exception:
+            pass
 
 class _ProxyIMAP4SSL(imaplib.IMAP4_SSL):
     """Implicit-TLS IMAP that routes through the proxy and uses an unverified
