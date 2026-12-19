@@ -1054,6 +1054,8 @@ _BOT_HIDE_CATEGORIES = (
     "💳 CARD / DEBIT",
 )
 _BOT_HIDE_DEFAULTS = ("🤖 BOT MSG", "🔑 OTP / CODE", "📱 TELEGRAM")
+_BOT_HUB_CATEGORIES = (*_BOT_HIDE_CATEGORIES, "🕵️ EXTORTION / RANSOM")
+_BOT_HUB_DEFAULTS = ("🤖 BOT MSG", "🔑 OTP / CODE", "📱 TELEGRAM")
 
 # `owner` is the unlocked hash. The writer, the valid-list cache and the ZIP
 # cache are all process values, so they must be reset when a DIFFERENT user's run
@@ -1105,10 +1107,10 @@ def _ui_list(v, options, default):
     return keep or list(default)
 
 
-def _ui_bot_categories(v):
+def _ui_bot_categories(v, options=_BOT_HIDE_CATEGORIES, defaults=_BOT_HIDE_DEFAULTS):
     if not isinstance(v, list):
-        return list(_BOT_HIDE_DEFAULTS)
-    return [x for x in v if isinstance(x, str) and x in _BOT_HIDE_CATEGORIES]
+        return list(defaults)
+    return [x for x in v if isinstance(x, str) and x in options]
 
 
 def _ui_folder_options():
@@ -1185,6 +1187,10 @@ def _ui_reseed() -> None:
         st.session_state["otp_category_select"] = _c or ["All Security Categories"]
     if "bot_hide_categories" in settings and "bot_hide_categories" not in st.session_state:
         st.session_state["bot_hide_categories"] = _ui_bot_categories(settings.get("bot_hide_categories"))
+    if "bot_hub_categories" in settings and "bot_hub_categories" not in st.session_state:
+        st.session_state["bot_hub_categories"] = _ui_bot_categories(
+            settings.get("bot_hub_categories"), _BOT_HUB_CATEGORIES, _BOT_HUB_DEFAULTS
+        )
 
 
 def _reader_ui_restore() -> None:
@@ -1240,6 +1246,10 @@ def _reader_ui_restore() -> None:
             st.session_state["otp_category_select"] = _cats or ["All Security Categories"]
         if "bot_hide_categories" in settings and "bot_hide_categories" not in st.session_state:
             st.session_state["bot_hide_categories"] = _ui_bot_categories(settings.get("bot_hide_categories"))
+        if "bot_hub_categories" in settings and "bot_hub_categories" not in st.session_state:
+            st.session_state["bot_hub_categories"] = _ui_bot_categories(
+                settings.get("bot_hub_categories"), _BOT_HUB_CATEGORIES, _BOT_HUB_DEFAULTS
+            )
 
     scope = data.get("scope") or ""
     bodies = data.get("bodies")
@@ -1280,6 +1290,11 @@ def _reader_ui_snapshot() -> dict:
     if isinstance(_bot_hide_cats, list):
         out["bot_hide_categories"] = [
             c for c in _bot_hide_cats if isinstance(c, str) and c in _BOT_HIDE_CATEGORIES
+        ]
+    _bot_hub_cats = st.session_state.get("bot_hub_categories")
+    if isinstance(_bot_hub_cats, list):
+        out["bot_hub_categories"] = [
+            c for c in _bot_hub_cats if isinstance(c, str) and c in _BOT_HUB_CATEGORIES
         ]
     return out
 
@@ -4985,7 +5000,19 @@ st.markdown("---")
 # checkbox, not expander.
 hub_bot_open = st.checkbox("🤖 Mass Bot Purge & Intelligence Hub", key="hub_bot_open")
 if hub_bot_open:
-    all_loaded_bot_msgs = [m for m in st.session_state.current_messages if m.get("is_bot")]
+    if "bot_hub_categories" not in st.session_state:
+        st.session_state["bot_hub_categories"] = list(_BOT_HUB_DEFAULTS)
+    bot_hub_categories = st.multiselect(
+        "Bot Categories to Show and Purge",
+        options=_BOT_HUB_CATEGORIES,
+        key="bot_hub_categories",
+        help="The preview and mass-delete action include only loaded messages matching at least one selected category.",
+    )
+    bot_category_set = set(bot_hub_categories)
+    all_loaded_bot_msgs = [
+        m for m in st.session_state.current_messages
+        if m.get("is_bot") and bot_category_set.intersection(m.get("categories") or [])
+    ]
 
     if "bot_hub_folder_select" not in st.session_state:
         st.session_state["bot_hub_folder_select"] = ["INBOX"]
@@ -5011,13 +5038,13 @@ if hub_bot_open:
 
     bot_page_size = st.slider("Bot Stream Results Page Size", 5, 200, key="bot_page_size_slider")
 
-    st.caption("⚠️ The purge below deletes only the bot messages currently shown in the loaded stream. "
+    st.caption("⚠️ The purge deletes only the selected-category messages currently shown in the loaded stream. "
                "It uses their stored IDs. It does not run a new server search.")
 
     b_act1, b_act2 = st.columns(2)
 
     with b_act1:
-        if st.button("🔍 Scan Folder For Bot/OTP/Telegram Messages", width="stretch"):
+        if st.button("🔍 Scan Folder for Selected Categories", width="stretch"):
             host = resolve_active_host(active_email)
             if not active_email or not active_password or not host:
                 st.error("Please connect first.")
@@ -5026,7 +5053,7 @@ if hub_bot_open:
             else:
                 try:
                     target_scope = bot_target_folder
-                    with st.spinner("Scanning target folders for bot & Telegram intelligence..."):
+                    with st.spinner("Scanning target folders..."):
                         mail = get_active_mail(active_email, active_password, host)
                         msgs = fetch_messages_paginated(
                             mail, active_email, active_password, host, target_scope, mode="FOLDER_ONLY",
@@ -5045,9 +5072,9 @@ if hub_bot_open:
                     st.error(str(ex))
 
     with b_act2:
-        if st.button("🚨 Mass Delete All Detected Bot Messages", type="primary", width="stretch"):
+        if st.button("🚨 Mass Delete Selected Category Messages", type="primary", width="stretch"):
             if not all_loaded_bot_msgs:
-                st.warning("No bot messages detected in current loaded stream to delete.")
+                st.warning("No messages matching the selected categories are loaded to delete.")
             else:
                 st.session_state.bot_diag_logs = []
                 host = resolve_active_host(active_email)
@@ -5055,6 +5082,7 @@ if hub_bot_open:
                     bot_log("🤖 [BOT ENGINE DIAGNOSTIC START] Initializing Mass Deletion Sequence...")
                     mail = get_active_mail(active_email, active_password, host)
                     deleted_count = 0
+                    deleted_messages = set()
 
                     by_folder = {}
                     for bm in all_loaded_bot_msgs:
@@ -5096,14 +5124,18 @@ if hub_bot_open:
                             skipped_folders.append(r_folder)
                             continue
                         deleted_count += len(ids)
-                        bot_log(f"  └─ marked {len(ids)} bot message(s) deleted in '{r_folder}'.")
+                        deleted_messages.update((r_folder, mid) for mid in ids)
+                        bot_log(f"  └─ marked {len(ids)} selected message(s) deleted in '{r_folder}'.")
 
                     if skipped_folders:
                         bot_log(f"🏁 Skipped folders: {skipped_folders}")
 
-                    bot_log(f"🏁 [MASS DELETE COMPLETE] Purged {deleted_count} messages across {len(folders) - len(skipped_folders)} folder(s).")
+                    bot_log(f"🏁 [MASS DELETE COMPLETE] Purged {deleted_count} selected message(s) across {len(folders) - len(skipped_folders)} folder(s).")
 
-                    st.session_state.current_messages = [m for m in st.session_state.current_messages if not m.get("is_bot")]
+                    st.session_state.current_messages = [
+                        m for m in st.session_state.current_messages
+                        if (m.get("folder"), m.get("id")) not in deleted_messages
+                    ]
                     # the pager counts server matches, so the deleted rows have to
                     # come off the total or the last pages are phantom.
                     _tm = st.session_state.get("total_matched_count")
@@ -5126,7 +5158,7 @@ if hub_bot_open:
         end_idx = start_idx + bot_page_size
         paged_bot_msgs = all_loaded_bot_msgs[start_idx:end_idx]
 
-        st.markdown(f"**Showing Bot Page {bot_curr_p} of {bot_total_pages} ({len(all_loaded_bot_msgs)} Total Detected Bots)**")
+        st.markdown(f"**Showing Page {bot_curr_p} of {bot_total_pages} ({len(all_loaded_bot_msgs)} Messages Matching Selected Categories)**")
 
         for idx, bm in enumerate(paged_bot_msgs, start_idx + 1):
             _subj = re.sub(r"\s+", " ", str(bm.get("subject", "")))[:120]
@@ -5152,7 +5184,7 @@ if hub_bot_open:
                 save_session_cache()
                 st.rerun()
     else:
-        st.caption("No bot messages currently loaded in session memory.")
+        st.caption("No messages matching the selected categories are currently loaded in session memory.")
 
     st.markdown("#### 🛠️ Mass Bot Delete Diagnostic & Diagnose Log Screen")
     if st.session_state.bot_diag_logs:
