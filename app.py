@@ -23601,6 +23601,7 @@ if _AI is not None:
 
 _kw_panel = {"head": None, "trace": None, "rescan": None}
 _KW_BTN_PAINTED = set()
+_KW_PANEL_RENDER_ID = 0
 _KW_FILTER_PAINTED = set()
 _KW_ROW_CAP = 120
 _KW_ROW_PARSE_MAX = 300
@@ -23973,7 +23974,7 @@ def _kw_hit_html(row, include_account=True):
             "margin:0 0 8px 0;background:rgba(139,92,246,.07);"
             "border-radius:6px'>" + body + "</div>")
 
-def _kw_render_account_groups(rows, compact):
+def _kw_render_account_groups(rows, compact, render_id):
     groups = {}
     for row in rows:
         email = str(row.get("email") or "").strip() or "(unknown account)"
@@ -23994,7 +23995,7 @@ def _kw_render_account_groups(rows, compact):
             f"📧 {email} · {len(account_rows)} hit message(s) · "
             f"{occurrence_count} occurrence(s)",
             expanded=not compact,
-            key="kw_account_hits_" + key_hash,
+            key=f"kw_account_hits_{render_id}_{key_hash}",
         ):
             account_password = next(
                 (str(row.get("password") or "") for row in account_rows
@@ -24897,6 +24898,9 @@ def _kw_filter_set(kind, values):
 def render_kw_panel():
     if not str_lit.session_state.get("bb_kw_panel_show"):
         return
+    global _KW_PANEL_RENDER_ID
+    _KW_PANEL_RENDER_ID += 1
+    render_id = _KW_PANEL_RENDER_ID
     live = globals().get("_kw_live")
     _head = _kw_panel.get("head")
     _tr_el = _kw_panel.get("trace")
@@ -25162,6 +25166,7 @@ def render_kw_panel():
                     _drawn_rows,
                     compact=bool(str_lit.session_state.get(
                         "bb_kw_compact_mode", True)),
+                    render_id=render_id,
                 )
                 str_lit.caption(
                     f"{len(_drawn_rows)} hit row(s) shown"
