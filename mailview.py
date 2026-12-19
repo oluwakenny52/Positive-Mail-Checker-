@@ -74,6 +74,10 @@ _SHELL = (
     '.mail-html-view span,.mail-html-view div,.mail-html-view strong,'
     '.mail-html-view em,.mail-html-view small,.mail-html-view pre,.mail-html-view code{'
     'color:#202124!important;-webkit-text-fill-color:#202124!important;opacity:1!important;}'
+    '.mail-html-view p,.mail-html-view li,.mail-html-view td,.mail-html-view th,'
+    '.mail-html-view span,.mail-html-view div,.mail-html-view em,.mail-html-view small,'
+    '.mail-html-view pre,.mail-html-view code{'
+    'font-weight:%d!important;text-shadow:%s!important;}'
     '.mail-html-view h1,.mail-html-view h2,.mail-html-view h3,.mail-html-view h4,'
     '.mail-html-view h5,.mail-html-view h6{color:#111827!important;-webkit-text-fill-color:#111827!important;}'
     '.mail-html-view a,.mail-html-view a span{color:#0755a8!important;-webkit-text-fill-color:#0755a8!important;}'
@@ -319,17 +323,19 @@ def _paint(st, raw, key, markup, allow_remote, ns="", brightness=100, contrast="
         cut = len(markup) > _MAX_MARKUP
         body = markup[:_MAX_MARKUP] if cut else markup
         clean = sanitize(body, inline_images(raw), allow_remote)
+        if text_sharpness <= 0:
+            shadow = "none"
+        else:
+            n = text_sharpness
+            shadow = ("%.2fpx 0 #000,-%.2fpx 0 #000,0 %.2fpx #000,0 -%.2fpx #000"
+                      % (n, n, n, n))
         if contrast == "Maximum":
-            if text_sharpness <= 0:
-                shadow = "none"
-            else:
-                n = text_sharpness
-                shadow = ("%.2fpx 0 #000,-%.2fpx 0 #000,0 %.2fpx #000,0 -%.2fpx #000"
-                          % (n, n, n, n))
             shell = _SHELL_MAXIMUM % (brightness, text_weight, shadow, shadow, clean)
         else:
-            template = _SHELL if contrast == "Balanced" else _SHELL_ORIGINAL
-            shell = template % (brightness, clean)
+            if contrast == "Balanced":
+                shell = _SHELL % (brightness, text_weight, shadow, clean)
+            else:
+                shell = _SHELL_ORIGINAL % (brightness, clean)
         if cut:
             shell += ("<p style='color:#666'>[... display cut at %d KB - the full "
                       "message is in View Raw RFC822]</p>" % (_MAX_MARKUP // 1024))

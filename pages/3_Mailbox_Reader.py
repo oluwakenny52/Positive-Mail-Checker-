@@ -1114,6 +1114,47 @@ _BOT_HIDE_DEFAULTS = ("🤖 BOT MSG", "🔑 OTP / CODE", "📱 TELEGRAM")
 _BOT_HUB_CATEGORIES = (*_BOT_HIDE_CATEGORIES, "🕵️ EXTORTION / RANSOM")
 _BOT_HUB_DEFAULTS = ("🤖 BOT MSG", "🔑 OTP / CODE", "📱 TELEGRAM")
 
+_READER_UI_DEFAULTS = {
+    "mv_remote": False,
+    "hub_otp_open": False,
+    "hub_search_open": False,
+    "hub_bot_open": False,
+    "otp_clean_toggle": True,
+    "otp_regex_chk": True,
+    "otp_all_folders": False,
+    "deep_all_folders": False,
+    "bot_filter_mode": False,
+    "reader_use_proxy": False,
+    "otp_custom_kw": "",
+    "otp_blacklist_kw": "Telegram, spam, scam, promo",
+    "deep_search_query": "",
+    "deep_search_blacklist_kw": "",
+    "folder_sel": "INBOX",
+    "mv_view": "Text",
+    "bot_filter_view": "All",
+    "mv_html_contrast": "Balanced",
+    "otp_search_field": "TEXT",
+    "deep_search_field": "TEXT",
+    "sort_order_sel": "Newest First",
+    "ui_font_size": 16,
+    "ui_content_scale": 100,
+    "mv_html_brightness": 100,
+    "mv_html_weight": 400,
+    "mv_html_sharpness": 0,
+    "page_size_sel": 15,
+    "stream_page_size": 15,
+    "otp_page_size_slider": 15,
+    "search_page_size_slider": 15,
+    "bot_page_size_slider": 15,
+    "bot_scan_depth": 100,
+    "otp_scan_scope": ["INBOX"],
+    "deep_search_scope": ["INBOX"],
+    "bot_hub_folder_select": ["INBOX"],
+    "otp_category_select": ["All Security Categories"],
+    "bot_hide_categories": list(_BOT_HIDE_DEFAULTS),
+    "bot_hub_categories": list(_BOT_HUB_DEFAULTS),
+}
+
 # `owner` is the unlocked hash. The writer, the valid-list cache and the ZIP
 # cache are all process values, so they must be reset when a DIFFERENT user's run
 # reaches them - otherwise one user's write suppresses the other's.
@@ -1256,10 +1297,8 @@ def _reader_ui_restore() -> None:
     Overwrite-versus-skip is the whole point. On a rerun the LIVE widget value
     must win, or every slider snaps back to whatever was on disk when the run
     started and the control can never move. So the file is read on the first run
-    only, and even then a key that a widget already owns this run has to be
-    FORCED: bot_filter_mode and reader_use_proxy are initialised in block 013, and
-    the Display Fit pair is written by auth.fit() in block 001 - a plain "only
-    seed missing keys" restore can never reach any of them.
+    only, and settings already present from the session cache are overwritten
+    only when the UI settings file is the more recently maintained source.
     """
     if st.session_state.get("_ui_restored"):
         return
@@ -1274,6 +1313,12 @@ def _reader_ui_restore() -> None:
             st.session_state["bot_filter_mode"] = _ui_bool(settings.get("bot_filter_mode"), False)
         if "reader_use_proxy" in settings:
             st.session_state["reader_use_proxy"] = _ui_bool(settings.get("reader_use_proxy"), False)
+        # The session cache also contains these settings, but it is updated only
+        # by mailbox actions. The reader UI file is written on every rerun, so it
+        # is the authoritative source after a browser reload.
+        for k in ("folder_sel", "sort_order_sel", "bot_filter_view"):
+            if k in settings:
+                st.session_state[k] = _ui_text(settings.get(k))
         for k in ("ui_font_size", "ui_content_scale"):
             if k in settings:
                 lo, hi, dflt = _UI_NUMS[k]
@@ -1396,6 +1441,17 @@ def _reader_ui_save(force: bool = False) -> None:
         _RESEED["mtime"] = None
     except Exception as ex:
         _UI_WRITE["err"] = str(ex)
+
+
+def _reader_ui_reset_settings() -> None:
+    """Restore mailbox controls without removing the account or loaded mail."""
+    for key, value in _READER_UI_DEFAULTS.items():
+        st.session_state[key] = list(value) if isinstance(value, list) else value
+    _RESEED["vals"] = {}
+    _RESEED["mtime"] = None
+    _UI_WRITE["sig"] = None
+    st.session_state["_reader_settings_reset_notice"] = True
+    _reader_ui_save(force=True)
 
 
 def _reader_scope_apply(scope: str) -> None:
@@ -3331,8 +3387,6 @@ hero(
     tags=["OTP Scanner", "Card / Debit", "Telegram Filter", "Bot Purge", "Deep Search", "Microsoft XOAUTH2"],
 )
 
-render_flash()
-
 st.caption(
     f"Advanced IMAP Client with Interactive Bot Intelligence, Dedicated OTP, Debit/Credit Card & "
     f"Credentials Scanner, Multi-Field Search, Telegram/Blacklist Filter, and Deep Diagnostic Instrumentation. "
@@ -4159,17 +4213,18 @@ if st.sidebar.button("🔄 Refresh Inbox", type="secondary", width="stretch"):
     if active_email and active_password:
         host = resolve_active_host(active_email)
         try:
+            refresh_page_size = _ui_int(st.session_state.get("page_size_sel"), 5, 200, 15)
+            refresh_sort_order = st.session_state.get("sort_order_sel")
+            if refresh_sort_order not in ("Newest First", "Oldest First"):
+                refresh_sort_order = "Newest First"
             with st.spinner("Refreshing Inbox..."):
                 mail_obj = get_active_mail(active_email, active_password, host)
                 st.session_state.current_messages = fetch_messages_paginated(
                     mail_obj, active_email, active_password, host, ["INBOX"], mode="FOLDER_ONLY",
-                    page_size=15, page_number=1, sort_order="Newest First", log_target="DEBUG"
+                    page_size=refresh_page_size, page_number=1,
+                    sort_order=refresh_sort_order, log_target="DEBUG"
                 )
                 st.session_state.current_page = 1
-                # both halves of the filter move together, or the radio keeps
-                # showing a mode the boolean no longer agrees with.
-                st.session_state.bot_filter_mode = False
-                st.session_state["bot_filter_view"] = "All"
                 save_session_cache()
                 flash("Inbox refreshed successfully.")
                 st.rerun()
@@ -4177,6 +4232,16 @@ if st.sidebar.button("🔄 Refresh Inbox", type="secondary", width="stretch"):
             st.sidebar.error(f"{mv.verdict}: {mv.detail}")
         except Exception as e:
             st.sidebar.error(f"Refresh failed: {e}")
+
+st.sidebar.button(
+    "↩ Restore Mailbox Reader Settings to Defaults",
+    type="secondary",
+    width="stretch",
+    on_click=_reader_ui_reset_settings,
+    help="Reset mailbox display, filtering, and page-size preferences. Your account and loaded messages are kept.",
+)
+if st.session_state.pop("_reader_settings_reset_notice", False):
+    st.sidebar.success("Mailbox Reader settings restored to defaults.")
 
 if active_email and active_password:
     st.sidebar.markdown("---")
@@ -4267,10 +4332,6 @@ _folders_now = st.session_state.get("mb_folders") or ["INBOX"]
 if st.session_state.get("folder_sel") not in _folders_now:
     st.session_state["folder_sel"] = _folders_now[0]
 
-_ps_pending = st.session_state.pop("_pending_page_size", None)
-if isinstance(_ps_pending, int):
-    st.session_state["page_size_sel"] = max(5, min(200, _ps_pending))
-
 if st.session_state.get("sort_order_sel") not in ("Newest First", "Oldest First"):
     st.session_state["sort_order_sel"] = "Newest First"
 if not isinstance(st.session_state.get("page_size_sel"), int):
@@ -4311,6 +4372,10 @@ if st.button("📂 Load Folder Messages", type="primary", width="stretch"):
                 st.rerun()
         except Exception as e:
             st.error(str(e))
+
+# Action confirmations belong beside the mailbox controls that produced them,
+# not between the hero and the rest of the page.
+render_flash()
 # @@END 037 FOLDER_LOGS_AND_CONTROLS
 
 
@@ -4358,38 +4423,39 @@ if _mv_remote:
     st.session_state["mv_view"] = "HTML"
 _mv_view = st.radio("Message view", ["Text", "HTML"], horizontal=True, key="mv_view")
 if _mv_view == "HTML":
-    if st.session_state.get("mv_html_contrast") not in ("Balanced", "Maximum", "Original"):
-        st.session_state["mv_html_contrast"] = "Balanced"
-    _mv_html_contrast = st.selectbox(
-        "HTML text contrast",
-        ["Balanced", "Maximum", "Original"],
-        key="mv_html_contrast",
-        help="Maximum removes sender text washout and forces true black text with blue links.",
-    )
-    _mv_html_brightness = st.slider(
-        "HTML email brightness",
-        min_value=50,
-        max_value=100,
-        step=5,
-        key="mv_html_brightness",
-        help="Adjusts the brightness of the full rendered email, including its text, images, and backgrounds.",
-    )
-    _mv_html_weight = st.slider(
-        "HTML text boldness",
-        min_value=300,
-        max_value=700,
-        step=50,
-        key="mv_html_weight",
-        help="Controls the weight of ordinary HTML email text. Maximum contrast makes this strongest.",
-    )
-    _mv_html_sharpness = st.slider(
-        "HTML text sharpness",
-        min_value=0,
-        max_value=50,
-        step=5,
-        key="mv_html_sharpness",
-        help="Adds a subtle black edge to text in Maximum contrast mode.",
-    )
+    with st.expander("🎨 HTML display settings", expanded=False):
+        if st.session_state.get("mv_html_contrast") not in ("Balanced", "Maximum", "Original"):
+            st.session_state["mv_html_contrast"] = "Balanced"
+        _mv_html_contrast = st.selectbox(
+            "HTML text contrast",
+            ["Balanced", "Maximum", "Original"],
+            key="mv_html_contrast",
+            help="Balanced improves readability; Maximum forces black text and blue links; Original preserves sender styling.",
+        )
+        _mv_html_brightness = st.slider(
+            "HTML email brightness",
+            min_value=50,
+            max_value=100,
+            step=5,
+            key="mv_html_brightness",
+            help="Adjusts the brightness of the full rendered email in every contrast mode.",
+        )
+        _mv_html_weight = st.slider(
+            "HTML text boldness",
+            min_value=300,
+            max_value=700,
+            step=50,
+            key="mv_html_weight",
+            help="Adjusts ordinary HTML text in Balanced and Maximum modes; Original preserves the email's styling.",
+        )
+        _mv_html_sharpness = st.slider(
+            "HTML text sharpness",
+            min_value=0,
+            max_value=50,
+            step=5,
+            key="mv_html_sharpness",
+            help="Adds a subtle text edge in Balanced and Maximum modes; Original preserves the email's styling.",
+        )
 else:
     _mv_html_contrast = "Original"
     _mv_html_brightness = 100
@@ -5177,7 +5243,6 @@ if hub_bot_open:
                         st.session_state.bot_current_page = 1
                         # the scan no longer FORCES the stream into bot filter mode;
                         # the stream stays complete unless the filter says otherwise.
-                        st.session_state["_pending_page_size"] = bot_scan_limit
                         save_session_cache()
                         flash("Scan complete. The stream holds every row; set the stream filter to Only bots to narrow it.")
                         st.rerun()
@@ -5327,5 +5392,8 @@ except Exception:
 # this is the only call that is guaranteed to be reached after the widgets, so it
 # must not be swallowed by the 1 s throttle - there is no later run to retry it.
 _reader_ui_save(force=True)
+if _UI_WRITE["err"]:
+    st.sidebar.warning("Mailbox Reader settings could not be saved. "
+                       "Check that the app's user storage is writable.")
 # @@END 043 TRAILING
 # @@EOF
