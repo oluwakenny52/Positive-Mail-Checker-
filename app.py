@@ -26766,7 +26766,11 @@ _READER_STATE_NAME = "reader_state.json"
 _READER_CACHE_NAME = "reader_cache.json"
 _READER_CACHE_BYTES = 8000000
 _READER_OWNER_KEY = "_reader_owner"
-_READER_DEFAULTS = {"acct": "", "max": 10, "remote": False, "auto": True}
+_READER_DEFAULTS = {
+    "acct": "", "max": 10, "remote": False, "auto": True,
+    "html_contrast": "Balanced", "html_brightness": 100,
+    "html_weight": 400, "html_sharpness": 0,
+}
 
 try:
     _RES_KEEP_SUFFIX = tuple(_RES_KEEP_SUFFIX) + (_READER_CACHE_NAME,)
@@ -26890,7 +26894,11 @@ def _on_reader_change():
         _reader_save({"acct": str(str_lit.session_state.get("bb_reader_acct") or ""),
                       "max": int(str_lit.session_state.get("bb_reader_max") or 10),
                       "remote": bool(str_lit.session_state.get("bb_reader_remote")),
-                      "auto": bool(str_lit.session_state.get("bb_reader_auto", True))})
+                      "auto": bool(str_lit.session_state.get("bb_reader_auto", True)),
+                      "html_contrast": str(str_lit.session_state.get("bb_reader_html_contrast") or "Balanced"),
+                      "html_brightness": int(str_lit.session_state.get("bb_reader_html_brightness") or 100),
+                      "html_weight": int(str_lit.session_state.get("bb_reader_html_weight") or 400),
+                      "html_sharpness": int(str_lit.session_state.get("bb_reader_html_sharpness") or 0)})
     except Exception:
         pass
 
@@ -26898,6 +26906,8 @@ def _on_reader_change():
 _reader_owner = _cache_owner()
 if str_lit.session_state.get(_READER_OWNER_KEY) != _reader_owner:
     for _k in ("bb_reader_acct", "bb_reader_max", "bb_reader_remote", "bb_reader_auto",
+               "bb_reader_html_contrast", "bb_reader_html_brightness",
+               "bb_reader_html_weight", "bb_reader_html_sharpness",
                "bb_reader_msgs", "bb_reader_for", "bb_reader_note",
                "bb_reader_page", "bb_reader_total", "bb_reader_combo",
                "_reader_tried", "_rdr_state",
@@ -26912,6 +26922,20 @@ if "bb_reader_remote" not in str_lit.session_state:
     str_lit.session_state["bb_reader_remote"] = bool(_rdr_state.get("remote"))
 if "bb_reader_auto" not in str_lit.session_state:
     str_lit.session_state["bb_reader_auto"] = bool(_rdr_state.get("auto", True))
+if "bb_reader_html_contrast" not in str_lit.session_state:
+    _html_contrast = str(_rdr_state.get("html_contrast") or "Balanced")
+    str_lit.session_state["bb_reader_html_contrast"] = (
+        _html_contrast if _html_contrast in ("Balanced", "Maximum", "Original") else "Balanced"
+    )
+if "bb_reader_html_brightness" not in str_lit.session_state:
+    str_lit.session_state["bb_reader_html_brightness"] = max(
+        50, min(100, int(_rdr_state.get("html_brightness") or 100)))
+if "bb_reader_html_weight" not in str_lit.session_state:
+    str_lit.session_state["bb_reader_html_weight"] = max(
+        300, min(700, int(_rdr_state.get("html_weight") or 400)))
+if "bb_reader_html_sharpness" not in str_lit.session_state:
+    str_lit.session_state["bb_reader_html_sharpness"] = max(
+        0, min(50, int(_rdr_state.get("html_sharpness") or 0)))
 if "bb_reader_max" not in str_lit.session_state:
     try:
         str_lit.session_state["bb_reader_max"] = max(
@@ -26981,6 +27005,27 @@ else:
             on_change=_on_reader_change,
             help="Inline cid: images are always shown - they are embedded in the message. "
                  "This switch is only about images hosted on the sender's server.")
+
+        bb_html_contrast = str_lit.selectbox(
+            "HTML text contrast",
+            ["Balanced", "Maximum", "Original"],
+            key="bb_reader_html_contrast",
+            on_change=_on_reader_change,
+            help="Maximum forces fully black, opaque text and blue links to remove sender washout.",
+        )
+        bb_html_brightness = str_lit.slider(
+            "HTML email brightness", 50, 100, step=5,
+            key="bb_reader_html_brightness", on_change=_on_reader_change,
+        )
+        bb_html_weight = str_lit.slider(
+            "HTML text boldness", 300, 700, step=50,
+            key="bb_reader_html_weight", on_change=_on_reader_change,
+        )
+        bb_html_sharpness = str_lit.slider(
+            "HTML text sharpness", 0, 50, step=5,
+            key="bb_reader_html_sharpness", on_change=_on_reader_change,
+            help="Edge strength for Maximum text contrast.",
+        )
 
         allow_auto = str_lit.checkbox(
             "Re-open this inbox automatically after a reload", key="bb_reader_auto",
@@ -27132,7 +27177,12 @@ else:
                     if mailview is not None and hasattr(mailview, "render") and m.get("raw"):
                         try:
                             mailview.render(str_lit, m.get("raw") or b"", _mv_key,
-                                            allow_remote=allow_remote)
+                                            allow_remote=allow_remote,
+                                            view="HTML",
+                                            brightness=bb_html_brightness,
+                                            contrast=bb_html_contrast,
+                                            text_weight=bb_html_weight,
+                                            text_sharpness=bb_html_sharpness / 100.0)
                         except TypeError as _mv_err:
                             str_lit.caption(f"renderer mismatch ({_mv_err}) - plain text shown")
                             str_lit.text_area("Message Body", height=180, key=_mv_key)

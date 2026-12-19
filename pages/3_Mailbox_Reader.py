@@ -1082,6 +1082,8 @@ _UI_NUMS = {
     "ui_font_size": (12, 22, 16),
     "ui_content_scale": (80, 140, 100),
     "mv_html_brightness": (50, 100, 100),
+    "mv_html_weight": (300, 700, 400),
+    "mv_html_sharpness": (0, 50, 0),
     "page_size_sel": (5, 200, 15),
     "stream_page_size": (5, 200, 15),
     "otp_page_size_slider": (5, 200, 15),
@@ -4356,13 +4358,13 @@ if _mv_remote:
     st.session_state["mv_view"] = "HTML"
 _mv_view = st.radio("Message view", ["Text", "HTML"], horizontal=True, key="mv_view")
 if _mv_view == "HTML":
-    if st.session_state.get("mv_html_contrast") not in ("Balanced", "Original"):
+    if st.session_state.get("mv_html_contrast") not in ("Balanced", "Maximum", "Original"):
         st.session_state["mv_html_contrast"] = "Balanced"
     _mv_html_contrast = st.selectbox(
         "HTML text contrast",
-        ["Balanced", "Original"],
+        ["Balanced", "Maximum", "Original"],
         key="mv_html_contrast",
-        help="Balanced keeps sender layouts while forcing readable dark text and blue links.",
+        help="Maximum removes sender text washout and forces true black text with blue links.",
     )
     _mv_html_brightness = st.slider(
         "HTML email brightness",
@@ -4372,9 +4374,27 @@ if _mv_view == "HTML":
         key="mv_html_brightness",
         help="Adjusts the brightness of the full rendered email, including its text, images, and backgrounds.",
     )
+    _mv_html_weight = st.slider(
+        "HTML text boldness",
+        min_value=300,
+        max_value=700,
+        step=50,
+        key="mv_html_weight",
+        help="Controls the weight of ordinary HTML email text. Maximum contrast makes this strongest.",
+    )
+    _mv_html_sharpness = st.slider(
+        "HTML text sharpness",
+        min_value=0,
+        max_value=50,
+        step=5,
+        key="mv_html_sharpness",
+        help="Adds a subtle black edge to text in Maximum contrast mode.",
+    )
 else:
     _mv_html_contrast = "Original"
     _mv_html_brightness = 100
+    _mv_html_weight = 400
+    _mv_html_sharpness = 0
 
 
 def _mv_mail():
@@ -4396,7 +4416,9 @@ def _render_body(key: str, msg: dict) -> None:
             mailview.render_auto(st, msg, key, _mv_mail, allow_remote=_mv_remote,
                                  view=_mv_view, ns=active_email,
                                  contrast=_mv_html_contrast,
-                                 brightness=_mv_html_brightness)
+                                 brightness=_mv_html_brightness,
+                                 text_weight=_mv_html_weight,
+                                 text_sharpness=_mv_html_sharpness / 100.0)
             return
         except TypeError as ex:
             st.caption(f"body renderer mismatch ({ex}) - plain text shown")
