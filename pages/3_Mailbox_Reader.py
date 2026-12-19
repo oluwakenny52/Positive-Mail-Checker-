@@ -420,7 +420,7 @@ def theme_css(th: dict) -> str:
         --bb-bg: {bg}; --bb-panel: {panel}; --bb-text: {text}; --bb-r: {r}px;
     }}
     .stApp, [data-testid="stAppViewContainer"], section.main {{ background: {bg} !important; color: {text} !important; }}
-    [data-testid="stMain"] {{
+    [data-testid="stMainBlockContainer"] {{
         filter: brightness({brightness:.2f}) contrast({contrast:.2f});
         font-weight: {text_weight};
         -webkit-text-stroke-width: {text_sharpness:.2f}px;
@@ -4517,7 +4517,11 @@ if len(active_msgs) > 0 or total_msgs > 0:
             st.caption(f"{_rows} of {total_msgs} server matches survived the fetch on this page.")
 
         for idx, msg in enumerate(active_msgs):
-            with st.expander(msg_label(msg, idx), expanded=False):
+            with st.expander(
+                msg_label(msg, idx), expanded=False, on_change="rerun",
+            ) as message_expander:
+                if not message_expander.open:
+                    continue
                 st.write(f"**Folder:** {msg['folder']}")
                 st.write(f"**From:** {msg['from']}")
                 st.write(f"**To:** {msg['to']}")
@@ -4763,7 +4767,11 @@ if hub_otp_open:
                        "server matches, so use Next / Previous to move past them.")
 
         for idx, msg in enumerate(otp_msgs):
-            with st.expander(msg_label(msg, idx), expanded=False):
+            with st.expander(
+                msg_label(msg, idx), expanded=False, on_change="rerun",
+            ) as message_expander:
+                if not message_expander.open:
+                    continue
                 st.write(f"**Folder:** {msg['folder']}")
                 st.write(f"**From:** {msg['from']}")
                 st.write(f"**To:** {msg['to']}")
@@ -4979,7 +4987,11 @@ if hub_search_open:
             st.caption(f"{_srows} of {search_total_msgs} server matches survived the fetch on this page.")
 
         for idx, msg in enumerate(search_msgs):
-            with st.expander(msg_label(msg, idx), expanded=False):
+            with st.expander(
+                msg_label(msg, idx), expanded=False, on_change="rerun",
+            ) as message_expander:
+                if not message_expander.open:
+                    continue
                 st.write(f"**Folder:** {msg['folder']}")
                 st.write(f"**From:** {msg['from']}")
                 st.write(f"**To:** {msg['to']}")

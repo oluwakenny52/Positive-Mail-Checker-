@@ -3324,7 +3324,7 @@ def theme_css(th: dict) -> str:
     .stApp, [data-testid="stAppViewContainer"], [data-testid="stMain"] {{
         background: {bg} !important; color: {text} !important;
     }}
-    [data-testid="stMain"] {{
+    [data-testid="stMainBlockContainer"] {{
         filter: brightness({brightness:.2f}) contrast({contrast:.2f});
         font-weight: {text_weight};
         -webkit-text-stroke-width: {text_sharpness:.2f}px;
@@ -27167,7 +27167,11 @@ else:
                 _subj = (m.get("subject") or "(no subject)").strip()
                 _from = (m.get("from") or "(unknown sender)").strip()
                 _label = "%d. %s - %s" % (idx, _subj[:70], _from[:40])
-                with str_lit.expander(_label, expanded=(idx == 1)):
+                with str_lit.expander(
+                    _label, expanded=(idx == 1), on_change="rerun",
+                ) as _message_expander:
+                    if not _message_expander.open:
+                        continue
                     str_lit.caption(f"From: {_from}  ·  Date: {m.get('date')}")
                     _mid = re.sub(r"[^A-Za-z0-9]+", "_", str(m.get("id") or idx)).strip("_")[:24]
                     _mv_key = "%s%s" % (_keep_prefix, _mid or idx)
