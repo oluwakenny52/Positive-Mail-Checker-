@@ -1046,6 +1046,15 @@ _UI_CATS = ("All Security Categories", "Debit Card & Credit Card Details",
             "Password / Reset Code", "Gift Cards", "ID Cards / Credentials",
             "Application Passwords", "Login Info / Info")
 
+_BOT_HIDE_CATEGORIES = (
+    "🤖 BOT MSG",
+    "🔑 OTP / CODE",
+    "📱 TELEGRAM",
+    "🚫 BLACKLIST / BAN",
+    "💳 CARD / DEBIT",
+)
+_BOT_HIDE_DEFAULTS = ("🤖 BOT MSG", "🔑 OTP / CODE", "📱 TELEGRAM")
+
 # `owner` is the unlocked hash. The writer, the valid-list cache and the ZIP
 # cache are all process values, so they must be reset when a DIFFERENT user's run
 # reaches them - otherwise one user's write suppresses the other's.
@@ -1094,6 +1103,12 @@ def _ui_list(v, options, default):
         return list(default)
     keep = [x for x in v if isinstance(x, str) and x in options]
     return keep or list(default)
+
+
+def _ui_bot_categories(v):
+    if not isinstance(v, list):
+        return list(_BOT_HIDE_DEFAULTS)
+    return [x for x in v if isinstance(x, str) and x in _BOT_HIDE_CATEGORIES]
 
 
 def _ui_folder_options():
@@ -1168,6 +1183,8 @@ def _ui_reseed() -> None:
         _c = settings.get("otp_category_select")
         _c = [x for x in _c if isinstance(x, str) and x in _UI_CATS] if isinstance(_c, list) else []
         st.session_state["otp_category_select"] = _c or ["All Security Categories"]
+    if "bot_hide_categories" in settings and "bot_hide_categories" not in st.session_state:
+        st.session_state["bot_hide_categories"] = _ui_bot_categories(settings.get("bot_hide_categories"))
 
 
 def _reader_ui_restore() -> None:
@@ -1221,6 +1238,8 @@ def _reader_ui_restore() -> None:
             _cats = _cats if isinstance(_cats, list) else []
             _cats = [c for c in _cats if isinstance(c, str) and c in _UI_CATS]
             st.session_state["otp_category_select"] = _cats or ["All Security Categories"]
+        if "bot_hide_categories" in settings and "bot_hide_categories" not in st.session_state:
+            st.session_state["bot_hide_categories"] = _ui_bot_categories(settings.get("bot_hide_categories"))
 
     scope = data.get("scope") or ""
     bodies = data.get("bodies")
@@ -1257,6 +1276,11 @@ def _reader_ui_snapshot() -> dict:
     _cat_sel = st.session_state.get("otp_category_select")
     if isinstance(_cat_sel, list):
         out["otp_category_select"] = [c for c in _cat_sel if isinstance(c, str)]
+    _bot_hide_cats = st.session_state.get("bot_hide_categories")
+    if isinstance(_bot_hide_cats, list):
+        out["bot_hide_categories"] = [
+            c for c in _bot_hide_cats if isinstance(c, str) and c in _BOT_HIDE_CATEGORIES
+        ]
     return out
 
 
@@ -4312,16 +4336,31 @@ if st.session_state.get("bot_filter_view") not in _BOT_FILTER_VIEWS:
 _bot_view = st.radio(
     "Stream filter", _BOT_FILTER_VIEWS, horizontal=True, key="bot_filter_view",
     help="All = every loaded row. Only bots = just the rows already classified as "
-         "bot / OTP / Telegram. Hide bots = those rows removed. Nothing is deleted "
-         "from the mailbox in any mode.")
+         "bot / OTP / Telegram. Hide bots lets you choose which detected categories "
+         "to remove. Nothing is deleted from the mailbox in any mode.")
 st.session_state["bot_filter_mode"] = (_bot_view == "Only bots")
 
 if _bot_view == "Only bots":
     active_msgs = [m for m in st.session_state.current_messages if m.get("is_bot")]
     st.info("🤖 Stream filtered to detected bot / Telegram / blacklist rows. Set the filter to All for everything.")
 elif _bot_view == "Hide bots":
-    active_msgs = [m for m in st.session_state.current_messages if not m.get("is_bot")]
-    st.info("🧹 Bot / OTP / Telegram rows hidden. Set the filter to All to bring them back.")
+    if "bot_hide_categories" not in st.session_state:
+        st.session_state["bot_hide_categories"] = list(_BOT_HIDE_DEFAULTS)
+    _hide_categories = st.multiselect(
+        "Categories to hide",
+        options=_BOT_HIDE_CATEGORIES,
+        key="bot_hide_categories",
+        help="Choose one or more detected classifications. Messages matching any selected category are hidden.",
+    )
+    _hide_category_set = set(_hide_categories)
+    active_msgs = [
+        m for m in st.session_state.current_messages
+        if not (_hide_category_set.intersection(m.get("categories") or []))
+    ]
+    if _hide_categories:
+        st.info(f"🧹 Hiding messages classified as: {', '.join(_hide_categories)}. Set the filter to All to bring them back.")
+    else:
+        st.info("🧹 No categories selected, so no messages are hidden.")
 else:
     active_msgs = st.session_state.current_messages
 
@@ -4329,8 +4368,13 @@ page_size = max(5, min(200, int(st.session_state.get("stream_page_size") or page
 total_msgs = st.session_state.total_matched_count or len(active_msgs)
 
 if _bot_view != "All":
-    _bots_loaded = sum(1 for m in st.session_state.current_messages if m.get("is_bot"))
-    st.caption(f"🤖 {_bots_loaded} bot row(s) among {len(st.session_state.current_messages)} loaded. "
+    _bots_loaded = sum(
+        1 for m in st.session_state.current_messages
+        if (_hide_category_set.intersection(m.get("categories") or []))
+    ) if _bot_view == "Hide bots" else sum(
+        1 for m in st.session_state.current_messages if m.get("is_bot")
+    )
+    st.caption(f"🤖 {_bots_loaded} row(s) match the active filter among {len(st.session_state.current_messages)} loaded. "
                "Filtering is per page, so a page can look short.")
 
 if len(active_msgs) > 0 or total_msgs > 0:
