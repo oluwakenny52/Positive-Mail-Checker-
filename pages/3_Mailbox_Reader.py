@@ -321,9 +321,12 @@ def default_theme() -> dict:
     p = THEME_PRESETS[DEFAULT_PRESET]
     return {
         "preset": DEFAULT_PRESET,
+        "mode": "Dark",
         "g1": p["g1"], "g2": p["g2"], "accent": p["accent"], "accent2": p["accent2"],
         "bg": p["bg"], "panel": p["panel"], "text": p["text"],
         "radius": 14, "glow": True, "animate": True, "glass": True, "colorize_logs": True,
+        "brightness": 100, "contrast": 100,
+        "text_weight": 400, "text_sharpness": 0.0,
     }
 
 def _theme_candidates() -> List[str]:
@@ -392,6 +395,10 @@ def theme_css(th: dict) -> str:
     ac, ac2 = th["accent"], th["accent2"]
     bg, panel, text = th["bg"], th["panel"], _readable_text(th)
     r = int(th.get("radius", 14))
+    brightness = max(50, min(150, int(th.get("brightness", 100)))) / 100
+    contrast = max(50, min(150, int(th.get("contrast", 100)))) / 100
+    text_weight = max(300, min(700, int(th.get("text_weight", 400))))
+    text_sharpness = max(0.0, min(0.5, float(th.get("text_sharpness", 0.0))))
     light = is_light(th)
     border = "rgba(15,23,42,0.14)" if light else "rgba(255,255,255,0.10)"
     soft = "rgba(15,23,42,0.05)" if light else "rgba(255,255,255,0.04)"
@@ -413,6 +420,12 @@ def theme_css(th: dict) -> str:
         --bb-bg: {bg}; --bb-panel: {panel}; --bb-text: {text}; --bb-r: {r}px;
     }}
     .stApp, [data-testid="stAppViewContainer"], section.main {{ background: {bg} !important; color: {text} !important; }}
+    [data-testid="stMain"] {{
+        filter: brightness({brightness:.2f}) contrast({contrast:.2f});
+        font-weight: {text_weight};
+        -webkit-text-stroke-width: {text_sharpness:.2f}px;
+        text-rendering: optimizeLegibility;
+    }}
     [data-testid="stHeader"] {{ background: transparent !important; }}
     [data-testid="stSidebar"] {{
         background: linear-gradient(180deg, {panel} 0%, {bg} 100%) !important;
@@ -757,6 +770,10 @@ with st.sidebar.expander("🎨 Theme (synced with checker)", expanded=False):
         "rd_preset": THEME.get("preset", DEFAULT_PRESET) if THEME.get("preset", DEFAULT_PRESET) in _names else DEFAULT_PRESET,
         "rd_g1": THEME["g1"], "rd_g2": THEME["g2"],
         "rd_bg": THEME["bg"], "rd_text": THEME["text"],
+        "rd_brightness": int(THEME.get("brightness", 100)),
+        "rd_contrast": int(THEME.get("contrast", 100)),
+        "rd_text_weight": int(THEME.get("text_weight", 400)),
+        "rd_text_sharpness": float(THEME.get("text_sharpness", 0.0)),
     }
     for _k, _v in _seed.items():
         if _k not in st.session_state:
@@ -779,6 +796,42 @@ with st.sidebar.expander("🎨 Theme (synced with checker)", expanded=False):
     with _cb:
         st.color_picker("Gradient End", key="rd_g2")
         st.color_picker("Body Text", key="rd_text")
+
+        def _rd_save_display_adjustments():
+            THEME["brightness"] = max(50, min(150, int(st.session_state["rd_brightness"])))
+            THEME["contrast"] = max(50, min(150, int(st.session_state["rd_contrast"])))
+            THEME["text_weight"] = max(300, min(700, int(st.session_state["rd_text_weight"])))
+            THEME["text_sharpness"] = max(
+                0.0, min(0.5, float(st.session_state["rd_text_sharpness"]))
+            )
+            save_theme(THEME)
+
+        # Keep these in sync with the shared theme file so changes made in Theme
+        # Studio on app.py are reflected when this standalone page is opened.
+        st.session_state["rd_brightness"] = int(THEME.get("brightness", 100))
+        st.session_state["rd_contrast"] = int(THEME.get("contrast", 100))
+        st.session_state["rd_text_weight"] = int(THEME.get("text_weight", 400))
+        st.session_state["rd_text_sharpness"] = float(THEME.get("text_sharpness", 0.0))
+        st.slider(
+            "App brightness", 50, 150, step=5, key="rd_brightness",
+            on_change=_rd_save_display_adjustments,
+            help="Adjusts the main page and both mailbox readers. The sidebar stays unchanged.",
+        )
+        st.slider(
+            "App contrast", 50, 150, step=5, key="rd_contrast",
+            on_change=_rd_save_display_adjustments,
+            help="Adjusts contrast across the main page and both mailbox readers.",
+        )
+        st.slider(
+            "Text boldness", 300, 700, step=50, key="rd_text_weight",
+            on_change=_rd_save_display_adjustments,
+            help="Sets the base text weight across the main page and both mailbox readers.",
+        )
+        st.slider(
+            "Text sharpness", 0.0, 0.5, step=0.05, key="rd_text_sharpness",
+            on_change=_rd_save_display_adjustments,
+            help="Adds a subtle edge stroke to text across both mailbox readers and the app.",
+        )
 
     if (
         st.session_state["rd_g1"] != THEME["g1"]
@@ -1020,13 +1073,15 @@ _UI_FLAGS = ("mv_remote", "hub_otp_open", "hub_search_open", "hub_bot_open",
              "deep_all_folders", "bot_filter_mode", "reader_use_proxy")
 
 _UI_TEXT = ("otp_custom_kw", "otp_blacklist_kw", "deep_search_query",
-            "deep_search_blacklist_kw", "folder_sel", "mv_view", "bot_filter_view")
+            "deep_search_blacklist_kw", "folder_sel", "mv_view", "bot_filter_view",
+            "mv_html_contrast")
 
 _UI_PICK = ("otp_search_field", "deep_search_field", "sort_order_sel")
 
 _UI_NUMS = {
     "ui_font_size": (12, 22, 16),
     "ui_content_scale": (80, 140, 100),
+    "mv_html_brightness": (50, 100, 100),
     "page_size_sel": (5, 200, 15),
     "stream_page_size": (5, 200, 15),
     "otp_page_size_slider": (5, 200, 15),
@@ -1045,6 +1100,17 @@ _UI_CATS = ("All Security Categories", "Debit Card & Credit Card Details",
             "OTP Message & Verification", "Telegram Alerts & Blacklist",
             "Password / Reset Code", "Gift Cards", "ID Cards / Credentials",
             "Application Passwords", "Login Info / Info")
+
+_BOT_HIDE_CATEGORIES = (
+    "🤖 BOT MSG",
+    "🔑 OTP / CODE",
+    "📱 TELEGRAM",
+    "🚫 BLACKLIST / BAN",
+    "💳 CARD / DEBIT",
+)
+_BOT_HIDE_DEFAULTS = ("🤖 BOT MSG", "🔑 OTP / CODE", "📱 TELEGRAM")
+_BOT_HUB_CATEGORIES = (*_BOT_HIDE_CATEGORIES, "🕵️ EXTORTION / RANSOM")
+_BOT_HUB_DEFAULTS = ("🤖 BOT MSG", "🔑 OTP / CODE", "📱 TELEGRAM")
 
 # `owner` is the unlocked hash. The writer, the valid-list cache and the ZIP
 # cache are all process values, so they must be reset when a DIFFERENT user's run
@@ -1094,6 +1160,12 @@ def _ui_list(v, options, default):
         return list(default)
     keep = [x for x in v if isinstance(x, str) and x in options]
     return keep or list(default)
+
+
+def _ui_bot_categories(v, options=_BOT_HIDE_CATEGORIES, defaults=_BOT_HIDE_DEFAULTS):
+    if not isinstance(v, list):
+        return list(defaults)
+    return [x for x in v if isinstance(x, str) and x in options]
 
 
 def _ui_folder_options():
@@ -1168,6 +1240,12 @@ def _ui_reseed() -> None:
         _c = settings.get("otp_category_select")
         _c = [x for x in _c if isinstance(x, str) and x in _UI_CATS] if isinstance(_c, list) else []
         st.session_state["otp_category_select"] = _c or ["All Security Categories"]
+    if "bot_hide_categories" in settings and "bot_hide_categories" not in st.session_state:
+        st.session_state["bot_hide_categories"] = _ui_bot_categories(settings.get("bot_hide_categories"))
+    if "bot_hub_categories" in settings and "bot_hub_categories" not in st.session_state:
+        st.session_state["bot_hub_categories"] = _ui_bot_categories(
+            settings.get("bot_hub_categories"), _BOT_HUB_CATEGORIES, _BOT_HUB_DEFAULTS
+        )
 
 
 def _reader_ui_restore() -> None:
@@ -1221,6 +1299,12 @@ def _reader_ui_restore() -> None:
             _cats = _cats if isinstance(_cats, list) else []
             _cats = [c for c in _cats if isinstance(c, str) and c in _UI_CATS]
             st.session_state["otp_category_select"] = _cats or ["All Security Categories"]
+        if "bot_hide_categories" in settings and "bot_hide_categories" not in st.session_state:
+            st.session_state["bot_hide_categories"] = _ui_bot_categories(settings.get("bot_hide_categories"))
+        if "bot_hub_categories" in settings and "bot_hub_categories" not in st.session_state:
+            st.session_state["bot_hub_categories"] = _ui_bot_categories(
+                settings.get("bot_hub_categories"), _BOT_HUB_CATEGORIES, _BOT_HUB_DEFAULTS
+            )
 
     scope = data.get("scope") or ""
     bodies = data.get("bodies")
@@ -1257,6 +1341,16 @@ def _reader_ui_snapshot() -> dict:
     _cat_sel = st.session_state.get("otp_category_select")
     if isinstance(_cat_sel, list):
         out["otp_category_select"] = [c for c in _cat_sel if isinstance(c, str)]
+    _bot_hide_cats = st.session_state.get("bot_hide_categories")
+    if isinstance(_bot_hide_cats, list):
+        out["bot_hide_categories"] = [
+            c for c in _bot_hide_cats if isinstance(c, str) and c in _BOT_HIDE_CATEGORIES
+        ]
+    _bot_hub_cats = st.session_state.get("bot_hub_categories")
+    if isinstance(_bot_hub_cats, list):
+        out["bot_hub_categories"] = [
+            c for c in _bot_hub_cats if isinstance(c, str) and c in _BOT_HUB_CATEGORIES
+        ]
     return out
 
 
@@ -1813,21 +1907,28 @@ def _raw_socket(host, port, timeout, proxy_str=None):
         raise last or RuntimeError(f"proxy connect failed for {host}:{port}")
 
 def _ensure_file(m):
-    """Belt-and-braces: make sure m.file is readable on every Python version."""
+    """Ensure the IMAP file stream exists without probing Python 3.14's legacy property."""
     try:
-        if getattr(m, "file", None) is not None:
+        if getattr(m, "_file", None) is not None:
             return
     except Exception:
         pass
     try:
-        m.file = m.sock.makefile("rb")
-        return
+        if m.__dict__.get("file") is not None:
+            return
     except Exception:
         pass
     try:
-        m._file = m.sock.makefile("rb")
+        stream = m.sock.makefile("rb")
+        if isinstance(getattr(type(m), "file", None), property):
+            m._file = stream
+        else:
+            m.file = stream
     except Exception:
-        pass
+        try:
+            m._file = m.sock.makefile("rb")
+        except Exception:
+            pass
 
 class _ProxyIMAP4SSL(imaplib.IMAP4_SSL):
     """Implicit-TLS IMAP that routes through the proxy and uses an unverified
@@ -4254,6 +4355,26 @@ if st.session_state.get("mv_view") not in ("Text", "HTML"):
 if _mv_remote:
     st.session_state["mv_view"] = "HTML"
 _mv_view = st.radio("Message view", ["Text", "HTML"], horizontal=True, key="mv_view")
+if _mv_view == "HTML":
+    if st.session_state.get("mv_html_contrast") not in ("Balanced", "Original"):
+        st.session_state["mv_html_contrast"] = "Balanced"
+    _mv_html_contrast = st.selectbox(
+        "HTML text contrast",
+        ["Balanced", "Original"],
+        key="mv_html_contrast",
+        help="Balanced keeps sender layouts while forcing readable dark text and blue links.",
+    )
+    _mv_html_brightness = st.slider(
+        "HTML email brightness",
+        min_value=50,
+        max_value=100,
+        step=5,
+        key="mv_html_brightness",
+        help="Adjusts the brightness of the full rendered email, including its text, images, and backgrounds.",
+    )
+else:
+    _mv_html_contrast = "Original"
+    _mv_html_brightness = 100
 
 
 def _mv_mail():
@@ -4273,7 +4394,9 @@ def _render_body(key: str, msg: dict) -> None:
     if mailview is not None and hasattr(mailview, "render_auto"):
         try:
             mailview.render_auto(st, msg, key, _mv_mail, allow_remote=_mv_remote,
-                                 view=_mv_view, ns=active_email)
+                                 view=_mv_view, ns=active_email,
+                                 contrast=_mv_html_contrast,
+                                 brightness=_mv_html_brightness)
             return
         except TypeError as ex:
             st.caption(f"body renderer mismatch ({ex}) - plain text shown")
@@ -4312,16 +4435,31 @@ if st.session_state.get("bot_filter_view") not in _BOT_FILTER_VIEWS:
 _bot_view = st.radio(
     "Stream filter", _BOT_FILTER_VIEWS, horizontal=True, key="bot_filter_view",
     help="All = every loaded row. Only bots = just the rows already classified as "
-         "bot / OTP / Telegram. Hide bots = those rows removed. Nothing is deleted "
-         "from the mailbox in any mode.")
+         "bot / OTP / Telegram. Hide bots lets you choose which detected categories "
+         "to remove. Nothing is deleted from the mailbox in any mode.")
 st.session_state["bot_filter_mode"] = (_bot_view == "Only bots")
 
 if _bot_view == "Only bots":
     active_msgs = [m for m in st.session_state.current_messages if m.get("is_bot")]
     st.info("🤖 Stream filtered to detected bot / Telegram / blacklist rows. Set the filter to All for everything.")
 elif _bot_view == "Hide bots":
-    active_msgs = [m for m in st.session_state.current_messages if not m.get("is_bot")]
-    st.info("🧹 Bot / OTP / Telegram rows hidden. Set the filter to All to bring them back.")
+    if "bot_hide_categories" not in st.session_state:
+        st.session_state["bot_hide_categories"] = list(_BOT_HIDE_DEFAULTS)
+    _hide_categories = st.multiselect(
+        "Categories to hide",
+        options=_BOT_HIDE_CATEGORIES,
+        key="bot_hide_categories",
+        help="Choose one or more detected classifications. Messages matching any selected category are hidden.",
+    )
+    _hide_category_set = set(_hide_categories)
+    active_msgs = [
+        m for m in st.session_state.current_messages
+        if not (_hide_category_set.intersection(m.get("categories") or []))
+    ]
+    if _hide_categories:
+        st.info(f"🧹 Hiding messages classified as: {', '.join(_hide_categories)}. Set the filter to All to bring them back.")
+    else:
+        st.info("🧹 No categories selected, so no messages are hidden.")
 else:
     active_msgs = st.session_state.current_messages
 
@@ -4329,8 +4467,13 @@ page_size = max(5, min(200, int(st.session_state.get("stream_page_size") or page
 total_msgs = st.session_state.total_matched_count or len(active_msgs)
 
 if _bot_view != "All":
-    _bots_loaded = sum(1 for m in st.session_state.current_messages if m.get("is_bot"))
-    st.caption(f"🤖 {_bots_loaded} bot row(s) among {len(st.session_state.current_messages)} loaded. "
+    _bots_loaded = sum(
+        1 for m in st.session_state.current_messages
+        if (_hide_category_set.intersection(m.get("categories") or []))
+    ) if _bot_view == "Hide bots" else sum(
+        1 for m in st.session_state.current_messages if m.get("is_bot")
+    )
+    st.caption(f"🤖 {_bots_loaded} row(s) match the active filter among {len(st.session_state.current_messages)} loaded. "
                "Filtering is per page, so a page can look short.")
 
 if len(active_msgs) > 0 or total_msgs > 0:
@@ -4936,7 +5079,19 @@ st.markdown("---")
 # checkbox, not expander.
 hub_bot_open = st.checkbox("🤖 Mass Bot Purge & Intelligence Hub", key="hub_bot_open")
 if hub_bot_open:
-    all_loaded_bot_msgs = [m for m in st.session_state.current_messages if m.get("is_bot")]
+    if "bot_hub_categories" not in st.session_state:
+        st.session_state["bot_hub_categories"] = list(_BOT_HUB_DEFAULTS)
+    bot_hub_categories = st.multiselect(
+        "Bot Categories to Show and Purge",
+        options=_BOT_HUB_CATEGORIES,
+        key="bot_hub_categories",
+        help="The preview and mass-delete action include only loaded messages matching at least one selected category.",
+    )
+    bot_category_set = set(bot_hub_categories)
+    all_loaded_bot_msgs = [
+        m for m in st.session_state.current_messages
+        if m.get("is_bot") and bot_category_set.intersection(m.get("categories") or [])
+    ]
 
     if "bot_hub_folder_select" not in st.session_state:
         st.session_state["bot_hub_folder_select"] = ["INBOX"]
@@ -4962,13 +5117,13 @@ if hub_bot_open:
 
     bot_page_size = st.slider("Bot Stream Results Page Size", 5, 200, key="bot_page_size_slider")
 
-    st.caption("⚠️ The purge below deletes only the bot messages currently shown in the loaded stream. "
+    st.caption("⚠️ The purge deletes only the selected-category messages currently shown in the loaded stream. "
                "It uses their stored IDs. It does not run a new server search.")
 
     b_act1, b_act2 = st.columns(2)
 
     with b_act1:
-        if st.button("🔍 Scan Folder For Bot/OTP/Telegram Messages", width="stretch"):
+        if st.button("🔍 Scan Folder for Selected Categories", width="stretch"):
             host = resolve_active_host(active_email)
             if not active_email or not active_password or not host:
                 st.error("Please connect first.")
@@ -4977,7 +5132,7 @@ if hub_bot_open:
             else:
                 try:
                     target_scope = bot_target_folder
-                    with st.spinner("Scanning target folders for bot & Telegram intelligence..."):
+                    with st.spinner("Scanning target folders..."):
                         mail = get_active_mail(active_email, active_password, host)
                         msgs = fetch_messages_paginated(
                             mail, active_email, active_password, host, target_scope, mode="FOLDER_ONLY",
@@ -4996,9 +5151,9 @@ if hub_bot_open:
                     st.error(str(ex))
 
     with b_act2:
-        if st.button("🚨 Mass Delete All Detected Bot Messages", type="primary", width="stretch"):
+        if st.button("🚨 Mass Delete Selected Category Messages", type="primary", width="stretch"):
             if not all_loaded_bot_msgs:
-                st.warning("No bot messages detected in current loaded stream to delete.")
+                st.warning("No messages matching the selected categories are loaded to delete.")
             else:
                 st.session_state.bot_diag_logs = []
                 host = resolve_active_host(active_email)
@@ -5006,6 +5161,7 @@ if hub_bot_open:
                     bot_log("🤖 [BOT ENGINE DIAGNOSTIC START] Initializing Mass Deletion Sequence...")
                     mail = get_active_mail(active_email, active_password, host)
                     deleted_count = 0
+                    deleted_messages = set()
 
                     by_folder = {}
                     for bm in all_loaded_bot_msgs:
@@ -5047,14 +5203,18 @@ if hub_bot_open:
                             skipped_folders.append(r_folder)
                             continue
                         deleted_count += len(ids)
-                        bot_log(f"  └─ marked {len(ids)} bot message(s) deleted in '{r_folder}'.")
+                        deleted_messages.update((r_folder, mid) for mid in ids)
+                        bot_log(f"  └─ marked {len(ids)} selected message(s) deleted in '{r_folder}'.")
 
                     if skipped_folders:
                         bot_log(f"🏁 Skipped folders: {skipped_folders}")
 
-                    bot_log(f"🏁 [MASS DELETE COMPLETE] Purged {deleted_count} messages across {len(folders) - len(skipped_folders)} folder(s).")
+                    bot_log(f"🏁 [MASS DELETE COMPLETE] Purged {deleted_count} selected message(s) across {len(folders) - len(skipped_folders)} folder(s).")
 
-                    st.session_state.current_messages = [m for m in st.session_state.current_messages if not m.get("is_bot")]
+                    st.session_state.current_messages = [
+                        m for m in st.session_state.current_messages
+                        if (m.get("folder"), m.get("id")) not in deleted_messages
+                    ]
                     # the pager counts server matches, so the deleted rows have to
                     # come off the total or the last pages are phantom.
                     _tm = st.session_state.get("total_matched_count")
@@ -5077,7 +5237,7 @@ if hub_bot_open:
         end_idx = start_idx + bot_page_size
         paged_bot_msgs = all_loaded_bot_msgs[start_idx:end_idx]
 
-        st.markdown(f"**Showing Bot Page {bot_curr_p} of {bot_total_pages} ({len(all_loaded_bot_msgs)} Total Detected Bots)**")
+        st.markdown(f"**Showing Page {bot_curr_p} of {bot_total_pages} ({len(all_loaded_bot_msgs)} Messages Matching Selected Categories)**")
 
         for idx, bm in enumerate(paged_bot_msgs, start_idx + 1):
             _subj = re.sub(r"\s+", " ", str(bm.get("subject", "")))[:120]
@@ -5103,7 +5263,7 @@ if hub_bot_open:
                 save_session_cache()
                 st.rerun()
     else:
-        st.caption("No bot messages currently loaded in session memory.")
+        st.caption("No messages matching the selected categories are currently loaded in session memory.")
 
     st.markdown("#### 🛠️ Mass Bot Delete Diagnostic & Diagnose Log Screen")
     if st.session_state.bot_diag_logs:
