@@ -15904,7 +15904,7 @@ def _kw_panel_state_path():
         return KW_PANEL_STATE_NAME
 
 def _kw_panel_state_load():
-    out = {"open": False, "cleared": "", "trace": True,
+    out = {"open": True, "cleared": "", "trace": False, "compact": True,
            "skip": "", "wmode": "auto", "wn": KW_SCAN_WORKERS, "guard": True}
     path = _kw_panel_state_path()
     try:
@@ -15913,9 +15913,10 @@ def _kw_panel_state_load():
         with open(path, encoding="utf-8") as f:
             data = json.load(f)
         if isinstance(data, dict):
-            out["open"] = bool(data.get("open"))
+            out["open"] = bool(data.get("open", True))
             out["cleared"] = str(data.get("cleared") or "")
-            out["trace"] = bool(data.get("trace", True))
+            out["trace"] = bool(data.get("trace", False))
+            out["compact"] = bool(data.get("compact", True))
             out["skip"] = str(data.get("skip") or "")
             out["wmode"] = ("fixed"
                             if str(data.get("wmode") or "auto").strip().lower() == "fixed"
@@ -15926,12 +15927,12 @@ def _kw_panel_state_load():
             except Exception:
                 out["wn"] = KW_SCAN_WORKERS
     except Exception:
-        return {"open": False, "cleared": "", "trace": True,
+        return {"open": True, "cleared": "", "trace": False, "compact": True,
                 "skip": "", "wmode": "auto", "wn": KW_SCAN_WORKERS, "guard": True}
     return out
 
 def _kw_panel_state_save(open_=None, cleared=None, trace=None,
-                         skip=None, wmode=None, wn=None, guard=None):
+                         skip=None, wmode=None, wn=None, guard=None, compact=None):
     cur = _kw_panel_state_load()
     if open_ is not None:
         cur["open"] = bool(open_)
@@ -15939,6 +15940,8 @@ def _kw_panel_state_save(open_=None, cleared=None, trace=None,
         cur["cleared"] = str(cleared or "")
     if trace is not None:
         cur["trace"] = bool(trace)
+    if compact is not None:
+        cur["compact"] = bool(compact)
     if skip is not None:
         cur["skip"] = str(skip or "")
     if wmode is not None:
@@ -16019,6 +16022,13 @@ def _on_kw_trace_gate():
         pass
     try:
         _render_kw_export_slot(_kw_export_lines())
+    except Exception:
+        pass
+
+def _on_kw_compact_gate():
+    try:
+        _kw_panel_state_save(
+            compact=bool(str_lit.session_state.get("bb_kw_compact_mode")))
     except Exception:
         pass
 # @@ENDSUB 087.4
@@ -16493,20 +16503,30 @@ if _kw_flash:
     getattr(str_lit, _kw_flash[0], str_lit.info)(_kw_flash[1])
 
 if "bb_kw_panel_show" not in str_lit.session_state:
-    str_lit.session_state["bb_kw_panel_show"] = bool(_kw_panel_state_load().get("open"))
+    str_lit.session_state["bb_kw_panel_show"] = bool(_kw_panel_state_load().get("open", True))
 if "bb_kw_trace_show" not in str_lit.session_state:
     str_lit.session_state["bb_kw_trace_show"] = bool(
-        _kw_panel_state_load().get("trace", True))
+        _kw_panel_state_load().get("trace", False))
+if "bb_kw_compact_mode" not in str_lit.session_state:
+    str_lit.session_state["bb_kw_compact_mode"] = bool(
+        _kw_panel_state_load().get("compact", True))
 if "bb_kw_clear_guard" not in str_lit.session_state:
     str_lit.session_state["bb_kw_clear_guard"] = bool(
         _kw_panel_state_load().get("guard", True))
 
-str_lit.checkbox("👁 Show the Live Keywords Hit panel", key="bb_kw_panel_show",
-                 on_change=_kw_gate_and_save,
-                 help="On: the hit panel stays under these controls, survives a "
-                      "reload and is re-filled from your own newest kw_hits file. "
-                      "Off: it is hidden, and nothing is lost - the Keyword Hits "
-                      "bucket and the ZIP still carry every hit.")
+_kw_show_col, _kw_compact_col = str_lit.columns([0.62, 0.38])
+with _kw_show_col:
+    str_lit.checkbox("👁 Show the Live Keywords Hit panel", key="bb_kw_panel_show",
+                     on_change=_kw_gate_and_save,
+                     help="On: the hit panel stays under these controls, survives a "
+                          "reload and is re-filled from your own newest kw_hits file. "
+                          "Off: it is hidden, and nothing is lost - the Keyword Hits "
+                          "bucket and the ZIP still carry every hit.")
+with _kw_compact_col:
+    str_lit.checkbox("Compact mode", key="bb_kw_compact_mode",
+                     on_change=_on_kw_compact_gate,
+                     help="Group all hit messages under one dropdown per account. "
+                          "Turn off to expand every account group by default.")
 
 _kw_rehydrate_hits()
 
@@ -16518,7 +16538,7 @@ _kwt1, _kwt2, _kwt3 = str_lit.columns([0.46, 0.28, 0.26])
 with _kwt1:
     str_lit.checkbox("📜 Show the live scan trace log", key="bb_kw_trace_show",
                      on_change=_on_kw_trace_gate,
-                     help="On: the scan's own step log is drawn directly below. Off: "
+                     help="Off by default. On: the scan's own step log is drawn directly below. Off: "
                           "the log is hidden and the hits stay exactly where they "
                           "are. The setting survives a reload.")
 with _kwt2:
@@ -23793,10 +23813,12 @@ def _kw_snippet(body, keywords):
 
 def _kw_parse_line(line):
     out = {"email": "", "folder": "", "date": "", "where": "", "subject": "",
-           "counts": {}, "total": 0}
+           "password": "", "counts": {}, "total": 0}
     try:
         combo, _sep, rest = str(line).partition(" | ")
-        out["email"] = combo.split(":", 1)[0].strip()
+        out["email"], _credential_sep, out["password"] = combo.partition(":")
+        out["email"] = out["email"].strip()
+        out["password"] = out["password"].strip() if _credential_sep else ""
         bits = rest.split(" | ")
         if len(bits) < 4:
             return out
@@ -23883,14 +23905,21 @@ def _kw_rows():
         return []
     if len(lines) > _KW_ROW_PARSE_MAX:
         lines = lines[-_KW_ROW_PARSE_MAX:]
+    credentials = {}
+    for line in lines:
+        parsed = _kw_parse_line(line)
+        if parsed["email"] and parsed["password"]:
+            credentials[parsed["email"]] = parsed["password"]
     rows, seen = [], set()
     for h in detail:
+        email = str(h.get("email") or "")
         key = (str(h.get("email") or ""), str(h.get("folder") or ""),
                str(h.get("date") or ""), str(h.get("subject") or "")[:90])
         seen.add(key)
         counts = dict(h.get("counts") or {})
         rows.append({
-            "email": h.get("email") or "", "folder": h.get("folder") or "",
+            "email": email, "password": h.get("password") or credentials.get(email, ""),
+            "folder": h.get("folder") or "",
             "date": h.get("date") or "",
             "where": h.get("where") or "", "subject": h.get("subject") or "",
             "from": h.get("from") or "", "to": h.get("to") or "",
@@ -23914,11 +23943,10 @@ def _kw_rows():
         rows.append(p)
     return rows
 
-def _kw_hit_html(row):
+def _kw_hit_html(row, include_account=True):
     kw = ", ".join(("%s ×%d" % (k, v)) if v else str(k)
                    for k, v in (row.get("counts") or {}).items()) or "?"
     pairs = [
-        ("Account", row.get("email")),
         ("Folder", row.get("folder")),
         ("Date", row.get("date")),
         ("Hit count", "%s occurrence(s) of %s" % (row.get("total") or 0, kw)),
@@ -23930,6 +23958,8 @@ def _kw_hit_html(row):
                                 if not row.get("full") else "")),
         ("Around the hit", row.get("snippet")),
     ]
+    if include_account:
+        pairs.insert(0, ("Account", row.get("email")))
 
     def _cell(lbl, val):
         return ("<div style='font-size:11px;opacity:.72'>"
@@ -23943,7 +23973,46 @@ def _kw_hit_html(row):
             "margin:0 0 8px 0;background:rgba(139,92,246,.07);"
             "border-radius:6px'>" + body + "</div>")
 
-def _kw_hits_html(rows, counts):
+def _kw_render_account_groups(rows, compact):
+    groups = {}
+    for row in rows:
+        email = str(row.get("email") or "").strip() or "(unknown account)"
+        groups.setdefault(email, []).append(row)
+    for email, account_rows in groups.items():
+        keywords = sorted({
+            str(word)
+            for row in account_rows
+            for word in (row.get("counts") or {})
+        })
+        occurrence_count = sum(
+            int(value or 0)
+            for row in account_rows
+            for value in (row.get("counts") or {}).values()
+        )
+        key_hash = hashlib.sha1(email.encode("utf-8")).hexdigest()[:12]
+        with str_lit.expander(
+            f"📧 {email} · {len(account_rows)} hit message(s) · "
+            f"{occurrence_count} occurrence(s)",
+            expanded=not compact,
+            key="kw_account_hits_" + key_hash,
+        ):
+            account_password = next(
+                (str(row.get("password") or "") for row in account_rows
+                 if row.get("password")),
+                "",
+            )
+            credential_text = (email + ":" + account_password
+                               if account_password else email)
+            str_lit.code(credential_text, language="text")
+            if not account_password:
+                str_lit.caption("Password is unavailable for this saved hit.")
+            if keywords:
+                str_lit.caption("Keywords found: " + ", ".join(keywords))
+            for row in account_rows:
+                str_lit.markdown(_kw_hit_html(row, include_account=False),
+                                 unsafe_allow_html=True)
+
+def _kw_hits_html(rows, counts, draw_rows=True):
     _occ = (sum(int(v or 0) for v in counts.values())
             or sum(int(r.get("total") or 0) for r in rows))
     _kws = counts or {k: 1 for r in rows for k in (r.get("counts") or {})}
@@ -24031,7 +24100,7 @@ def _kw_hits_html(rows, counts):
             "style='padding:2px 10px 2px 0;opacity:.72'>Keyword</th>"
             "<th align='left' style='padding:2px 0;opacity:.72'>Mails hit</th>"
             "</tr>" + _cells + "</table>")
-    if rows:
+    if rows and draw_rows:
         _drawn = rows[-_KW_ROW_CAP:] if _KW_ROW_CAP else rows
         out.append("<div style='max-height:520px;overflow-y:auto;"
                    "overflow-x:hidden;max-width:100%'>"
@@ -25083,8 +25152,23 @@ def render_kw_panel():
                 "No rows match the current filters. Use Select all, or clear a "
                 "filter to see every hit again.</div>"
             )
-        _html += _kw_hits_html(_frows, _fcounts or counts)
-        row_target.markdown(_html, unsafe_allow_html=True)
+        _html += _kw_hits_html(_frows, _fcounts or counts, draw_rows=False)
+        with row_target.container():
+            str_lit.markdown(_html, unsafe_allow_html=True)
+            if _frows:
+                _drawn_rows = (_frows[-_KW_ROW_CAP:]
+                               if _KW_ROW_CAP else _frows)
+                _kw_render_account_groups(
+                    _drawn_rows,
+                    compact=bool(str_lit.session_state.get(
+                        "bb_kw_compact_mode", True)),
+                )
+                str_lit.caption(
+                    f"{len(_drawn_rows)} hit row(s) shown"
+                    + (f" — newest {_KW_ROW_CAP} of {len(_frows)}"
+                       if len(_drawn_rows) < len(_frows) else "")
+                    + ". Each account group contains its credential copy control "
+                    "and all displayed keyword matches.")
     else:
         row_target.markdown(
             "**Scanning** - no hit row yet. The trace below is the "
