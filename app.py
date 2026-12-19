@@ -3032,6 +3032,7 @@ def default_theme() -> dict:
     p = THEME_PRESETS["Aurora"]
     return {
         "preset": "Aurora",
+        "mode": "Dark",
         "g1": p["g1"], "g2": p["g2"], "accent": p["accent"], "accent2": p["accent2"],
         "bg": p["bg"], "panel": p["panel"], "text": p["text"],
         "radius": 14, "glow": True, "animate": True, "glass": True,
@@ -3054,6 +3055,8 @@ def load_theme() -> dict:
                 data = json.load(f)
             if isinstance(data, dict):
                 base.update({k: v for k, v in data.items() if k in base})
+                if data.get("mode") not in ("Dark", "Light"):
+                    base["mode"] = "Light" if is_light(base) else "Dark"
         except Exception:
             pass
     # The hero text is a BUILD STRING and base.update() lets the file win over
@@ -3104,7 +3107,7 @@ def is_light(th: dict) -> bool:
 # and every th_* key are dropped, and load_theme() reads the new owner's own file.
 if str_lit.session_state.get("_theme_owner") != os.path.basename(user_file("")):
     str_lit.session_state.pop("theme", None)
-    for _tk in ("th_preset", "th_g1", "th_g2", "th_accent", "th_accent2", "th_bg",
+    for _tk in ("th_mode", "th_preset", "th_g1", "th_g2", "th_accent", "th_accent2", "th_bg",
                 "th_panel", "th_text", "th_radius", "th_glow", "th_glass",
                 "th_animate", "th_hero_title", "th_hero_sub", "colorize_logs"):
         str_lit.session_state.pop(_tk, None)
@@ -3134,6 +3137,7 @@ def _sync_theme_from_widgets():
         wk = f"th_{k}"
         if wk in str_lit.session_state:
             th[k] = str_lit.session_state[wk]
+    th["mode"] = str_lit.session_state.get("th_mode", th.get("mode", "Dark"))
     for k in ("radius", "glow", "animate", "glass"):
         wk = f"th_{k}"
         if wk in str_lit.session_state:
@@ -3157,8 +3161,25 @@ def _on_preset_change():
     if p:
         for k, v in p.items():
             str_lit.session_state[f"th_{k}"] = v
+        mode = "Light" if _lum(p["bg"]) > 0.6 else "Dark"
+        str_lit.session_state["th_mode"] = mode
         str_lit.session_state.theme["preset"] = name
+        str_lit.session_state.theme["mode"] = mode
         save_theme(str_lit.session_state.theme)
+
+
+def _on_theme_mode_change():
+    mode = str_lit.session_state.get("th_mode")
+    if mode not in ("Dark", "Light"):
+        return
+    preset = THEME_PRESETS["Daylight" if mode == "Light" else "Aurora"]
+    th = str_lit.session_state.theme
+    for key in ("bg", "panel", "text"):
+        value = preset[key]
+        str_lit.session_state[f"th_{key}"] = value
+        th[key] = value
+    th["mode"] = mode
+    save_theme(th)
 
 
 def _reset_theme():
@@ -3166,6 +3187,7 @@ def _reset_theme():
     d = str_lit.session_state.theme
     for k in ("g1", "g2", "accent", "accent2", "bg", "panel", "text"):
         str_lit.session_state[f"th_{k}"] = d[k]
+    str_lit.session_state["th_mode"] = d["mode"]
     for k in ("radius", "glow", "animate", "glass"):
         str_lit.session_state[f"th_{k}"] = d[k]
     str_lit.session_state["th_preset"] = d["preset"]
@@ -6843,6 +6865,12 @@ with str_lit.sidebar.expander("🎨 Theme Studio & Colours", expanded=False):
     for _k, _v in _seed.items():
         if _k not in str_lit.session_state:
             str_lit.session_state[_k] = _v
+
+    str_lit.radio(
+        "Appearance", ["Dark", "Light"], horizontal=True, key="th_mode",
+        on_change=_on_theme_mode_change,
+        help="Choose a dark or light page and panel palette. Gradient and accent colours stay customizable.",
+    )
 
     str_lit.selectbox("Preset Gradient", _preset_names, key="th_preset",
                       on_change=_on_preset_change)
