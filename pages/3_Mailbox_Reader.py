@@ -1020,14 +1020,15 @@ _UI_FLAGS = ("mv_remote", "hub_otp_open", "hub_search_open", "hub_bot_open",
              "deep_all_folders", "bot_filter_mode", "reader_use_proxy")
 
 _UI_TEXT = ("otp_custom_kw", "otp_blacklist_kw", "deep_search_query",
-            "deep_search_blacklist_kw", "folder_sel", "mv_view", "bot_filter_view")
+            "deep_search_blacklist_kw", "folder_sel", "mv_view", "bot_filter_view",
+            "mv_html_contrast")
 
 _UI_PICK = ("otp_search_field", "deep_search_field", "sort_order_sel")
 
 _UI_NUMS = {
     "ui_font_size": (12, 22, 16),
     "ui_content_scale": (80, 140, 100),
-    "mv_html_brightness": (50, 100, 80),
+    "mv_html_brightness": (50, 100, 100),
     "page_size_sel": (5, 200, 15),
     "stream_page_size": (5, 200, 15),
     "otp_page_size_slider": (5, 200, 15),
@@ -4301,14 +4302,26 @@ if st.session_state.get("mv_view") not in ("Text", "HTML"):
 if _mv_remote:
     st.session_state["mv_view"] = "HTML"
 _mv_view = st.radio("Message view", ["Text", "HTML"], horizontal=True, key="mv_view")
-if not isinstance(st.session_state.get("mv_html_brightness"), int):
-    st.session_state["mv_html_brightness"] = 80
-_mv_html_brightness = 100
 if _mv_view == "HTML":
-    _mv_html_brightness = st.slider(
-        "HTML email brightness", 50, 100, step=5, key="mv_html_brightness",
-        help="Lower this to dim bright email backgrounds. 100% keeps the original brightness.",
+    if st.session_state.get("mv_html_contrast") not in ("Balanced", "Original"):
+        st.session_state["mv_html_contrast"] = "Balanced"
+    _mv_html_contrast = st.selectbox(
+        "HTML text contrast",
+        ["Balanced", "Original"],
+        key="mv_html_contrast",
+        help="Balanced keeps sender layouts while forcing readable dark text and blue links.",
     )
+    _mv_html_brightness = st.slider(
+        "HTML email brightness",
+        min_value=50,
+        max_value=100,
+        step=5,
+        key="mv_html_brightness",
+        help="Adjusts the brightness of the full rendered email, including its text, images, and backgrounds.",
+    )
+else:
+    _mv_html_contrast = "Original"
+    _mv_html_brightness = 100
 
 
 def _mv_mail():
@@ -4329,6 +4342,7 @@ def _render_body(key: str, msg: dict) -> None:
         try:
             mailview.render_auto(st, msg, key, _mv_mail, allow_remote=_mv_remote,
                                  view=_mv_view, ns=active_email,
+                                 contrast=_mv_html_contrast,
                                  brightness=_mv_html_brightness)
             return
         except TypeError as ex:
