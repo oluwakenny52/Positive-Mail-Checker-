@@ -66,7 +66,7 @@ _DROP = _DROP_PAIRED + _DROP_VOID
 _SHELL = (
     '<div style="all:initial;display:block;font-family:Arial,Helvetica,sans-serif;'
     'font-size:14px;line-height:1.45;color:#111;background:#fff;padding:12px;'
-    'overflow-x:auto;word-break:break-word">%s</div>'
+    'filter:brightness(%d%%);overflow-x:auto;word-break:break-word">%s</div>'
 )
 
 
@@ -251,16 +251,17 @@ def _cached_attachments(ns, key, raw):
     return items
 
 
-def _paint(st, raw, key, markup, allow_remote, ns=""):
+def _paint(st, raw, key, markup, allow_remote, ns="", brightness=100):
     """Render the HTML. True when something was drawn."""
     if not markup:
         return False
-    shell_key = (_ns(ns, key), bool(allow_remote), len(raw))
+    brightness = max(50, min(100, int(brightness)))
+    shell_key = (_ns(ns, key), bool(allow_remote), len(raw), brightness)
     shell = _SHELL_CACHE.get(shell_key)
     if shell is None:
         cut = len(markup) > _MAX_MARKUP
         body = markup[:_MAX_MARKUP] if cut else markup
-        shell = _SHELL % sanitize(body, inline_images(raw), allow_remote)
+        shell = _SHELL % (brightness, sanitize(body, inline_images(raw), allow_remote))
         if cut:
             shell += ("<p style='color:#666'>[... display cut at %d KB - the full "
                       "message is in View Raw RFC822]</p>" % (_MAX_MARKUP // 1024))
@@ -283,7 +284,7 @@ def _text_area(st, raw, key, ns=""):
     _render_attachments(st, raw, key, ns)
 
 
-def render(st, raw, key, fallback="", allow_remote=False, view=None, ns="", **kw):
+def render(st, raw, key, fallback="", allow_remote=False, view=None, ns="", brightness=100, **kw):
     """Text/HTML render from an already-complete raw message.
 
     **kw absorbs a keyword this revision does not know, so a caller left over
@@ -294,14 +295,14 @@ def render(st, raw, key, fallback="", allow_remote=False, view=None, ns="", **kw
     mode = view or _mode(st, key)
     if mode == "HTML":
         try:
-            if _paint(st, raw, key, markup, allow_remote, ns):
+            if _paint(st, raw, key, markup, allow_remote, ns, brightness):
                 return
         except Exception:
             pass
     _text_area(st, raw, key, ns)
 
 
-def render_auto(st, msg, key, mail_getter, allow_remote=False, view=None, ns="", **kw):
+def render_auto(st, msg, key, mail_getter, allow_remote=False, view=None, ns="", brightness=100, **kw):
     """Same, but completes a cut copy from the server (once) and prefers HTML.
 
     `mail_getter` is a zero-arg callable returning an open mailbox. It is only
@@ -323,7 +324,7 @@ def render_auto(st, msg, key, mail_getter, allow_remote=False, view=None, ns="",
     mode = view or _mode(st, key)
     if mode == "HTML":
         try:
-            if _paint(st, raw, key, markup, allow_remote, ns):
+            if _paint(st, raw, key, markup, allow_remote, ns, brightness):
                 return
         except Exception:
             pass
