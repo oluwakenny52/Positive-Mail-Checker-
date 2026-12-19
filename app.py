@@ -3317,12 +3317,46 @@ def theme_css(th: dict) -> str:
     [data-testid="stHeader"] {{ background: transparent !important; }}
     [data-testid="stSidebar"] {{
         background: linear-gradient(180deg, {panel} 0%, {bg} 100%) !important;
-        border-right: 1px solid {border};
+        border-right: 1px solid {border}; color: {text} !important;
     }}
     h1, h2, h3, h4, h5, h6 {{ color: {text} !important; letter-spacing: .2px; }}
     p, span, label, li, small, strong {{ color: {text}; }}
     hr {{ border-color: {border} !important; }}
     a {{ color: {ac2} !important; }}
+
+    /* Streamlit widget text uses generated classes that outrank bare element
+       selectors. Bind its theme variables and explicitly set labels/captions. */
+    .stApp, [data-testid="stAppViewContainer"], [data-testid="stMain"] {{
+        --text-color: {text} !important;
+        --background-color: {bg} !important;
+        --secondary-background-color: {panel} !important;
+        --primary-color: {ac} !important;
+    }}
+    [data-testid="stCaptionContainer"],
+    [data-testid="stCaptionContainer"] p,
+    [data-testid="stWidgetLabel"],
+    [data-testid="stWidgetLabel"] p,
+    [data-testid="stWidgetLabel"] label,
+    [data-testid="stMarkdownContainer"] p,
+    [data-testid="stMarkdownContainer"] li,
+    [data-testid="stMarkdownContainer"] span,
+    [data-testid="stAlertContainer"] p,
+    [data-testid="stAlertContainer"] div,
+    [data-testid="stAlertContainer"] span,
+    .stRadio [data-baseweb="radio"] div,
+    .stRadio label,
+    .stCheckbox label,
+    .stToggle label,
+    .stSelectbox label,
+    .stMultiSelect label,
+    .stSlider [data-testid="stTickBar"],
+    .stSlider [data-testid="stThumbValue"],
+    .stTextInput label,
+    .stTextArea label,
+    .stNumberInput label {{
+        color: {text} !important;
+    }}
+    [data-testid="stCaptionContainer"] p {{ opacity: .82; }}
 
     .stButton > button, .stDownloadButton > button, .stFormSubmitButton > button {{
         background: {panel} !important; color: {text} !important;
@@ -3339,6 +3373,8 @@ def theme_css(th: dict) -> str:
         box-shadow: 0 8px 22px {g1}66;
     }}
     .stButton > button[kind="primary"]:hover {{ filter: brightness(1.08); }}
+    .stButton > button[kind="primary"] *,
+    .stDownloadButton > button[kind="primary"] * {{ color: #fff !important; }}
 
     [data-testid="stMetric"] {{
         background: {panel} !important; border: 1px solid {border};
@@ -3369,6 +3405,9 @@ def theme_css(th: dict) -> str:
     .stMultiSelect div[data-baseweb="select"] > div {{
         background: {panel} !important; color: {text} !important;
         border: 1px solid {border} !important; border-radius: 10px !important;
+    }}
+    input::placeholder, textarea::placeholder {{
+        color: {dim} !important; opacity: 1 !important;
     }}
     [data-baseweb="popover"] div {{ background: {panel} !important; color: {text} !important; }}
     [data-baseweb="tag"] {{ background: {ac}44 !important; color: {text} !important; }}
