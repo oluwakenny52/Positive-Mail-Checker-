@@ -3036,6 +3036,7 @@ def default_theme() -> dict:
         "g1": p["g1"], "g2": p["g2"], "accent": p["accent"], "accent2": p["accent2"],
         "bg": p["bg"], "panel": p["panel"], "text": p["text"],
         "radius": 14, "glow": True, "animate": True, "glass": True,
+        "brightness": 100, "contrast": 100,
         "colorize_logs": True,
         "hero_title": f"⚡ Mega Ultimate Mail Checker {BUILD_TAG}",
         "hero_sub": "Plug-and-play edition - click 📥 Fetch & Test All Proxies, then press "
@@ -3108,7 +3109,8 @@ def is_light(th: dict) -> bool:
 if str_lit.session_state.get("_theme_owner") != os.path.basename(user_file("")):
     str_lit.session_state.pop("theme", None)
     for _tk in ("th_mode", "th_preset", "th_g1", "th_g2", "th_accent", "th_accent2", "th_bg",
-                "th_panel", "th_text", "th_radius", "th_glow", "th_glass",
+                "th_panel", "th_text", "th_radius", "th_brightness", "th_contrast",
+                "th_glow", "th_glass",
                 "th_animate", "th_hero_title", "th_hero_sub", "colorize_logs"):
         str_lit.session_state.pop(_tk, None)
     str_lit.session_state["_theme_owner"] = os.path.basename(user_file(""))
@@ -3138,7 +3140,7 @@ def _sync_theme_from_widgets():
         if wk in str_lit.session_state:
             th[k] = str_lit.session_state[wk]
     th["mode"] = str_lit.session_state.get("th_mode", th.get("mode", "Dark"))
-    for k in ("radius", "glow", "animate", "glass"):
+    for k in ("radius", "brightness", "contrast", "glow", "animate", "glass"):
         wk = f"th_{k}"
         if wk in str_lit.session_state:
             th[k] = str_lit.session_state[wk]
@@ -3188,7 +3190,7 @@ def _reset_theme():
     for k in ("g1", "g2", "accent", "accent2", "bg", "panel", "text"):
         str_lit.session_state[f"th_{k}"] = d[k]
     str_lit.session_state["th_mode"] = d["mode"]
-    for k in ("radius", "glow", "animate", "glass"):
+    for k in ("radius", "brightness", "contrast", "glow", "animate", "glass"):
         str_lit.session_state[f"th_{k}"] = d[k]
     str_lit.session_state["th_preset"] = d["preset"]
     str_lit.session_state["th_hero_title"] = d["hero_title"]
@@ -3289,6 +3291,8 @@ def theme_css(th: dict) -> str:
     ac, ac2 = th["accent"], th["accent2"]
     bg, panel, text = th["bg"], th["panel"], _readable_text(th)
     r = int(th.get("radius", 14))
+    brightness = max(50, min(150, int(th.get("brightness", 100)))) / 100
+    contrast = max(50, min(150, int(th.get("contrast", 100)))) / 100
     light = is_light(th)
     border = "rgba(15,23,42,0.14)" if light else "rgba(255,255,255,0.10)"
     soft = "rgba(15,23,42,0.05)" if light else "rgba(255,255,255,0.04)"
@@ -3313,6 +3317,9 @@ def theme_css(th: dict) -> str:
     }}
     .stApp, [data-testid="stAppViewContainer"], [data-testid="stMain"] {{
         background: {bg} !important; color: {text} !important;
+    }}
+    [data-testid="stMain"] {{
+        filter: brightness({brightness:.2f}) contrast({contrast:.2f});
     }}
     [data-testid="stHeader"] {{ background: transparent !important; }}
     [data-testid="stSidebar"] {{
@@ -6888,6 +6895,8 @@ with str_lit.sidebar.expander("🎨 Theme Studio & Colours", expanded=False):
         "th_accent": th["accent"], "th_accent2": th["accent2"],
         "th_bg": th["bg"], "th_panel": th["panel"], "th_text": th["text"],
         "th_radius": int(th.get("radius", 14)),
+        "th_brightness": int(th.get("brightness", 100)),
+        "th_contrast": int(th.get("contrast", 100)),
         "th_glow": bool(th.get("glow", True)),
         "th_glass": bool(th.get("glass", True)),
         "th_animate": bool(th.get("animate", True)),
@@ -6926,6 +6935,14 @@ with str_lit.sidebar.expander("🎨 Theme Studio & Colours", expanded=False):
 
     str_lit.color_picker("Body Text", key="th_text")
     str_lit.slider("Corner Radius", 0, 28, key="th_radius")
+    str_lit.slider(
+        "App brightness", 50, 150, step=5, key="th_brightness",
+        help="Adjusts the main page and both mailbox readers. The sidebar stays unchanged.",
+    )
+    str_lit.slider(
+        "App contrast", 50, 150, step=5, key="th_contrast",
+        help="Adjusts contrast across the main page and both mailbox readers.",
+    )
 
     t_a, t_b = str_lit.columns(2)
     with t_a:
