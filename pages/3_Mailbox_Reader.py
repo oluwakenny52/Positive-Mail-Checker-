@@ -1837,7 +1837,12 @@ def _raw_socket(host, port, timeout, proxy_str=None):
         raise last or RuntimeError(f"proxy connect failed for {host}:{port}")
 
 def _ensure_file(m):
-    """Belt-and-braces: make sure m.file is readable on every Python version."""
+    """Ensure the IMAP file stream exists without probing Python 3.14's legacy property."""
+    try:
+        if getattr(m, "_file", None) is not None:
+            return
+    except Exception:
+        pass
     try:
         if getattr(m, "file", None) is not None:
             return
