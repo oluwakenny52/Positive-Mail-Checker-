@@ -16,6 +16,8 @@ font = "sans serif"
 
 [server]
 headless = true
+# Keep a mobile session available for 10 minutes after its websocket disconnects.
+disconnectedSessionTTL = 600
 # Lists are pasted or uploaded. 60 MB is far past the largest sane list and well
 # under the 200 default, which only ever lets a mistake through.
 maxUploadSize = 60

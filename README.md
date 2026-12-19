@@ -93,6 +93,12 @@ deployment, "Forget this passkey" removes only the key you are signed in with;
 "Forget all passkeys" deletes `passkey.json` and locks out everybody.
 `passkey.json` is per-deployment and resets on redeploy.
 
+Streamlit retains disconnected browser sessions for up to 10 minutes
+(`server.disconnectedSessionTTL` in `.streamlit/config.toml`), which can help
+when a phone temporarily backgrounds the app. This is a disconnected-session
+retention window, not an idle-activity lock; a browser refresh or server restart
+can still require the passphrase again.
+
 **What is shared, and what that costs you.** One file only: `passkey.json` (the
 keyring). `disposable_domains.txt` is per-user since v13.66. Everything else is
 yours. The consequences, stated plainly, because they are not free:
