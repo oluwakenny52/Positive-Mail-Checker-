@@ -64,9 +64,28 @@ _DROP_VOID = ("link", "meta", "base")
 _DROP = _DROP_PAIRED + _DROP_VOID
 
 _SHELL = (
+    '<div class="mail-html-view" style="all:initial;display:block;'
+    'font-family:Arial,Helvetica,sans-serif;font-size:14px;line-height:1.45;'
+    'color:#202124;background:#fff;color-scheme:light;padding:12px;'
+    'filter:brightness(%d%%);overflow-x:auto;word-break:break-word">'
+    '<style>'
+    '.mail-html-view,.mail-html-view body{background:#fff!important;color:#202124!important;}'
+    '.mail-html-view p,.mail-html-view li,.mail-html-view td,.mail-html-view th,'
+    '.mail-html-view span,.mail-html-view div,.mail-html-view strong,'
+    '.mail-html-view em,.mail-html-view small,.mail-html-view pre,.mail-html-view code{'
+    'color:#202124!important;-webkit-text-fill-color:#202124!important;}'
+    '.mail-html-view h1,.mail-html-view h2,.mail-html-view h3,.mail-html-view h4,'
+    '.mail-html-view h5,.mail-html-view h6{color:#111827!important;-webkit-text-fill-color:#111827!important;}'
+    '.mail-html-view a,.mail-html-view a span{color:#0755a8!important;-webkit-text-fill-color:#0755a8!important;}'
+    '.mail-html-view button,.mail-html-view [role="button"]{color:#111827!important;}'
+    '</style>'
+    '%s</div>'
+)
+
+_SHELL_ORIGINAL = (
     '<div style="all:initial;display:block;font-family:Arial,Helvetica,sans-serif;'
     'font-size:14px;line-height:1.45;color:#111;background:#fff;padding:12px;'
-    'overflow-x:auto;word-break:break-word">%s</div>'
+    'filter:brightness(%d%%);overflow-x:auto;word-break:break-word">%s</div>'
 )
 
 
@@ -251,16 +270,22 @@ def _cached_attachments(ns, key, raw):
     return items
 
 
-def _paint(st, raw, key, markup, allow_remote, ns=""):
+def _paint(st, raw, key, markup, allow_remote, ns="", brightness=100, contrast="Balanced"):
     """Render the HTML. True when something was drawn."""
     if not markup:
         return False
-    shell_key = (_ns(ns, key), bool(allow_remote), len(raw))
+    try:
+        brightness = max(50, min(100, int(brightness)))
+    except (TypeError, ValueError):
+        brightness = 100
+    contrast = "Balanced" if contrast not in ("Balanced", "Original") else contrast
+    shell_key = (_ns(ns, key), bool(allow_remote), len(raw), contrast, brightness)
     shell = _SHELL_CACHE.get(shell_key)
     if shell is None:
         cut = len(markup) > _MAX_MARKUP
         body = markup[:_MAX_MARKUP] if cut else markup
-        shell = _SHELL % sanitize(body, inline_images(raw), allow_remote)
+        template = _SHELL if contrast == "Balanced" else _SHELL_ORIGINAL
+        shell = template % (brightness, sanitize(body, inline_images(raw), allow_remote))
         if cut:
             shell += ("<p style='color:#666'>[... display cut at %d KB - the full "
                       "message is in View Raw RFC822]</p>" % (_MAX_MARKUP // 1024))
@@ -283,7 +308,8 @@ def _text_area(st, raw, key, ns=""):
     _render_attachments(st, raw, key, ns)
 
 
-def render(st, raw, key, fallback="", allow_remote=False, view=None, ns="", **kw):
+def render(st, raw, key, fallback="", allow_remote=False, view=None, ns="", brightness=100,
+           contrast="Balanced", **kw):
     """Text/HTML render from an already-complete raw message.
 
     **kw absorbs a keyword this revision does not know, so a caller left over
@@ -294,14 +320,15 @@ def render(st, raw, key, fallback="", allow_remote=False, view=None, ns="", **kw
     mode = view or _mode(st, key)
     if mode == "HTML":
         try:
-            if _paint(st, raw, key, markup, allow_remote, ns):
+            if _paint(st, raw, key, markup, allow_remote, ns, brightness, contrast):
                 return
         except Exception:
             pass
     _text_area(st, raw, key, ns)
 
 
-def render_auto(st, msg, key, mail_getter, allow_remote=False, view=None, ns="", **kw):
+def render_auto(st, msg, key, mail_getter, allow_remote=False, view=None, ns="", brightness=100,
+                contrast="Balanced", **kw):
     """Same, but completes a cut copy from the server (once) and prefers HTML.
 
     `mail_getter` is a zero-arg callable returning an open mailbox. It is only
@@ -323,7 +350,7 @@ def render_auto(st, msg, key, mail_getter, allow_remote=False, view=None, ns="",
     mode = view or _mode(st, key)
     if mode == "HTML":
         try:
-            if _paint(st, raw, key, markup, allow_remote, ns):
+            if _paint(st, raw, key, markup, allow_remote, ns, brightness, contrast):
                 return
         except Exception:
             pass
