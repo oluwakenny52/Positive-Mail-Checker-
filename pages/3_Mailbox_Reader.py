@@ -1027,6 +1027,7 @@ _UI_PICK = ("otp_search_field", "deep_search_field", "sort_order_sel")
 _UI_NUMS = {
     "ui_font_size": (12, 22, 16),
     "ui_content_scale": (80, 140, 100),
+    "mv_html_brightness": (50, 100, 80),
     "page_size_sel": (5, 200, 15),
     "stream_page_size": (5, 200, 15),
     "otp_page_size_slider": (5, 200, 15),
@@ -4300,6 +4301,14 @@ if st.session_state.get("mv_view") not in ("Text", "HTML"):
 if _mv_remote:
     st.session_state["mv_view"] = "HTML"
 _mv_view = st.radio("Message view", ["Text", "HTML"], horizontal=True, key="mv_view")
+if not isinstance(st.session_state.get("mv_html_brightness"), int):
+    st.session_state["mv_html_brightness"] = 80
+_mv_html_brightness = 100
+if _mv_view == "HTML":
+    _mv_html_brightness = st.slider(
+        "HTML email brightness", 50, 100, step=5, key="mv_html_brightness",
+        help="Lower this to dim bright email backgrounds. 100% keeps the original brightness.",
+    )
 
 
 def _mv_mail():
@@ -4319,7 +4328,8 @@ def _render_body(key: str, msg: dict) -> None:
     if mailview is not None and hasattr(mailview, "render_auto"):
         try:
             mailview.render_auto(st, msg, key, _mv_mail, allow_remote=_mv_remote,
-                                 view=_mv_view, ns=active_email)
+                                 view=_mv_view, ns=active_email,
+                                 brightness=_mv_html_brightness)
             return
         except TypeError as ex:
             st.caption(f"body renderer mismatch ({ex}) - plain text shown")
