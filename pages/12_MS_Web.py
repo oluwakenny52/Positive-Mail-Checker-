@@ -606,6 +606,9 @@ with st.sidebar:
         if not _sv("geo"):
             _sv_set("geo", ms_web.load_geo(_geo_path()))
     _geo_map = _sv("geo") or {}
+    # Tag first, then count, so the caption cannot say "0 already tagged" while
+    # the table below shows '|us'.
+    _pool_lines = ms_web.apply_geo(_pool_lines, _geo_map)
     _tagged_now = len([l for l in _pool_lines if ms_web._tagged_country(l)])
     _known_now = len([l for l in _pool_lines if not ms_web._tagged_country(l)
                       and (_geo_map.get(ms_web._strip_tag(l)) or {})])
@@ -635,6 +638,7 @@ with st.sidebar:
             ms_web.save_geo(_geo_path(), _geo_map)
             _ledger("ms-web geo", "%d line(s) resolved" % len(_geo_found),
                     n=len(_geo_found))
+            _pool_lines = ms_web.apply_geo(_pool_lines, _geo_map)
             st.success("%d line(s) resolved to a country and region."
                        % len(_geo_found))
         elif _geo_pending == 0:
@@ -651,8 +655,6 @@ with st.sidebar:
         _sv_set("geo", {})
         ms_web.save_geo(_geo_path(), {})
         st.rerun()
-
-    _pool_lines = ms_web.apply_geo(_pool_lines, _geo_map)
 
     st.markdown("###### Routing")
     _POOL_SETS = ("all", "mix", "us_only", "country")
@@ -737,15 +739,6 @@ elif _pool_set in ("us_only", "country"):
                "now** - it resolves country and region as it screens."
                % _pool_set)
 
-_summary = ms_web.pool_summary(_good_pool, st.session_state.get(_HEALTH_KEY))
-_sm = st.columns(6)
-_sm[0].metric("Lines", _summary["lines"])
-_sm[1].metric("Addresses", _summary["ips"])
-_sm[2].metric("Sub-users", _summary["sub_users"])
-_sm[3].metric("Keys", _summary["keys"])
-_sm[4].metric("Alive", _summary["alive"])
-_sm[5].metric("Dead", _summary["dead"])
-
 _hb1, _hb2 = st.columns([0.42, 0.58])
 with _hb1:
     _probe_now = st.button("Probe the pool now", width="stretch",
@@ -762,6 +755,9 @@ if _per > ms_web.ACCOUNTS_PER_PROXY_WARN:
                "starts asking for a code. Add nodes, or split the run."
                % (_per, ms_web.ACCOUNTS_PER_PROXY_WARN))
 
+# Every slot is written from _render_health(), so nothing here can go stale
+# behind a probe that has not run yet.
+_health_summary = st.empty()
 _health_verdict = st.empty()
 _health_rows = st.empty()
 _health_census = st.empty()
@@ -770,9 +766,26 @@ _health_conn = st.empty()
 
 
 def _render_health():
-    """Five slots. `st.empty()` holds ONE element, so sharing a slot meant the "
-    "sample table overwrote the full one."""
+    """One slot per element. `st.empty()` holds ONE element, so sharing a slot
+    meant the sample table overwrote the full one.
+
+    The metric strip lives in here too: it used to be drawn above the probe, so
+    on the first press it read an empty health dict and painted Alive 0 / Dead 0
+    under a verdict that said 140 of 140 reachable.
+    """
     health = st.session_state.get(_HEALTH_KEY) or {}
+    summary = ms_web.pool_summary(_good_pool, health)
+
+    with _health_summary.container():
+        sm = st.columns(6)
+        sm[0].metric("Lines", summary["lines"])
+        sm[1].metric("Addresses", summary["ips"])
+        sm[2].metric("Sub-users", summary["sub_users"])
+        sm[3].metric("Keys", summary["keys"])
+        sm[4].metric("Alive", summary["alive"])
+        sm[5].metric("Dead", summary["dead"])
+        st.caption("Counts come from the last probe of this exact pool.")
+
     if not health:
         _health_verdict.caption("Not probed yet. Press Probe - it screens the "
                                 "pool, resolves country and region, and scores "
@@ -816,7 +829,8 @@ def _render_health():
                                 health.get("best_score") or 0,
                                 health.get("avg_score") or 0))
         _health_conn.dataframe(
-            [{"sampled proxy": r[0], "ok": r[1], "note": r[2]} for r in conn],
+            [{"sampled proxy": r[0], "ok": "ok" if r[1] else "fail",
+              "note": r[2]} for r in conn],
             width="stretch", height=200, hide_index=True)
 
 
