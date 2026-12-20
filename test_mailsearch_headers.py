@@ -1,8 +1,24 @@
 #!/usr/bin/env python3
 """Regression tests for the Keyword Hits all-headers search option."""
+import ast
+from pathlib import Path
 import unittest
 
 import mailsearch
+
+
+_reader_source = (Path(__file__).parent / "pages" / "3_Mailbox_Reader.py").read_text(
+    encoding="utf-8"
+)
+_reader_tree = ast.parse(_reader_source)
+_chunk_helper = next(
+    node for node in _reader_tree.body
+    if isinstance(node, ast.FunctionDef) and node.name == "_imap_search_id_chunks"
+)
+_chunk_namespace = {}
+exec(compile(ast.Module(body=[_chunk_helper], type_ignores=[]),
+             "<imap-search-chunk-test>", "exec"), _chunk_namespace)
+_imap_search_id_chunks = _chunk_namespace["_imap_search_id_chunks"]
 
 
 _RAW = (
@@ -34,6 +50,17 @@ class _FakeMail:
 
 
 class KeywordHeaderSearchTests(unittest.TestCase):
+    def test_header_search_fetches_are_small_and_keep_all_ids(self):
+        ids = [str(number).encode("ascii") for number in range(1, 26)]
+        chunks = list(_imap_search_id_chunks(ids, "HEADERS"))
+        self.assertEqual([len(chunk) for chunk in chunks], [10, 10, 5])
+        self.assertEqual([message_id for chunk in chunks for message_id in chunk], ids)
+
+    def test_other_search_fallback_chunk_size_is_unchanged(self):
+        ids = [str(number).encode("ascii") for number in range(1, 252)]
+        chunks = list(_imap_search_id_chunks(ids, "SUBJECT"))
+        self.assertEqual([len(chunk) for chunk in chunks], [250, 1])
+
     def test_pop3_message_numbers_accept_bytes_and_text(self):
         self.assertEqual(
             mailsearch._pop_message_numbers([b"1 1200", "2 900", b"."]),

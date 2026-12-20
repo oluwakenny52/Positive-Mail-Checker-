@@ -3063,6 +3063,12 @@ def should_blacklist_message(msg, blacklist_input) -> bool:
 
 
 # @@BLOCK 026 SEARCH_AND_FETCH deps=025
+def _imap_search_id_chunks(message_ids, field_cmd):
+    chunk_size = 10 if field_cmd.upper() == "HEADERS" else 250
+    for offset in range(0, len(message_ids), chunk_size):
+        yield message_ids[offset:offset + chunk_size]
+
+
 def _execute_single_imap_search_safely(mail, field_cmd: str, query_term: str, log_func):
     clean_q = re.sub(r'([\\(){}\"\[\]])', r'\\\1', query_term).strip()
     f_cmd = field_cmd.upper()
@@ -3110,9 +3116,7 @@ def _execute_single_imap_search_safely(mail, field_cmd: str, query_term: str, lo
             else:
                 fetch_query = "(BODY.PEEK[])"
 
-            chunk_size = 250
-            for i in range(0, len(all_ids), chunk_size):
-                chunk_ids = all_ids[i:i + chunk_size]
+            for chunk_ids in _imap_search_id_chunks(all_ids, f_cmd):
                 id_range_bytes = b",".join(chunk_ids)
 
                 try:
