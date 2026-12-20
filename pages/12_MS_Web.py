@@ -1,45 +1,57 @@
-# @@FILE pages/12_MS_Web.py blocks=16 version=v13.86
+# @@FILE pages/12_MS_Web.py blocks=19 version=v13.86
 # @@BLOCK 000 FILE_HEADER deps=-
 """
-pages/12_MS_Web.py - Microsoft account check by real web sign-in, plus the
-session it leaves behind.
-===========================================================================
+pages/12_MS_Web.py - Microsoft account check by real web sign-in, with a live
+trace, a proxy-health gate and the session it leaves behind.
+=================================================================
 WHY A WEB PAGE AND NOT IMAP
 ---------------------------
 Basic auth for personal Microsoft mail is dead, so an IMAP attempt answers
-"Basic authentication is disabled" for any account without an app password.
+"Basic authentication is disabled" for an account without an app password.
 ms_oauth.py covers XOAUTH2. This page covers the other route: it drives the
 real login page and reads the verdict off the page, then exports the cookies
 that route produces.
 
-THE PASSKEY, AND WHY IT IS THE HARD PART
-----------------------------------------
-login.live.com now offers a passkey FIRST when the browser claims a platform
-authenticator, and paints "Signing in with your passkey... / Verifying ..."
-while it waits for a sheet a headless browser can never show. ms_web.py takes
-the page's own escape hatch - the "Use your password" span - before Next, and
-keeps taking it on the passkey screen if it appears anyway. The switch on this
-page decides whether a CDP virtual authenticator is registered as well, so a
-WebAuthn call answers or fails fast instead of hanging.
+THE PASSKEY, AND WHY THE FIRST BUILD FAILED
+-------------------------------------------
+The login page offers a passkey first and paints "Signing in with your
+passkey... / Verifying ...". Behind that text it awaits
+navigator.credentials.get(), and headless Chromium has no platform
+authenticator to answer it, so the promise never settles and the password input
+is never inserted. Clicking the "Use your password" link therefore races a
+promise that never resolves.
+
+The block is now at the API level, in an init script that runs before any page
+script: the platform authenticator reports unavailable, and credentials.get()
+rejects at once. The page renders the password form on first paint and the
+passkey screen is not built. The link click and the "Sign in another way" route
+are kept as second and third layers, not as the mechanism.
 
 PROOF, NOT OPTIMISM
 -------------------
-A password submit is not a verdict. After it, ms_web.py opens the mailbox and
-reads the result there. Only a mailbox that loads without a login form is
-allowed to return valid.
+A password submit is not a verdict. Every outcome except a rejection goes on to
+open the mailbox, and only a mailbox that loads without a login form returns
+valid. A 2FA read that never opened the mailbox is a guess, not an answer.
+
+THE PROXY GATE
+--------------
+A run through a dead pool reports `error` for every account and proves nothing
+about a single password. So the pool is probed over TCP before the run starts,
+and a pool with nothing alive - or alive below a floor - blocks the start with
+the table on screen. Direct is never blocked: no proxies is a pass.
+
+THE LIVE TRACE
+--------------
+Every step, selector, escape attempt, URL change and decision is written to the
+trace panel as it happens, and mirrored to a per-user log file. The trace is the
+first thing on the page because it is the only way to see where a run is when it
+stalls - and a stalled passkey is exactly the failure it was built for.
 
 WHAT IS WRITTEN, AND WHERE
 --------------------------
-Nothing, unless the run produces a valid session - and then only under this
-passkey's own prefix, in <hash>_ms_cookies/. Four shapes per account:
-Cookie-Editor JSON, Netscape cookies.txt, a key-cookie subset, and a
-storage_state.json for re-injection. Two people on one deployment never share
-a directory or a cookie.
-
-WHAT IT COSTS
--------------
-One browser launch per worker, one context per account. No proxy credit of its
-own - it uses whatever proxy you paste here, or your own IP.
+Nothing for a failed account. A valid one writes four session files under this
+passkey's own prefix in <hash>_ms_cookies/. The trace goes to
+<hash>_ms_web_trace.log. Two people on one deployment share neither.
 """
 
 import importlib
@@ -47,6 +59,7 @@ import json
 import os
 import sys
 import threading
+import time
 from datetime import datetime
 
 import streamlit as st
@@ -73,7 +86,6 @@ _TH_DEFAULTS = {
 
 
 def _theme():
-    """The owner's theme when it parses, else the defaults. Never raises."""
     base = dict(_TH_DEFAULTS)
     try:
         import auth
@@ -127,9 +139,9 @@ st.markdown(_css(), unsafe_allow_html=True)
 # @@BLOCK 005 HERO_GATE deps=004
 st.markdown(
     '<div class="mw-hero"><h1>\U0001f511 Microsoft Web Checker</h1>'
-    '<p>Signs in the way you do - the real login page - reads the verdict off '
-    'the page, and exports the session it leaves. The passkey prompt is taken '
-    'out of the way before it can stall the run.</p></div>', unsafe_allow_html=True)
+    '<p>Signs in the way you do, with the passkey blocked at the API so the '
+    'password form is the first thing painted. Every step is on the live trace.</p>'
+    '</div>', unsafe_allow_html=True)
 
 import auth
 
@@ -148,13 +160,11 @@ audit_log = _audit
 if hasattr(audit_log, "page"):
     audit_log.page("pages/12_MS_Web.py")
 
-# INSTALL BEFORE require(), exactly as app.py block 007 and every other page do.
 if hasattr(audit_log, "install"):
     audit_log.install(st, "pages/12_MS_Web.py")
 
 auth.require(st, "Unlock MS Web Checker")
 
-# One owner for the disabled set - no local literal, no local reader.
 auth.page_gate(st, os.path.basename(__file__), "MS Web Checker")
 
 auth.fit(st)                        # CSS only, before the first widget
@@ -163,7 +173,6 @@ auth.fit_panel(st)                  # the controls; collapsed until tapped
 
 auth.admin_panel(st)                # the keyring, after the gate
 
-# The first theme read ran before the gate, on the anonymous prefix.
 _TH = _theme()
 st.markdown(_css(), unsafe_allow_html=True)
 # @@END 005 HERO_GATE
@@ -171,18 +180,20 @@ st.markdown(_css(), unsafe_allow_html=True)
 # @@BLOCK 006 MODULE_STATE deps=005
 import ms_web
 
-# ---- stale-module guard -------------------------------------------------------
-# Streamlit Cloud keeps this process alive across 'Updated app!', so sys.modules
-# keeps serving the copy imported first. Test a name only the CURRENT module
-# has, never one the old copy also had - run_batch is that name.
-if not (hasattr(ms_web, "run_batch") and hasattr(ms_web, "test_session")
-        and hasattr(ms_web, "chromium_ready")):
+# Stale-module guard: test names only the CURRENT module has.
+if not (hasattr(ms_web, "run_batch") and hasattr(ms_web, "BLOCK_PASSKEY_JS")
+        and hasattr(ms_web, "probe_proxies") and hasattr(ms_web, "pool_health")
+        and hasattr(ms_web, "gate_pool")):
     ms_web = importlib.reload(ms_web)
 
 _OWNER_KEY = "_mw_owner"
 _RESULTS_KEY = "_mw_results"
 _STOP_KEY = "_mw_stop"
-_LAST_DIR_KEY = "_mw_last_dir"
+_TRACE_KEY = "_mw_trace"
+_TRACE_LOCK = "_mw_trace_lock"
+_PROBE_KEY = "_mw_probe"
+_HEALTH_KEY = "_mw_health"
+_TRACE_MAX = 3000
 
 
 def _owner():
@@ -192,30 +203,40 @@ def _owner():
         return ""
 
 
-# A different passkey in this tab must not inherit the last one's rows.
 _owner = _owner()
 if st.session_state.get(_OWNER_KEY) != _owner:
     st.session_state[_OWNER_KEY] = _owner
-    for _k in (_RESULTS_KEY, _STOP_KEY, _LAST_DIR_KEY):
+    for _k in (_RESULTS_KEY, _STOP_KEY, _TRACE_KEY, _PROBE_KEY, _HEALTH_KEY):
         st.session_state.pop(_k, None)
+
+if not isinstance(st.session_state.get(_TRACE_KEY), list):
+    st.session_state[_TRACE_KEY] = []
+if not isinstance(st.session_state.get(_TRACE_LOCK), type(threading.Lock())):
+    st.session_state[_TRACE_LOCK] = threading.Lock()
 
 
 @st.cache_resource(show_spinner=False)
 def _ensure_chromium():
-    """Install Chromium once per deployment, not once per run."""
     return ms_web.chromium_ready(install=True)
 
 
 def _out_dir():
-    """This passkey's cookie directory, resolved on THIS thread.
+    """Cookie directory for this passkey, resolved on THIS thread.
 
-    Resolved here and passed down, never built inside a worker: user_file()
-    reads st.session_state, and a worker thread has no session of its own.
+    user_file() reads st.session_state, and a worker thread has no session, so
+    every path is resolved here and passed down.
     """
     try:
         return os.path.dirname(auth.user_file(os.path.join("ms_cookies", "x")))
     except Exception:
         return "ms_cookies"
+
+
+def _trace_file():
+    try:
+        return auth.user_file("ms_web_trace.log")
+    except Exception:
+        return "ms_web_trace.log"
 
 
 def _ledger(action, note, n=0):
@@ -230,50 +251,47 @@ def _ledger(action, note, n=0):
 
 # @@BLOCK 007 DESCRIPTION deps=006
 st.markdown("### 1. Read this once")
-with st.expander("\U0001f4d6 What this page does, what the passkey does, and what "
+with st.expander("\U0001f4d6 What the passkey does, how it is blocked, and what "
                  "the files are for", expanded=False):
     st.markdown(
         "**Why not IMAP.** Microsoft switched off basic auth for personal mail. "
-        "An IMAP attempt answers *Basic authentication is disabled* even when the "
-        "password is right - a false negative on every account. This page drives "
-        "`login.live.com` instead and reads the verdict off the page.\n\n"
-        "**The passkey.** Microsoft now offers a passkey as the *first* factor. "
-        "In a headless browser that screen shows *Signing in with your passkey... "
-        "/ Verifying ...* and waits for a sheet that never appears. This page "
-        "takes the page's own escape hatch - the **Use your password** link - "
-        "right after the address is typed and **before** Next, so the passkey "
-        "screen is not reached at all. If it appears anyway, **Use your "
-        "password** and **Sign in another way** are clicked on it, repeatedly, "
-        "inside a bounded budget.\n\n"
-        "**Virtual authenticator.** The switch in section 2 registers a CDP "
-        "virtual authenticator. With it on, a WebAuthn call answers or fails "
-        "immediately instead of hanging. It cannot *complete* a real passkey - "
-        "no credential is registered on it - but it removes the stall. Off is "
-        "the cleaner block; on is the fallback if a screen ever ignores the "
-        "link.\n\n"
-        "**The proof.** A password submit is not a verdict. After it the mailbox "
-        "is opened, and only a mailbox that loads without a login form returns "
-        "**valid**. A submit that bounces is reported as 2FA, not as valid.\n\n"
-        "**The files.** Written only for a valid account, only under your own "
-        "prefix: `_cookie_editor.json` (Cookie-Editor import), `_cookies.txt` "
-        "(Netscape, for curl), `_key_cookies.json` (session-carrying cookies "
-        "only) and `_storage_state.json` (re-injectable here). Import the JSON "
-        "in Cookie-Editor, paste, Save, reload. Cookies expire - the "
-        "`expirationDate` in the file says when.\n\n"
-        "**Costs and limits.** No proxy credit of its own; it uses the proxies "
-        "you paste or your own IP. Keep workers at 2-3 - a burst from one IP "
-        "eventually raises Microsoft's risk engine and returns captchas. 2FA "
-        "accounts correctly return **2FA**: the password is proven, the second "
-        "factor cannot be answered headlessly."
+        "An IMAP attempt answers *Basic authentication is disabled* even on a "
+        "correct password. This page drives `login.live.com` instead.\n\n"
+        "**How the passkey is blocked.** Not by clicking. The login page awaits "
+        "`navigator.credentials.get()`, which never settles in a headless browser "
+        "with no platform authenticator - so the password field is never inserted "
+        "and the screen sits on *Verifying*. An init script now runs before any "
+        "page script: the platform authenticator reports unavailable and "
+        "`credentials.get()` rejects at once. The page paints the password form "
+        "immediately and never offers a passkey. The **Use your password** link "
+        "and **Sign in another way** are kept as a second and third layer.\n\n"
+        "**Mode.** `Password only` is the block and is the default. `Allow "
+        "passkey` drops the shim and registers a virtual authenticator instead, "
+        "for the case where a screen ignores both.\n\n"
+        "**The proof.** A submit is not a verdict. Every outcome except a "
+        "rejection goes on to open the mailbox, and only a mailbox that loads "
+        "without a login form returns **valid**.\n\n"
+        "**The proxy gate.** The pool is probed before the run. A dead or thin "
+        "pool refuses to start, because a run through it proves nothing about a "
+        "single password. Direct is never blocked.\n\n"
+        "**The trace.** Section 6 shows every step live and mirrors it to "
+        "`ms_web_trace.log` under your own prefix. If a run stalls, that panel "
+        "says where.\n\n"
+        "**The files.** Written only for a valid account, only under your "
+        "prefix: `_cookie_editor.json`, `_cookies.txt`, `_key_cookies.json` and "
+        "`_storage_state.json`. Import the JSON in Cookie-Editor, paste, Save, "
+        "reload. Cookies expire - `expirationDate` says when.\n\n"
+        "**Limits.** Keep workers at 2-3. A burst from one IP raises Microsoft's "
+        "risk engine and returns captchas. 2FA accounts correctly return **2FA**: "
+        "the password is proven, the factor cannot be answered headlessly."
     )
 # @@END 007 DESCRIPTION
 
 # @@BLOCK 008 INPUT deps=007
 st.markdown("### 2. Accounts")
-st.caption("One `email:password` per line. Duplicates and blank lines are dropped. "
-           "Nothing is written until an account comes back valid.")
+st.caption("One `email:password` per line. Duplicates and blank lines are dropped.")
 
-_paste = st.text_area("Combos", height=200, key="_mw_paste",
+_paste = st.text_area("Combos", height=170, key="_mw_paste",
                       placeholder="someone@outlook.com:Password1\nother@hotmail.com:Password2")
 
 
@@ -287,10 +305,9 @@ def _parse(raw):
         email = email.strip()
         if not email or not password:
             continue
-        key = email.lower()
-        if key in seen:
+        if email.lower() in seen:
             continue
-        seen.add(key)
+        seen.add(email.lower())
         out.append((email, password))
     return out
 
@@ -299,8 +316,192 @@ _accounts = _parse(_paste)
 st.caption("**%d** usable combo(s)." % len(_accounts))
 # @@END 008 INPUT
 
-# @@BLOCK 009 SETTINGS deps=008
-st.markdown("### 3. Run settings")
+# @@BLOCK 009 PROXY deps=008
+st.markdown("### 3. Proxies")
+st.caption("Reuse the pool the app already built, paste your own, or take a list "
+           "from the deployment secrets. Direct is fine for a handful of "
+           "accounts; a burst from one IP raises the risk engine.")
+
+_SOURCES = ("Direct (my IP)", "My saved pool (proxies.txt)", "Paste below",
+            "Deployment secrets")
+
+
+def _secrets_lines():
+    """Proxy lines from secrets, best effort. Returns (lines, notes)."""
+    out, notes = [], []
+    try:
+        sec = st.secrets
+    except Exception:
+        return out, ["no secrets available"]
+    for key in ("MS_PROXIES", "PROXIES", "PROXY_LIST"):
+        try:
+            raw = sec.get(key)
+        except Exception:
+            raw = None
+        if not raw:
+            continue
+        parts = (raw.replace(",", "\n").splitlines() if isinstance(raw, str)
+                 else list(raw))
+        before = len(out)
+        for p in parts:
+            p = str(p).strip()
+            if p and ms_web.parse_proxy(p):
+                out.append(p)
+        notes.append("%s: %d usable" % (key, len(out) - before))
+    try:
+        base = str(sec.get("OXYLABS_BASE") or "").strip()
+        if base and ms_web.parse_proxy(base):
+            out.append(base)
+            notes.append("OXYLABS_BASE used verbatim")
+        elif base:
+            notes.append("OXYLABS_BASE present but not a proxy line - ignored")
+    except Exception:
+        pass
+    try:
+        keys = sec.get("WEBSHARE_KEYS")
+        if keys:
+            bits = (keys if not isinstance(keys, str)
+                    else keys.replace(",", "\n").splitlines())
+            added = 0
+            for b in bits:
+                b = str(b).strip()
+                if not b:
+                    continue
+                if ms_web.parse_proxy(b):
+                    out.append(b)
+                    added += 1
+                elif ":" in b:
+                    out.append("%s@p.webshare.io:80" % b)
+                    added += 1
+            notes.append("WEBSHARE_KEYS: %d composed onto p.webshare.io:80" % added)
+    except Exception:
+        pass
+    return out, notes
+
+
+_src = st.radio("Proxy source", _SOURCES, horizontal=True, key="_mw_src", index=0)
+
+_saved_pool = []
+try:
+    _pool_path = auth.user_file("proxies.txt")
+    if os.path.exists(_pool_path):
+        with open(_pool_path, encoding="utf-8", errors="ignore") as _fh:
+            _saved_pool = [l.strip() for l in _fh if l.strip()]
+except Exception:
+    _saved_pool = []
+
+_secret_pool, _secret_notes = _secrets_lines()
+
+if _src == "My saved pool (proxies.txt)":
+    if _saved_pool:
+        st.caption("Using **%d** line(s) from your own pool." % len(_saved_pool))
+    else:
+        st.warning("`proxies.txt` is empty for this passkey. Fetch a pool on the "
+                   "checker first, or pick another source.")
+elif _src == "Paste below":
+    st.text_area("Proxy lines", height=110, key="_mw_proxies",
+                 placeholder="host:port\nuser:pass@host:port\nsocks5://host:port")
+elif _src == "Deployment secrets":
+    if _secret_pool:
+        st.caption("Found **%d** usable line(s) in secrets. %s"
+                   % (len(_secret_pool), "; ".join(_secret_notes)))
+    else:
+        st.warning("No usable proxy line in secrets. Supported: `MS_PROXIES`, "
+                   "`PROXIES`, `PROXY_LIST` (comma or newline separated), "
+                   "`OXYLABS_BASE` verbatim, and `WEBSHARE_KEYS` composed onto "
+                   "`p.webshare.io:80`.")
+
+if _src == "My saved pool (proxies.txt)":
+    _pool_lines = _saved_pool
+elif _src == "Paste below":
+    _pool_lines = [l.strip() for l in
+                   (st.session_state.get("_mw_proxies") or "").splitlines()
+                   if l.strip()]
+elif _src == "Deployment secrets":
+    _pool_lines = _secret_pool
+else:
+    _pool_lines = []
+
+_good_pool, _bad_pool = ms_web.clean_proxies(_pool_lines)
+if _bad_pool:
+    st.caption("\u26a0 %d line(s) do not parse and will be ignored: %s"
+               % (len(_bad_pool), ", ".join(_bad_pool[:3])))
+
+_p1, _p2 = st.columns([0.45, 0.55])
+with _p1:
+    _sticky = st.toggle("One proxy per account", key="_mw_sticky", value=False,
+                        help="On: an account keeps the same node for its whole "
+                             "check, so a failure is attributable to that node. "
+                             "Off: the node advances per attempt.")
+with _p2:
+    st.caption("**%d** usable line(s) in play." % len(_good_pool))
+# @@END 009 PROXY
+
+# @@BLOCK 010 POOL_GATE deps=009
+st.markdown("### 4. Proxy health gate")
+st.caption("The pool is probed over TCP before the run starts. A dead or thin "
+           "pool refuses to start, because a run through it reports `error` for "
+           "every account and proves nothing about a single password. Direct is "
+           "never blocked.")
+
+_g1, _g2, _g3 = st.columns([0.34, 0.33, 0.33])
+with _g1:
+    _gate_on = st.toggle("Gate the run", key="_mw_gate", value=True,
+                         help="Off: the run starts on whatever the pool is.")
+with _g2:
+    _min_alive = st.number_input("Minimum alive", 1, 200, ms_web.GATE_MIN_ALIVE, 1,
+                                 key="_mw_min_alive")
+with _g3:
+    _min_frac = st.slider("Minimum alive share (%)", 0, 100,
+                          int(ms_web.GATE_MIN_FRACTION * 100), 5,
+                          key="_mw_min_frac")
+
+_health_box = st.empty()
+
+
+def _render_health():
+    """Paint the gate verdict and the table from the stored probe."""
+    health = st.session_state.get(_HEALTH_KEY) or {}
+    if not health:
+        _health_box.caption("Not probed yet. Press Probe, or press Start - the "
+                            "gate probes on its own before anything launches.")
+        return
+    ok, code, msg = ms_web.gate_pool(health, _min_alive, _min_frac / 100.0)
+    if code == "direct":
+        _health_box.info("Direct - %s." % msg)
+    elif ok:
+        _health_box.success("Pool passes - %s." % msg)
+    else:
+        _health_box.error("Pool BLOCKS the run - %s." % msg)
+    rows = health.get("rows") or []
+    if rows:
+        _health_box.dataframe(
+            [{"proxy": r[0], "ok": r[1], "note": r[2]} for r in rows],
+            width="stretch", height=220, hide_index=True)
+
+
+_render_health()
+
+_h1, _h2 = st.columns([0.6, 0.4])
+with _h1:
+    _probe_now = st.button("Probe the pool now", width="stretch",
+                           disabled=not _good_pool)
+with _h2:
+    _force = st.toggle("Start anyway when blocked", key="_mw_force", value=False,
+                       help="The gate still runs and still reports, but a block "
+                            "no longer stops the run.")
+
+if _probe_now:
+    with st.spinner("probing %d line(s)" % len(_good_pool)):
+        _health = ms_web.pool_health(_good_pool)
+    st.session_state[_HEALTH_KEY] = _health
+    _ok, _code, _msg = ms_web.gate_pool(_health, _min_alive, _min_frac / 100.0)
+    _ledger("ms-web gate", "%s: %s" % (_code, _msg), n=_health.get("total") or 0)
+    _render_health()
+# @@END 010 POOL_GATE
+
+# @@BLOCK 011 SETTINGS deps=010
+st.markdown("### 5. Run settings")
 
 _ready, _ready_note = _ensure_chromium()
 if not _ready:
@@ -311,36 +512,75 @@ if not _ready:
         _ok, _note = ms_web.chromium_ready(install=True)
         st.success(_note) if _ok else st.error(_note)
 
-_s1, _s2 = st.columns(2)
+_s1, _s2 = st.columns([0.5, 0.5])
 with _s1:
     _workers = st.slider("Workers", 1, 4, 2, 1, key="_mw_workers",
                          help="One browser per worker, one fresh context per "
-                              "account. 2-3 is the sweet spot; more invites "
-                              "captchas from one IP.")
+                              "account. 2-3 is the sweet spot.")
 with _s2:
-    _vault = st.toggle("Virtual authenticator", key="_mw_vault", value=False,
-                       help="Off: the passkey link is simply clicked and the "
-                            "password is used. On: a CDP virtual authenticator is "
-                            "registered too, so a WebAuthn call fails fast "
-                            "instead of hanging.")
+    _mode_label = st.radio("Passkey mode", ("Password only (block)", "Allow passkey"),
+                           key="_mw_mode",
+                           help="Password only installs the API shim so the "
+                                "password form is painted at once. Allow passkey "
+                                "drops the shim and uses a virtual authenticator.")
 
-_proxy_blob = st.text_area("Proxies (optional, one per line, rotated)", height=100,
-                           key="_mw_proxies",
-                           placeholder="host:port\nuser:pass@host:port\nsocks5://host:port")
-_proxies = [p.strip() for p in (_proxy_blob or "").splitlines() if p.strip()]
-_bad_proxies = [p for p in _proxies if ms_web.parse_proxy(p) is None]
-if _bad_proxies:
-    st.caption("\u26a0 %d line(s) do not parse and will be ignored: %s"
-               % (len(_bad_proxies), ", ".join(_bad_proxies[:3])))
-st.caption("No proxies means your own IP. Each account takes the next line in "
-           "turn. `parse_proxy` accepts host:port, user:pass@host:port and the "
-           "socks5:// form.")
+_mode = "passkey" if _mode_label == "Allow passkey" else "block"
 
-st.caption("Cookies land in your own folder: `%s/`" % _out_dir())
-# @@END 009 SETTINGS
+st.caption("Cookies and the trace land in your own folder: `%s/`" % _out_dir())
+# @@END 011 SETTINGS
 
-# @@BLOCK 010 RUN deps=009
-st.markdown("### 4. Run")
+# @@BLOCK 012 TRACE deps=011
+st.markdown("### 6. Live trace")
+st.caption("Everything the run touches, as it touches it: navigation, selectors, "
+           "escape attempts, page signals, decisions, timings. Newest last. "
+           "Mirrored to `ms_web_trace.log` under your prefix.")
+
+_tc1, _tc2, _tc3 = st.columns([0.34, 0.33, 0.33])
+with _tc1:
+    _trace_on = st.toggle("Show trace", key="_mw_show_trace", value=True)
+with _tc2:
+    _trace_levels = st.multiselect("Levels", ("STEP", "CLICK", "NAV", "DOM",
+                                              "WARN", "OK", "BAD"),
+                                   default=["STEP", "CLICK", "NAV", "WARN",
+                                            "OK", "BAD"], key="_mw_levels")
+with _tc3:
+    _autoscroll = st.toggle("Follow the tail", key="_mw_follow", value=True)
+
+_trace_box = st.empty()
+
+
+def _render_trace():
+    rows = st.session_state.get(_TRACE_KEY) or []
+    if _trace_levels:
+        rows = [r for r in rows if r.split("[")[-1].split("]")[0].strip()
+                in _trace_levels]
+    if not rows:
+        _trace_box.caption("Nothing traced yet.")
+        return
+    tail = rows[-400:] if _autoscroll else rows[:400]
+    _trace_box.code("\n".join(tail), language="text")
+
+
+if _trace_on:
+    _render_trace()
+
+_tf1, _tf2 = st.columns(2)
+with _tf1:
+    st.download_button(
+        "\u2b07 Download the trace",
+        data=("\n".join(st.session_state.get(_TRACE_KEY) or []) + "\n").encode("utf-8"),
+        file_name="ms_web_trace_%s.log" % datetime.now().strftime("%Y%m%d_%H%M%S"),
+        mime="text/plain", width="stretch",
+        disabled=not (st.session_state.get(_TRACE_KEY) or []))
+with _tf2:
+    if st.button("Clear the trace", width="stretch",
+                 disabled=not (st.session_state.get(_TRACE_KEY) or [])):
+        st.session_state[_TRACE_KEY] = []
+        st.rerun()
+# @@END 012 TRACE
+
+# @@BLOCK 013 RUN deps=012
+st.markdown("### 7. Run")
 
 _r1, _r2 = st.columns([0.6, 0.4])
 with _r1:
@@ -354,20 +594,58 @@ if _stop_clicked:
     _ev = st.session_state.get(_STOP_KEY)
     if _ev is not None:
         _ev.set()
-    st.info("Stop asked. Accounts already in flight finish their current step.")
+    st.info("Stop asked. Accounts in flight finish their current step.")
 
 if _go:
-    _stop = threading.Event()
-    st.session_state[_STOP_KEY] = _stop
-    _dir = _out_dir()
-    st.session_state[_LAST_DIR_KEY] = _dir
+    # THE GATE, before anything launches. It probes on its own so a stale table
+    # cannot authorise a run, and it reports even when overridden.
+    _blocked = False
+    if _gate_on and _good_pool:
+        with st.spinner("gate: probing %d proxy line(s)" % len(_good_pool)):
+            _health = ms_web.pool_health(_good_pool)
+        st.session_state[_HEALTH_KEY] = _health
+        _gate_ok, _gate_code, _gate_msg = ms_web.gate_pool(
+            _health, _min_alive, _min_frac / 100.0)
+        _render_health()
+        _ledger("ms-web gate", "%s: %s" % (_gate_code, _gate_msg),
+                n=_health.get("total") or 0)
+        if not _gate_ok:
+            _blocked = True
+            st.error("The proxy gate blocked the run - %s." % _gate_msg)
+            if _force:
+                st.warning("Start anyway is on, so the run continues. Expect "
+                           "`error` on most accounts.")
+    if not _blocked or _force:
+        _stop = threading.Event()
+        st.session_state[_STOP_KEY] = _stop
+        _trace = st.session_state.setdefault(_TRACE_KEY, [])
+        _tlock = st.session_state[_TRACE_LOCK]
+        _dir = _out_dir()
+        _tpath = _trace_file()
 
-    _bar = st.progress(0.0, text="starting")
-    _live = st.empty()
-    _guard = threading.Lock()
+        _bar = st.progress(0.0, text="starting")
+        _live = st.empty()
+        _state = {"last_paint": 0.0}
+        _paint_lock = threading.Lock()
 
-    def _progress(done, total, email, status):
-        with _guard:
+        def _trace_cb(level, msg, who, line):
+            with _tlock:
+                _trace.append(line)
+                if len(_trace) > _TRACE_MAX:
+                    del _trace[:len(_trace) - _TRACE_MAX]
+            if not _trace_on:
+                return
+            now = time.time()
+            with _paint_lock:
+                if now - _state["last_paint"] < 0.45:
+                    return
+                _state["last_paint"] = now
+            try:
+                _render_trace()
+            except Exception:
+                pass
+
+        def _progress(done, total, email, status):
             try:
                 _bar.progress(min(1.0, done / float(total)),
                               text="%d / %d - %s" % (done, total, status))
@@ -375,31 +653,34 @@ if _go:
             except Exception:
                 pass
 
-    try:
-        _rows = ms_web.run_batch(_accounts, workers=_workers, proxies=_proxies,
-                                 virtual_auth=_vault, out_dir=_dir,
-                                 progress=_progress, stop=_stop)
-    except Exception as _exc:
-        _rows = []
-        st.error("The run itself raised: %s: %s" % (type(_exc).__name__, _exc))
+        try:
+            _rows = ms_web.run_batch(
+                _accounts, workers=_workers, proxies=_good_pool, mode=_mode,
+                sticky=_sticky, out_dir=_dir, progress=_progress, stop=_stop,
+                trace=_trace_cb, trace_path=_tpath)
+        except Exception as _exc:
+            _rows = []
+            st.error("The run itself raised: %s: %s" % (type(_exc).__name__, _exc))
 
-    st.session_state[_RESULTS_KEY] = _rows
-    _bar.progress(1.0, text="finished")
-    _counts = {}
-    for _r in _rows:
-        _counts[_r.get("status")] = _counts.get(_r.get("status"), 0) + 1
-    _ledger("ms-web", "ran %d, valid %d" % (len(_rows), _counts.get("valid", 0)),
-            n=len(_rows))
-    st.success("Finished. %d account(s): %s"
-               % (len(_rows), ", ".join("%s %d" % (k, v)
-                                        for k, v in sorted(_counts.items()))))
-# @@END 010 RUN
+        st.session_state[_RESULTS_KEY] = _rows
+        _bar.progress(1.0, text="finished")
+        _counts = {}
+        for _r in _rows:
+            _counts[_r.get("status")] = _counts.get(_r.get("status"), 0) + 1
+        _ledger("ms-web", "ran %d, valid %d"
+                % (len(_rows), _counts.get("valid", 0)), n=len(_rows))
+        st.success("Finished. %d account(s): %s"
+                   % (len(_rows), ", ".join("%s %d" % (k, v)
+                                            for k, v in sorted(_counts.items()))))
+        if _trace_on:
+            _render_trace()
+# @@END 013 RUN
 
-# @@BLOCK 011 RESULTS deps=010
+# @@BLOCK 014 RESULTS deps=013
 _rows = st.session_state.get(_RESULTS_KEY) or []
 
+st.markdown("### 8. Results")
 if _rows:
-    st.markdown("### 5. Results")
     _n = {}
     for _r in _rows:
         _n[_r.get("status")] = _n.get(_r.get("status"), 0) + 1
@@ -419,13 +700,13 @@ if _rows:
 
     _v = [r for r in _rows if r.get("status") == "valid"]
     if _v:
-        st.success("%d valid session(s). Download them in section 6." % len(_v))
+        st.success("%d valid session(s). Download them in section 9." % len(_v))
     _e = [r for r in _rows if r.get("status") in ("error", "unknown")]
     if _e:
         with st.expander("\u26a0 %d account(s) did not resolve" % len(_e)):
             st.caption("An `error` is a transport, timeout, browser or proxy "
-                       "problem - not a fact about the account. Re-run those "
-                       "before believing them.")
+                       "problem - not a fact about the account. Read the trace "
+                       "for the account before re-running it.")
             for r in _e[:40]:
                 st.caption("`%s` - %s" % (r.get("email"), r.get("detail")))
 
@@ -433,21 +714,21 @@ if _rows:
                        data=json.dumps(
                            [{k: v for k, v in r.items() if k != "storage_state"}
                             for r in _rows], indent=2).encode("utf-8"),
-                       file_name="ms_web_%s.json" % datetime.now().strftime("%Y%m%d_%H%M%S"),
+                       file_name="ms_web_%s.json"
+                                 % datetime.now().strftime("%Y%m%d_%H%M%S"),
                        mime="application/json", width="stretch")
 else:
-    st.markdown("### 5. Results")
     st.caption("Nothing yet. Paste combos and press Check accounts.")
-# @@END 011 RESULTS
+# @@END 014 RESULTS
 
-# @@BLOCK 012 DOWNLOADS deps=011
+# @@BLOCK 015 DOWNLOADS deps=014
 _v = [r for r in _rows if r.get("status") == "valid"]
 
 if _v:
-    st.markdown("### 6. Session downloads")
-    st.caption("Cookie-Editor: Import -> paste the JSON -> Save -> reload the "
-               "site. The Netscape file is for curl/wget. `storage_state.json` is "
-               "for re-injecting here - it is the same session, not a new one.")
+    st.markdown("### 9. Session downloads")
+    st.caption("Cookie-Editor: Import -> paste the JSON -> Save -> reload. The "
+               "Netscape file is for curl/wget. `storage_state.json` is for "
+               "re-injecting in section 10.")
 
     for _i, _r in enumerate(_v):
         _email = _r.get("email") or "acct"
@@ -477,30 +758,17 @@ if _v:
 
             _key = ms_web.key_cookies(_r.get("cookies"))
             st.caption("Key cookies carried: %s"
-                       % (", ".join(sorted(c.get("name") or "" for c in _key)) or "none"))
-            _exp = [c for c in _r.get("cookies") or []
-                    if isinstance(c.get("expires"), (int, float)) and c["expires"] > 0]
-            if _exp:
-                _soon = min(_exp, key=lambda c: c["expires"])
-                st.caption("Earliest expiry: `%s` at %s"
-                           % (_soon.get("name"),
-                              datetime.fromtimestamp(_soon["expires"])
-                              .strftime("%Y-%m-%d %H:%M")))
-
-            with st.expander("Preview (names and values are sensitive)"):
+                       % (", ".join(sorted(c.get("name") or "" for c in _key))
+                          or "none"))
+            with st.expander("Preview (values are sensitive)"):
                 st.json(ms_web.to_cookie_editor(_key or _r.get("cookies")[:20]))
+# @@END 015 DOWNLOADS
 
-    _dir = st.session_state.get(_LAST_DIR_KEY)
-    if _dir and os.path.isdir(_dir):
-        st.caption("Also on disk under your prefix: `%s/`" % _dir)
-# @@END 012 DOWNLOADS
-
-# @@BLOCK 013 SESSION_REUSE deps=012
+# @@BLOCK 016 SESSION_REUSE deps=015
 st.markdown("---")
-st.markdown("### 7. Prove a saved session still works")
+st.markdown("### 10. Prove a saved session still works")
 st.caption("Re-injects one `storage_state.json` into a fresh context and opens the "
-           "mailbox. This is the honest test of an export - it spends no proxy "
-           "credit of its own.")
+           "mailbox. This is the honest test of an export.")
 
 _uploads = st.file_uploader("storage_state.json", type=["json"],
                             key="_mw_state_upload", accept_multiple_files=False)
@@ -511,37 +779,47 @@ if _uploads is not None and st.button("Test this session", width="stretch"):
         _loaded = {}
         st.error("That file is not JSON: %s" % _exc)
     if _loaded:
+        _tlog = st.empty()
+        _buf = []
+
+        def _tt(level, msg):
+            _buf.append("%s  [%s]  %s" % (datetime.now().strftime("%H:%M:%S"),
+                                          level, msg))
+            try:
+                _tlog.code("\n".join(_buf[-40:]), language="text")
+            except Exception:
+                pass
+
         with st.spinner("opening the mailbox"):
-            _ok, _why = ms_web.test_session(_loaded, virtual_auth=_vault)
+            _ok, _why = ms_web.test_session(_loaded, mode=_mode, trace=_tt)
         if _ok:
             st.success("Session is alive - %s." % _why)
         else:
             st.error("Session did not work - %s." % _why)
-            st.caption("Cookies expire. Re-check the account on this page to mint "
-                       "a fresh set rather than re-importing the old one.")
+            st.caption("Cookies expire. Re-check the account to mint a fresh set "
+                       "rather than re-importing the old one.")
         _ledger("ms-web test", _why)
-# @@END 013 SESSION_REUSE
+# @@END 016 SESSION_REUSE
 
-# @@BLOCK 014 NOTES deps=013
+# @@BLOCK 017 NOTES deps=016
 st.markdown("---")
 with st.expander("\u2139 What each verdict means"):
     st.markdown(
         "| verdict | meaning |\n| --- | --- |\n"
-        "| **valid** | password accepted **and** the mailbox opened without a "
-        "login form. Cookies exported. |\n"
-        "| **2FA** | password accepted, a second factor is demanded. The "
-        "password is proven; MFA cannot be answered headlessly. |\n"
-        "| **invalid** | Microsoft rejected the password, or no such account. |\n"
-        "| **locked** | locked, suspended, blocked, or an unusual-activity "
-        "interstitial. |\n"
+        "| **valid** | password accepted **and** the mailbox opened with no login "
+        "form. Cookies exported. |\n"
+        "| **2FA** | password accepted, a second factor is demanded and the "
+        "mailbox did not open. The password is proven. |\n"
+        "| **invalid** | password rejected, or no such account. |\n"
+        "| **locked** | locked, suspended, blocked, or unusual-activity. |\n"
         "| **error** | transport, timeout, browser or proxy. Not an account "
-        "fact - re-run it. |\n\n"
+        "fact - read the trace, then re-run. |\n\n"
         "A 2FA result is not a failure. It is the correct answer for an account "
-        "that has a second factor, and the password behind it is confirmed."
+        "with a second factor, and the password behind it is confirmed."
     )
-# @@END 014 NOTES
+# @@END 017 NOTES
 
-# @@BLOCK 015 FOOTER deps=014
+# @@BLOCK 018 FOOTER deps=017
 st.markdown("---")
 _f1, _f2, _f3 = st.columns(3)
 with _f1:
@@ -564,5 +842,5 @@ with _f3:
 
 st.caption("Headless Chromium via Playwright. Nothing is written for an account "
            "that does not come back valid, and nothing leaves your own prefix.")
-# @@END 015 FOOTER
+# @@END 018 FOOTER
 # @@EOF
