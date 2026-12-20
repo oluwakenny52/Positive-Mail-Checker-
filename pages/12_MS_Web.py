@@ -227,7 +227,10 @@ if not (hasattr(ms_web, "run_batch") and hasattr(ms_web, "BLOCK_PASSKEY_JS")
         and hasattr(ms_web, "DEFAULT_CAPTURES") and hasattr(ms_web, "_THROTTLE")
         and hasattr(ms_web, "filter_pool") and hasattr(ms_web, "order_pool")
         and hasattr(ms_web, "score_rows") and hasattr(ms_web, "STEALTH_JS")
-        and hasattr(ms_web, "accounts_per_proxy")):
+        and hasattr(ms_web, "accounts_per_proxy")
+        and hasattr(ms_web, "geo_resolve") and hasattr(ms_web, "apply_geo")
+        and hasattr(ms_web, "load_geo") and hasattr(ms_web, "save_geo")
+        and hasattr(ms_web, "_tagged_country") and hasattr(ms_web, "_strip_tag")):
     ms_web = importlib.reload(ms_web)
 
 _OWNER_KEY = "_mw_owner"
@@ -239,6 +242,7 @@ _PROBE_KEY = "_mw_probe"
 _HEALTH_KEY = "_mw_health"
 _INSPECT_KEY = "_mw_inspect"
 _PENDING_KEY = "_mw_clear_pending"
+_GEO_LOADED_KEY = "_mw_geo_loaded"
 _TRACE_MAX = 3000
 
 # ---- durable store ------------------------------------------------------
@@ -247,9 +251,9 @@ _TRACE_MAX = 3000
 # every value. Each setting is mirrored into a `_sv_` shadow that no widget owns.
 _STATE_NAME = "ms_web_state.json"
 _SV = (
-    "paste", "src", "proxies", "sticky", "pool_set", "country", "min_score",
-    "own_conn", "gate", "min_alive", "min_frac", "force", "workers", "mode",
-    "human", "warm", "show_trace", "levels", "follow", "ws", "ws_notes",
+    "paste", "src", "proxies", "geo", "sticky", "pool_set", "country",
+    "min_score", "own_conn", "gate", "min_alive", "min_frac", "force", "workers",
+    "mode", "human", "warm", "show_trace", "levels", "follow", "ws", "ws_notes",
     "debug", "dbg_capture", "dbg_shots", "dbg_shots_max", "dbg_only",
     "dbg_combo", "dbg_click", "confirm_clear",
 )
@@ -267,6 +271,13 @@ def _state_path():
         return auth.user_file(_STATE_NAME)
     except Exception:
         return ""
+
+
+def _geo_path():
+    try:
+        return auth.user_file("proxy_geo.json")
+    except Exception:
+        return "proxy_geo.json"
 
 
 def _sv(key, default=None):
@@ -323,7 +334,7 @@ def _load_state():
 
 _SV_CLEAR = {
     "combos": ("paste",),
-    "proxies": ("proxies", "ws", "ws_notes", "src", "pool_set", "country",
+    "proxies": ("proxies", "geo", "ws", "ws_notes", "src", "pool_set", "country",
                 "min_score", "own_conn", "sticky"),
     "settings": ("gate", "min_alive", "min_frac", "force", "workers", "mode",
                  "human", "warm", "show_trace", "levels", "follow"),
@@ -352,6 +363,10 @@ def _clear(which):
             st.session_state.pop(_TRACE_KEY, None)
         if which == "inspector":
             st.session_state.pop(_INSPECT_KEY, None)
+    if which in ("all", "proxies"):
+        # The detected-country cache goes with the pool it describes.
+        st.session_state[_GEO_LOADED_KEY] = False
+        ms_web.save_geo(_geo_path(), {})
     st.session_state.pop(_PENDING_KEY, None)
     _save_state()
 
@@ -362,6 +377,7 @@ if st.session_state.get(_OWNER_KEY) != _owner:
     for _k in (_RESULTS_KEY, _STOP_KEY, _TRACE_KEY, _PROBE_KEY, _HEALTH_KEY,
                _INSPECT_KEY):
         st.session_state.pop(_k, None)
+    st.session_state[_GEO_LOADED_KEY] = False
     _load_state()
 
 if not isinstance(st.session_state.get(_TRACE_KEY), list):
@@ -577,6 +593,53 @@ with st.sidebar:
     else:
         _pool_lines = []
 
+    st.markdown("###### Country")
+    if not st.session_state.get(_GEO_LOADED_KEY):
+        st.session_state[_GEO_LOADED_KEY] = True
+        if not _sv("geo"):
+            _sv_set("geo", ms_web.load_geo(_geo_path()))
+    _geo_map = _sv("geo") or {}
+    _tagged_now = len([l for l in _pool_lines if ms_web._tagged_country(l)])
+    _known_now = len([l for l in _pool_lines if not ms_web._tagged_country(l)
+                      and (_geo_map.get(ms_web._strip_tag(l)) or "")])
+    st.caption("**%d** of **%d** line(s) have a country (%d already tagged)."
+               % (_tagged_now + _known_now, len(_pool_lines), _tagged_now))
+
+    _gb1, _gb2 = st.columns(2)
+    with _gb1:
+        _geo_go = st.button("Detect countries", width="stretch",
+                            disabled=not _pool_lines,
+                            help="Looks each node's exit IP up on ip-api and tags "
+                                 "the line '|us', '|ng' and so on. Cached, so it "
+                                 "is a one-off per pool.")
+    with _gb2:
+        _geo_forget = st.button("Forget countries", width="stretch",
+                                disabled=not _geo_map and not _tagged_now)
+
+    if _geo_go:
+        with st.spinner("looking up %d line(s)" % len(_pool_lines)):
+            _geo_found, _geo_notes = ms_web.geo_resolve(_pool_lines, _geo_map)
+        _geo_map = dict(_geo_map)
+        _geo_map.update(_geo_found)
+        _sv_set("geo", _geo_map)
+        ms_web.save_geo(_geo_path(), _geo_map)
+        _ledger("ms-web geo", "%d line(s) tagged" % len(_geo_found),
+                n=len(_geo_found))
+        if _geo_found:
+            st.success("%d line(s) tagged by country." % len(_geo_found))
+        else:
+            st.warning("No country came back. The pool is untagged, so a "
+                       "country filter will fall back to all of it.")
+        for _geo_note in _geo_notes[:4]:
+            st.caption(_geo_note)
+
+    if _geo_forget:
+        _sv_set("geo", {})
+        ms_web.save_geo(_geo_path(), {})
+        st.rerun()
+
+    _pool_lines = ms_web.apply_geo(_pool_lines, _geo_map)
+
     st.markdown("###### Routing")
     _POOL_SETS = ("all", "mix", "us_only", "country")
     _ps_saved = _sv("pool_set", "all")
@@ -647,6 +710,16 @@ if _own_conn:
 if _bad_pool:
     st.caption("\u26a0 %d line(s) do not parse: %s"
                % (len(_bad_pool), ", ".join(_bad_pool[:3])))
+
+_tagged_pool = len([l for l in _good_pool if ms_web._tagged_country(l)])
+_us_pool = len([l for l in _good_pool if ms_web._tagged_country(l) == "us"])
+if _tagged_pool:
+    st.caption("%d of %d line(s) carry a country tag (%d US)."
+               % (_tagged_pool, len(_good_pool), _us_pool))
+elif _pool_set in ("us_only", "country"):
+    st.warning("No line carries a country tag, so the `%s` filter would drop the "
+               "whole pool and fall back to all of it. Open the proxy panel and "
+               "press **Detect countries**." % _pool_set)
 
 _hb1, _hb2 = st.columns([0.42, 0.58])
 with _hb1:
