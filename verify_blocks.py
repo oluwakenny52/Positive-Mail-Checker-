@@ -82,6 +82,7 @@ BLOCKED_FILES = [
 #   v13.86  +pages/12_MS_Web.py         files +1, blocks +16  (its own frame is 16)
 #   v13.86  pages/12_MS_Web.py +2 blocks (TRACE, PROXY)  files 0, blocks +2
 #   v13.86  pages/12_MS_Web.py +1 block  (POOL_GATE)     files 0, blocks +1
+#   v13.86  pages/12_MS_Web.py +1 block  (INSPECTOR)     files 0, blocks +1
 # v13.86 is the version in the header above.  This comment used to carry the
 # breach page TWICE - once as v13.76 and once as v13.77, a version no file in the
 # tree has ever carried - so one event was recorded twice and half of it wrong.
@@ -89,7 +90,7 @@ BLOCKED_FILES = [
 # pages/11_Admin.py is deliberately NOT here: it is the page that edits the
 # frame, and it carries no frame of its own.
 TARGET_FILES = 18
-TARGET_BLOCKS = 357
+TARGET_BLOCKS = 358
 
 FILE_RX = re.compile(r"^#\s*@@FILE\s+(\S+)\s+blocks=(\d+)\s+version=(\S+)\s*$")
 BLOCK_RX = re.compile(r"^#\s*@@BLOCK\s+(\d{3})\s+([A-Za-z0-9_]+)(?:\s+deps=(\S+))?\s*$")
