@@ -120,20 +120,26 @@ ARE THE TRAP: `us_only` on a pool with no tags drops every line and the run
 silently goes direct. `filter_pool` therefore falls back to the whole pool and
 returns `fell_back=True` when it would otherwise empty.
 
-COUNTRY TAGGING, AND THE BUG THAT MADE TAGS USELESS
----------------------------------------------------
-Two faults sat under the "no line carries a 'us' tag" warning:
+COUNTRY AND REGION, AND THE TWO BUGS UNDER THE WARNING
+------------------------------------------------------
+Two faults sat under "no line carries a 'us' tag":
 
   * `parse_proxy` split on the LAST colon, so `host:7693|us` gave
     `port = "7693|us"`, `isdigit()` was False and the line was filed as
     "does not parse". Every tag - including the ones `webshare_pull` writes -
     made its own line unusable. `parse_proxy` strips the tag first now.
-  * nothing ever resolved a country for an untagged line. `geo_resolve` does
-    what app.py block 052 does: the exit IP of each node goes to ip-api in
-    batches of 100, the answer is cached, and `apply_geo` writes the tag.
+  * nothing ever resolved a country for an untagged line.
 
-The cache is a plain line -> code map so a re-run costs nothing, and a failure
-is a note, never an exception.
+`geo_resolve` does what app.py block 052 does: each node's exit IP goes to
+ip-api in batches of 100 and comes back as `countryCode`, `country` and
+`regionName`. The record is `{cc, country, region}`, not a bare code, because a
+code alone cannot fill a Country and a Region column. `apply_geo` writes the
+`|cc` tag from it, `health_rows` joins the names onto the probe table, and
+`country_census` counts them.
+
+A cached pool must not read as a failure: `geo_resolve` returns the number of
+lines it still had to look up, so "every line already has a country" says so
+instead of reporting that nothing came back.
 
 `own_connection` appends the operator's own IP as a marked last resort. Direct
 entries are prefixed `direct:` internally and never dialled through a proxy.
@@ -177,6 +183,15 @@ PROXY HEALTH GATE
 A parallel TCP screen, then a real HTTPS request through an evenly spaced SAMPLE
 of the survivors. TCP alone is a lie - a socket that opens can still refuse
 CONNECT. The caller decides whether to block on the result.
+
+THE HEALTH TABLE
+----------------
+`pool_summary` counts lines, unique IPs, sub-users and keys, so a pool of 140
+lines over 10 addresses is not mistaken for 140 addresses. `health_rows` is the
+table: proxy, ok, latency, country, region, score, note. `dead_endpoints`
+groups the hosts that never answered, because a host dead under every key is
+the host's fault and deleting a key would only lose good nodes. `country_census`
+counts lines and survivors per country.
 
 TRACE
 -----
@@ -332,13 +347,14 @@ ACCOUNTS_PER_PROXY_WARN = 3
 POOL_SETS = ("all", "mix", "us_only", "country")
 DIRECT_PREFIX = "direct:"
 
-# Country resolution. ip-api batch takes 100 queries per POST at 15 POSTs/min.
-GEO_API = "http://ip-api.com/json/%s?fields=status,countryCode,message"
-GEO_BATCH_API = "http://ip-api.com/batch?fields=status,countryCode,query"
+# Country and region. ip-api batch takes 100 queries per POST at 15 POSTs/min.
+GEO_FIELDS = "status,countryCode,country,regionName,message"
+GEO_API = "http://ip-api.com/json/%s?fields=" + GEO_FIELDS
+GEO_BATCH_API = "http://ip-api.com/batch?fields=status,countryCode,country,regionName,query"
 GEO_TIMEOUT = 6.0
 GEO_BATCH = 100
 GEO_GAP = 1.6
-GEO_SCHEMA = 1
+GEO_SCHEMA = 2
 
 # A trailing country tag: '|us', '[us]', '#us'. End anchored on purpose.
 _TAG_END = re.compile(r"\s*[|\[#]\s*([A-Za-z]{2})\s*\]?\s*$")
@@ -499,7 +515,7 @@ def clean_proxies(lines):
     return good, bad
 
 
-# ------------------------------------------------------------------ geo tags
+# ------------------------------------------------------- geo, region, census
 def _geo_host(line):
     """The host of a proxy line, credentials and tag removed."""
     raw = _strip_tag(line)
@@ -525,12 +541,41 @@ def _geo_ip(host):
         return ""
 
 
-def geo_resolve(lines, cache=None, trace=None):
-    """Country code per proxy line, via ip-api batch. ({stripped line: cc}, notes).
+def _identities(line):
+    """(key, sub-user) from a line's credentials. ('', '') when there are none."""
+    raw = _strip_tag(line)
+    if "@" not in raw:
+        return "", ""
+    cred = raw.rsplit("@", 1)[0]
+    if ":" in cred:
+        key, sub = cred.split(":", 1)
+        return key.strip(), sub.strip()
+    return cred.strip(), ""
 
-    Only untagged, undirect, uncached lines are looked up. A failure is a note,
-    never an exception - an unresolved pool simply keeps no tag and the filter
-    falls back the way it always did.
+
+def _geo_cc(record):
+    """The 2-letter code out of a record, whatever shape it is in."""
+    if isinstance(record, dict):
+        return str(record.get("cc") or "").lower()
+    return str(record or "").lower()
+
+
+def _geo_rec(record):
+    """A normalised {cc, country, region} out of a cache value."""
+    if isinstance(record, dict):
+        return {"cc": str(record.get("cc") or "").lower(),
+                "country": str(record.get("country") or ""),
+                "region": str(record.get("region") or "")}
+    cc = str(record or "").lower()
+    return {"cc": cc, "country": "", "region": ""}
+
+
+def geo_resolve(lines, cache=None, trace=None):
+    """Country and region per line, via ip-api batch.
+
+    Returns ({stripped line: {cc, country, region}}, notes, pending) where
+    `pending` is how many lines still needed a lookup - a fully cached pool must
+    not read as a failure. A lookup error is a note, never an exception.
     """
     def t(level, msg):
         if callable(trace):
@@ -540,10 +585,11 @@ def geo_resolve(lines, cache=None, trace=None):
                 pass
 
     if requests is None:
-        return {}, ["requests is not installed - no country lookup"]
-    cache = dict(cache or {})
+        return {}, ["requests is not installed - no country lookup"], 0
+    cache = cache or {}
     notes = []
     by_ip = {}
+    pending = 0
     for line in lines or []:
         raw = str(line or "").strip()
         if not raw or is_direct(raw) or raw.startswith("#"):
@@ -551,18 +597,24 @@ def geo_resolve(lines, cache=None, trace=None):
         if _tagged_country(raw):
             continue
         key = _strip_tag(raw)
-        if not key or cache.get(key):
+        if not key:
+            continue
+        known = cache.get(key)
+        if known and (_geo_cc(known) or (isinstance(known, dict)
+                                         and known.get("country"))):
             continue
         host = _geo_host(key)
         ip = _geo_ip(host)
         if not ip:
             notes.append("%s: host does not resolve" % (host or key))
             continue
+        pending += 1
         by_ip.setdefault(ip, []).append(key)
     ips = list(by_ip.keys())
     if not ips:
-        return {}, notes
-    t("STEP", "geo: %d unique IP(s) to look up" % len(ips))
+        return {}, notes, pending
+    t("STEP", "geo: %d line(s) over %d unique IP(s) to look up"
+      % (pending, len(ips)))
     found = {}
     for start in range(0, len(ips), GEO_BATCH):
         batch = ips[start:start + GEO_BATCH]
@@ -586,16 +638,19 @@ def geo_resolve(lines, cache=None, trace=None):
                 if str(item.get("status") or "").lower() != "success":
                     continue
                 cc = str(item.get("countryCode") or "").lower()
-                keys = by_ip.get(item.get("query") or "")
-                if cc and keys:
-                    for key in keys:
-                        found[key] = cc
+                if not cc:
+                    continue
+                rec = {"cc": cc,
+                       "country": str(item.get("country") or ""),
+                       "region": str(item.get("regionName") or "")}
+                for key in by_ip.get(item.get("query") or "") or []:
+                    found[key] = rec
         if start + GEO_BATCH < len(ips):
             time.sleep(GEO_GAP)
-    t("STEP", "geo: %d of %d line(s) tagged" % (len(found), len(ips)))
-    if not found:
+    t("STEP", "geo: %d of %d line(s) resolved" % (len(found), pending))
+    if not found and pending:
         notes.append("no country came back from ip-api")
-    return found, notes
+    return found, notes, pending
 
 
 def apply_geo(lines, mapping=None):
@@ -608,7 +663,7 @@ def apply_geo(lines, mapping=None):
             out.append(raw)
             continue
         key = _strip_tag(raw)
-        cc = str(mapping.get(key) or "").lower()
+        cc = _geo_cc(mapping.get(key))
         if cc and len(cc) == 2 and not _tagged_country(raw):
             out.append(key + "|" + cc)
         else:
@@ -617,7 +672,7 @@ def apply_geo(lines, mapping=None):
 
 
 def load_geo(path):
-    """A saved line -> country map, or {}."""
+    """A saved line -> record map, or {}. Migrates the old string-only shape."""
     if not path:
         return {}
     try:
@@ -631,11 +686,13 @@ def load_geo(path):
     if not isinstance(rows, dict):
         return {}
     out = {}
-    for key, cc in rows.items():
+    for key, val in rows.items():
         key = _strip_tag(key)
-        cc = str(cc or "").lower()
-        if key and len(cc) == 2:
-            out[key] = cc
+        if not key:
+            continue
+        rec = _geo_rec(val)
+        if len(rec["cc"]) == 2:
+            out[key] = rec
     return out
 
 
@@ -658,10 +715,87 @@ def save_geo(path, mapping):
 
 
 def geo_summary(lines):
-    """(tagged, known, total) for a pool."""
+    """(tagged, total) for a pool."""
     lines = list(lines or [])
-    tagged = len([l for l in lines if _tagged_country(l)])
-    return tagged, len(lines)
+    return len([l for l in lines if _tagged_country(l)]), len(lines)
+
+
+def country_census(rows):
+    """Per-country line and survivor counts from health rows."""
+    seen = {}
+    for row in rows or []:
+        if not isinstance(row, dict):
+            continue
+        name = str(row.get("country") or "").strip() or "(unknown)"
+        rec = seen.setdefault(name, {"country": name, "lines": 0, "alive": 0})
+        rec["lines"] += 1
+        if row.get("ok"):
+            rec["alive"] += 1
+    return sorted(seen.values(), key=lambda r: (-r["lines"], r["country"]))
+
+
+def health_rows(health, geo=None):
+    """The health table: proxy, ok, latency, country, region, score, note."""
+    geo = geo or {}
+    out = []
+    for r in (health or {}).get("rows") or []:
+        try:
+            line = r[0]
+        except Exception:
+            continue
+        rec = _geo_rec(geo.get(_strip_tag(line)))
+        try:
+            ms = float(r[3] if len(r) > 3 else 0.0)
+        except Exception:
+            ms = 0.0
+        out.append({
+            "proxy": line,
+            "ok": bool(r[1]),
+            "latency": int(round(ms)),
+            "country": rec["country"],
+            "region": rec["region"],
+            "score": int(r[4] if len(r) > 4 else 0),
+            "note": str(r[2] if len(r) > 2 else ""),
+        })
+    return out
+
+
+def dead_endpoints(health, limit=25):
+    """Hosts that never answered, worst first. A dead host is the host's fault."""
+    seen = {}
+    for r in (health or {}).get("rows") or []:
+        try:
+            if r[1]:
+                continue
+            line = r[0]
+        except Exception:
+            continue
+        host = _geo_host(line) or line
+        rec = seen.setdefault(host, {"endpoint": host, "lines": 0,
+                                     "note": str(r[2] if len(r) > 2 else "")})
+        rec["lines"] += 1
+    return sorted(seen.values(), key=lambda d: -d["lines"])[:max(1, int(limit or 25))]
+
+
+def pool_summary(lines, health=None):
+    """Line, address, sub-user and key counts. 140 lines over 10 IPs is 10 IPs."""
+    lines = [l for l in (lines or []) if not is_direct(l)]
+    ips, keys, subs = set(), set(), set()
+    for line in lines:
+        host = _geo_host(line)
+        if host:
+            ips.add(host)
+        key, sub = _identities(line)
+        if key:
+            keys.add(key)
+        if sub:
+            subs.add(sub)
+    return {"lines": len(lines), "ips": len(ips), "keys": len(keys),
+            "sub_users": len(subs),
+            "alive": int((health or {}).get("alive") or 0),
+            "dead": int((health or {}).get("dead") or 0),
+            "best": int((health or {}).get("best_score") or 0),
+            "avg": int((health or {}).get("avg_score") or 0)}
 
 
 def probe_proxies(lines, timeout=GATE_PROBE_TIMEOUT, threads=GATE_PROBE_THREADS):
