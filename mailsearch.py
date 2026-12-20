@@ -11,7 +11,7 @@ WHAT IT DOES, and in this order, because it is the cheapest order:
   1. SELECT the folder READ-ONLY, so no \Seen flag is touched anywhere.
   2. SEARCH ALL and take the newest `scan_limit` ids. The window is bounded on
      purpose: a 40,000-message folder cannot be swept per keystroke.
-  3. FETCH HEADERS ONLY in chunks and match the keywords against Subject + From.
+  3. FETCH HEADERS ONLY in chunks and match the selected header fields.
   4. For each header match, fetch the body and keep the hit.
   5. Then a BODY pass over the newest `body_scan` ids that did not already hit,
      so a keyword that only appears in a body is still found - bounded, and
@@ -99,8 +99,8 @@ def list_folders(mail):
 
 
 def _heads_from_bytes(payload):
-    """Header block -> {subject, from, to, date}. Empty strings on any failure."""
-    heads = {"subject": "", "from": "", "to": "", "date": ""}
+    """Header block -> selected fields plus all decoded headers."""
+    heads = {"subject": "", "from": "", "to": "", "date": "", "headers": ""}
     try:
         msg = _mfb(payload)
         for key in ("Subject", "From", "To", "Date"):
@@ -111,16 +111,26 @@ def _heads_from_bytes(payload):
                 except Exception:
                     pass
             heads[key.lower()] = value.replace("\r", " ").replace("\n", " ").strip()
+        all_headers = []
+        for key, value in msg.items():
+            try:
+                value = str(_mh(_dh(value)))
+            except Exception:
+                value = str(value or "")
+            all_headers.append("%s: %s" % (key, value.replace("\r", " ").replace("\n", " ").strip()))
+        heads["headers"] = " ".join(all_headers)
     except Exception:
         pass
     return heads
 
 
-def _headers_of(mail, mid):
-    """One message -> {subject, from, to, date}. Empty strings on any failure."""
-    heads = {"subject": "", "from": "", "to": "", "date": ""}
+def _headers_of(mail, mid, include_all=False):
+    """One message -> parsed headers. Empty strings on any failure."""
+    heads = {"subject": "", "from": "", "to": "", "date": "", "headers": ""}
     try:
-        typ, data = mail.fetch(mid, "(BODY.PEEK[HEADER.FIELDS (SUBJECT FROM TO DATE)])")
+        fetch_query = ("(BODY.PEEK[HEADER])" if include_all else
+                       "(BODY.PEEK[HEADER.FIELDS (SUBJECT FROM TO DATE)])")
+        typ, data = mail.fetch(mid, fetch_query)
         if typ != "OK":
             return heads
         for rp in (data or []):
@@ -131,7 +141,7 @@ def _headers_of(mail, mid):
     return heads
 
 
-def _fetch_headers(mail, ids):
+def _fetch_headers(mail, ids, include_all=False):
     """Chunked header fetch -> {str(mid): heads}. One FETCH per _FETCH_CHUNK ids.
 
     THE CHUNKING WAS A LIE. _FETCH_CHUNK was declared and the loop then fetched
@@ -147,9 +157,9 @@ def _fetch_headers(mail, ids):
         part = ids[i:i + _FETCH_CHUNK]
         got = {}
         try:
-            typ, data = mail.fetch(
-                ",".join(_s(x) for x in part),
-                "(BODY.PEEK[HEADER.FIELDS (SUBJECT FROM TO DATE)])")
+            fetch_query = ("(BODY.PEEK[HEADER])" if include_all else
+                           "(BODY.PEEK[HEADER.FIELDS (SUBJECT FROM TO DATE)])")
+            typ, data = mail.fetch(",".join(_s(x) for x in part), fetch_query)
             if typ == "OK":
                 for rp in (data or []):
                     if not isinstance(rp, tuple) or not rp[1]:
@@ -160,7 +170,7 @@ def _fetch_headers(mail, ids):
         except Exception:
             got = {}
         for mid in part:
-            out[_s(mid)] = got.get(_s(mid)) or _headers_of(mail, mid)
+            out[_s(mid)] = got.get(_s(mid)) or _headers_of(mail, mid, include_all)
     return out
 
 
@@ -253,12 +263,15 @@ def _make_hit(mail, mid, folder, heads, keywords, where, raw=None, counts=None):
             "where": where, "body": _readable(raw)}
 
 
-FIELD_LABELS = ("Subject", "From", "To", "Body")
+FIELD_LABELS = ("Subject", "From", "To", "Headers", "Body")
+FIELDS_SUPPORTED = ("subject", "from", "to", "headers", "body")
 FIELDS_DEFAULT = ("subject", "from", "to", "body")
 
 
 def _blob(heads, fields):
     """The header text a hit is matched against, from the chosen fields only."""
+    if "headers" in fields:
+        return (heads.get("headers") or "").lower()
     out = []
     if "subject" in fields:
         out.append(heads.get("subject") or "")
@@ -274,9 +287,9 @@ def search(mail, folder, words, scan_limit=MAX_SCAN, body_scan=MAX_BODY_SCAN,
            on_trace=None, on_hit=None):
     """(hits, note). Never raises.
 
-    `fields` is any of subject / from / to / body - the header blob is built
-    from the chosen header fields and the body pass only runs when "body" is
-    chosen. `folders` is a list; each is selected READ-ONLY in turn and the
+    `fields` is any of subject / from / to / headers / body - the header blob is
+    built from the chosen header fields and the body pass only runs when "body"
+    is chosen. `folders` is a list; each is selected READ-ONLY in turn and the
     single `folder` is used when it is empty.
 
     `on_trace(level, step, detail)` is called on EVERY path, including the
@@ -313,7 +326,7 @@ def search(mail, folder, words, scan_limit=MAX_SCAN, body_scan=MAX_BODY_SCAN,
         return hits, "no keyword given"
 
     _fields = [str(f).lower() for f in (fields or FIELDS_DEFAULT)]
-    _fields = [f for f in _fields if f in FIELDS_DEFAULT] or list(FIELDS_DEFAULT)
+    _fields = [f for f in _fields if f in FIELDS_SUPPORTED] or list(FIELDS_DEFAULT)
     _want_body = "body" in _fields
     _folders = [str(f).strip() for f in (folders or []) if str(f).strip()]
     if not _folders and folder:
@@ -355,7 +368,7 @@ def search(mail, folder, words, scan_limit=MAX_SCAN, body_scan=MAX_BODY_SCAN,
 
             for i in range(0, len(window), _FETCH_CHUNK):
                 part = window[i:i + _FETCH_CHUNK]
-                got = _fetch_headers(mail, part)
+                got = _fetch_headers(mail, part, include_all="headers" in _fields)
                 for mid in part:
                     heads = got.get(_s(mid)) or {"subject": "", "from": "",
                                                  "to": "", "date": ""}

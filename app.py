@@ -4676,7 +4676,7 @@ _SETTING_KINDS = {
     "bb_kw_run_on": ("bool", 0, 0, None),
     "bb_kw_run_words": ("text", 0, 0, None),
     "bb_kw_run_folder": ("text", 0, 0, None),
-    "bb_kw_run_fields": ("subset", 0, 0, ("Subject", "From", "To", "Body")),
+    "bb_kw_run_fields": ("subset", 0, 0, ("Subject", "From", "To", "Headers", "Body")),
     "bb_kw_run_scope": ("text", 0, 0, None),
     "bb_kw_run_limit": ("int", 0, 5000, None),
     "bb_kw_panel_show": ("bool", 0, 0, None),
@@ -15619,7 +15619,8 @@ KW_SCOPE_INBOX = KW_SCOPES[0]
 KW_SCOPE_ALL = KW_SCOPES[1]
 KW_DEPTHS = ("Newest N messages", "Whole folder")
 KW_DEPTH_NEWEST = KW_DEPTHS[0]
-KW_FIELD_LABELS = ("Subject", "From", "To", "Body")
+KW_FIELD_LABELS = ("Subject", "From", "To", "Headers", "Body")
+KW_FIELD_DEFAULTS = ("Subject", "From", "To", "Body")
 KW_FOLDER_INBOX = "INBOX"
 KW_FOLDER_CAP = 24
 KW_FOLDER_SHORT_WINDOW = 40
@@ -16350,7 +16351,7 @@ except Exception:
 
 for _k, _v in (("bb_kw_run_on", False), ("bb_kw_run_words", ""),
                ("bb_kw_run_folder", KW_SCOPE_INBOX),
-               ("bb_kw_run_fields", list(KW_FIELD_LABELS)),
+               ("bb_kw_run_fields", list(KW_FIELD_DEFAULTS)),
                ("bb_kw_run_scope", KW_DEPTH_NEWEST),
                ("bb_kw_run_limit", 100)):
     if _k not in str_lit.session_state:
@@ -16391,7 +16392,7 @@ _kw_fields_now = str_lit.session_state.get("bb_kw_run_fields")
 if isinstance(_kw_fields_now, str):
     _kw_fields_now = [f for f in KW_FIELD_LABELS if f in _kw_fields_now]
 _kw_fields_saved = [f for f in (_kw_fields_now or []) if f in KW_FIELD_LABELS]
-str_lit.session_state["bb_kw_run_fields"] = _kw_fields_saved or list(KW_FIELD_LABELS)
+str_lit.session_state["bb_kw_run_fields"] = _kw_fields_saved or list(KW_FIELD_DEFAULTS)
 
 _kw_valid_on = str_lit.checkbox(
     "🔁 Also scan already-valid mail, without re-checking it",
@@ -16434,8 +16435,9 @@ if _kw_run_on or _kw_valid_on:
         _kw_fields = str_lit.multiselect(
             "Search in", list(KW_FIELD_LABELS), key="bb_kw_run_fields",
             on_change=_kw_settings_save,
-            help="Which parts of a message count as a match. Dropping Body makes the "
-                 "pass much cheaper - the body pass is the slow half and is capped at "
+            help="Which parts of a message count as a match. Headers includes every "
+            "message header. Dropping Body makes the pass much cheaper - the body "
+            "pass is the slow half and is capped at "
                  f"{KW_BODY_SCAN_CAP} messages whatever the window is.")
     with _kwr4:
         str_lit.selectbox("Depth", list(KW_DEPTHS), key="bb_kw_run_scope",
@@ -16992,7 +16994,7 @@ def _kw_scan_pure(combo, cfg, out):
         out["state"] = KW_STATE_UNSCANNED
         return
     mode = cfg.get("mode") or KW_SCOPE_INBOX
-    fields = cfg.get("fields") or list(KW_FIELD_LABELS)
+    fields = cfg.get("fields") or list(KW_FIELD_DEFAULTS)
     scan = int(cfg.get("scan") or 100)
     body_scan = int(cfg.get("body_scan") or 25)
     ins = bool(cfg.get("ins", True))
@@ -17311,7 +17313,7 @@ def _kw_scan_worker(combo, cfg, entry, scope, task_cfg):
 def _kw_scan_cfg():
     """The job config for one scan, built ON THE SCRIPT THREAD."""
     scan = _kw_scan_window()
-    _fields_raw = str_lit.session_state.get("bb_kw_run_fields") or list(KW_FIELD_LABELS)
+    _fields_raw = str_lit.session_state.get("bb_kw_run_fields") or list(KW_FIELD_DEFAULTS)
     _fields = []
     for _f in (_fields_raw if isinstance(_fields_raw, (list, tuple)) else [ _fields_raw ]):
         _s = str(_f).strip()
@@ -17319,7 +17321,7 @@ def _kw_scan_cfg():
             continue
         if _s in KW_FIELD_LABELS:
             _fields.append(_s.lower())
-        elif _s.lower() in ("subject", "from", "to", "body"):
+        elif _s.lower() in ("subject", "from", "to", "headers", "body"):
             _fields.append(_s.lower())
             
     # REMOVED: The hardcoded force-append of "body"
