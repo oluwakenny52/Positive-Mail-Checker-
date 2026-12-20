@@ -193,6 +193,10 @@ groups the hosts that never answered, because a host dead under every key is
 the host's fault and deleting a key would only lose good nodes. `country_census`
 counts lines and survivors per country.
 
+`ok` is written as the TEXT "ok" / "fail", not a bool. Streamlit draws a bool
+column as a bare square that reads as unchecked on a phone, so a pool of
+perfectly live nodes looked dead next to notes saying "tcp ok".
+
 TRACE
 -----
 `login()` takes a `trace(level, msg)` callback at every step. The caller decides
@@ -729,13 +733,17 @@ def country_census(rows):
         name = str(row.get("country") or "").strip() or "(unknown)"
         rec = seen.setdefault(name, {"country": name, "lines": 0, "alive": 0})
         rec["lines"] += 1
-        if row.get("ok"):
+        if str(row.get("ok") or "") == "ok":
             rec["alive"] += 1
     return sorted(seen.values(), key=lambda r: (-r["lines"], r["country"]))
 
 
 def health_rows(health, geo=None):
-    """The health table: proxy, ok, latency, country, region, score, note."""
+    """The health table: proxy, ok, latency, country, region, score, note.
+
+    `ok` is TEXT, not a bool - a bool column draws as a bare square that reads
+    as unchecked on a phone even when every node answered.
+    """
     geo = geo or {}
     out = []
     for r in (health or {}).get("rows") or []:
@@ -750,7 +758,7 @@ def health_rows(health, geo=None):
             ms = 0.0
         out.append({
             "proxy": line,
-            "ok": bool(r[1]),
+            "ok": "ok" if r[1] else "fail",
             "latency": int(round(ms)),
             "country": rec["country"],
             "region": rec["region"],
