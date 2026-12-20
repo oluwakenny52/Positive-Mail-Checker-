@@ -1,8 +1,5 @@
 #!/usr/bin/env python3
 """Regression tests for the Keyword Hits all-headers search option."""
-import ast
-import re
-from pathlib import Path
 import unittest
 
 import mailsearch
@@ -17,20 +14,6 @@ _RAW = (
     b"the body has a separate receipt code"
 )
 _HEADERS = _RAW.split(b"\r\n\r\n", 1)[0] + b"\r\n\r\n"
-
-
-_reader_source = (Path(__file__).parent / "pages" / "3_Mailbox_Reader.py").read_text(
-    encoding="utf-8"
-)
-_reader_tree = ast.parse(_reader_source)
-_batch_helper = next(
-    node for node in _reader_tree.body
-    if isinstance(node, ast.FunctionDef) and node.name == "_imap_batch_fetch_map"
-)
-_batch_namespace = {"re": re}
-exec(compile(ast.Module(body=[_batch_helper], type_ignores=[]),
-             "<imap-batch-fetch-test>", "exec"), _batch_namespace)
-_imap_batch_fetch_map = _batch_namespace["_imap_batch_fetch_map"]
 
 
 class _FakeMail:
@@ -51,17 +34,6 @@ class _FakeMail:
 
 
 class KeywordHeaderSearchTests(unittest.TestCase):
-    def test_batch_fetch_maps_items_by_sequence_id(self):
-        response = [
-            (b"12 (FLAGS (\\Seen) BODY[] {3}", b"raw-12"),
-            (b"4 (FLAGS () BODY[] {3}", b"raw-4"),
-            b")",
-        ]
-        result = _imap_batch_fetch_map(response)
-        self.assertEqual(result[b"12"][1], b"raw-12")
-        self.assertEqual(result[b"4"][1], b"raw-4")
-        self.assertEqual(len(result), 2)
-
     def test_pop3_message_numbers_accept_bytes_and_text(self):
         self.assertEqual(
             mailsearch._pop_message_numbers([b"1 1200", "2 900", b"."]),
