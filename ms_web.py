@@ -58,6 +58,14 @@ pass/block. A pool with nothing alive, or alive below a floor, blocks the run -
 because a run through a dead pool reports `error` for every account and proves
 nothing about a single password. No proxies at all is a pass: that is direct.
 
+WEBSHARE
+--------
+A WEBSHARE key is an API TOKEN, not a user:pass pair. `webshare_pull()` mirrors
+app.py block 077 fetch_ws(): the proxy list endpoint is paginated under
+`Authorization: Token <key>` and the address/port/username/password come back as
+JSON, composed here into the one shape the rest of this module dials. Oxylabs
+secrets are already literal lines and need no pull.
+
 TRACE
 -----
 `login()` takes a `trace(level, msg)` callback and calls it at every step, every
@@ -82,8 +90,15 @@ try:
 except Exception:                                    # pragma: no cover
     sync_playwright = None
 
+try:
+    import requests
+except Exception:                                    # pragma: no cover
+    requests = None
+
 MS_LOGIN_URL = "https://login.live.com/"
 MS_MAIL_URL = "https://outlook.live.com/mail/0/"
+
+WEBSHARE_API = "https://proxy.webshare.io/api/v2/proxy/list/"
 
 # Live ids as served today. The old i0116/i0118/idSIButton9 trio is gone from
 # the fluent build, so the legacy ids are trailing fallbacks only.
@@ -283,6 +298,59 @@ def gate_pool(health, min_alive=GATE_MIN_ALIVE, min_fraction=GATE_MIN_FRACTION):
         return False, "thin", "%d of %d reachable (%.0f%%), floor is %.0f%%" % (
             alive, total, frac * 100.0, float(min_fraction or 0) * 100.0)
     return True, "ok", "%d of %d reachable (%.0f%%)" % (alive, total, frac * 100.0)
+
+
+def webshare_pull(keys, max_pages=20, page_size=250, timeout=8.0):
+    """Proxy lines for every Webshare API key. (lines, notes).
+
+    Mirrors app.py block 077 fetch_ws() exactly: `mode=direct`, paginated, capped
+    at 20 pages, `Authorization: Token <key>`, stopping on the first non-200 or
+    when the page is short. A key is a TOKEN here, not a user:pass pair - the
+    endpoint returns the credential and it is composed into user:pass@ip:port.
+
+    Listing only. Nothing is validated; the gate and the browser do that.
+    """
+    if requests is None:
+        return [], ["requests is not installed"]
+    out, notes = [], []
+    for idx, key in enumerate([k.strip() for k in (keys or []) if k.strip()]):
+        got = 0
+        page = 1
+        while page <= max_pages:
+            try:
+                resp = requests.get(
+                    WEBSHARE_API,
+                    params={"mode": "direct", "page": page, "page_size": page_size},
+                    headers={"Authorization": "Token " + key},
+                    timeout=timeout)
+            except Exception as exc:
+                notes.append("key #%d page %d: %s" % (idx + 1, page,
+                                                      type(exc).__name__))
+                break
+            if resp.status_code != 200:
+                notes.append("key #%d answered HTTP %d" % (idx + 1, resp.status_code))
+                break
+            try:
+                data = resp.json() or {}
+            except Exception:
+                notes.append("key #%d returned non-JSON" % (idx + 1))
+                break
+            results = data.get("results") or []
+            for item in results:
+                ip = item.get("proxy_address")
+                port = item.get("port")
+                user = item.get("username")
+                pwd = item.get("password")
+                if not ip or not port:
+                    continue
+                out.append(("%s:%s@%s:%s" % (user, pwd, ip, port))
+                           if user and pwd else ("%s:%s" % (ip, port)))
+                got += 1
+            if not data.get("next") or len(results) < page_size:
+                break
+            page += 1
+        notes.append("key #%d: %d line(s)" % (idx + 1, got))
+    return list(dict.fromkeys(out)), notes
 
 
 def _slug(email):
