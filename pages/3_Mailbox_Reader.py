@@ -13,6 +13,7 @@ import imaplib
 # Raise the default 1 MB line limit so large SEARCH responses do not abort.
 # A mailbox with tens of thousands of messages can return a SEARCH line longer than 1 MB.
 imaplib.IMAP4.maxline = 10_000_000
+import hashlib
 import glob
 import os
 import re
@@ -1074,7 +1075,7 @@ _UI_FLAGS = ("mv_remote", "hub_otp_open", "hub_search_open", "hub_bot_open",
 
 _UI_TEXT = ("otp_custom_kw", "otp_blacklist_kw", "deep_search_query",
             "deep_search_blacklist_kw", "folder_sel", "mv_view", "bot_filter_view",
-            "mv_html_contrast")
+            "mv_html_contrast", "bot_purge_keywords")
 
 _UI_PICK = ("otp_search_field", "sort_order_sel")
 
@@ -1136,6 +1137,48 @@ _BOT_HIDE_DEFAULTS = ("🤖 BOT MSG", "🔑 OTP / CODE", "📱 TELEGRAM")
 _BOT_HUB_CATEGORIES = (*_BOT_HIDE_CATEGORIES, "🕵️ EXTORTION / RANSOM")
 _BOT_HUB_DEFAULTS = ("🤖 BOT MSG", "🔑 OTP / CODE", "📱 TELEGRAM")
 
+
+def _bot_keyword_terms(value):
+    return list(dict.fromkeys(
+        term.strip().casefold()
+        for term in re.split(r"[,;\n]+", str(value or ""))
+        if term.strip()
+    ))
+
+
+def _bot_keyword_matches(message, terms):
+    needles = [str(term).casefold() for term in (terms or []) if str(term)]
+    if not needles:
+        return False
+    raw = message.get("raw")
+    if isinstance(raw, bytes):
+        raw_headers = raw.partition(b"\r\n\r\n")[0].decode("utf-8", errors="ignore")
+    elif isinstance(raw, str):
+        raw_headers = raw.partition("\r\n\r\n")[0]
+    else:
+        raw_headers = ""
+    searchable = " ".join((
+        str(message.get("subject") or ""),
+        str(message.get("from") or ""),
+        str(message.get("to") or ""),
+        str(message.get("date") or ""),
+        raw_headers,
+        str(message.get("body_raw") or ""),
+        str(message.get("body") or ""),
+    )).casefold()
+    return any(term in searchable for term in needles)
+
+
+def _bot_purge_targets(messages, categories, terms):
+    if terms:
+        return [message for message in messages
+                if _bot_keyword_matches(message, terms)]
+    category_set = set(categories or [])
+    return [message for message in messages
+            if message.get("is_bot")
+            and category_set.intersection(message.get("categories") or [])]
+
+
 _READER_UI_DEFAULTS = {
     "mv_remote": False,
     "hub_otp_open": False,
@@ -1151,6 +1194,7 @@ _READER_UI_DEFAULTS = {
     "otp_blacklist_kw": "Telegram, spam, scam, promo",
     "deep_search_query": "",
     "deep_search_blacklist_kw": "",
+    "bot_purge_keywords": "",
     "folder_sel": "INBOX",
     "mv_view": "Text",
     "bot_filter_view": "All",
@@ -5308,13 +5352,18 @@ if hub_bot_open:
         "Bot Categories to Show and Purge",
         options=_BOT_HUB_CATEGORIES,
         key="bot_hub_categories",
-        help="The preview and mass-delete action include only loaded messages matching at least one selected category.",
+        help="Used when no custom purge keywords are entered. Selected categories match with OR logic.",
     )
-    bot_category_set = set(bot_hub_categories)
-    all_loaded_bot_msgs = [
-        m for m in st.session_state.current_messages
-        if m.get("is_bot") and bot_category_set.intersection(m.get("categories") or [])
-    ]
+    bot_keyword_input = st.text_input(
+        "Custom purge keywords (comma-separated)",
+        key="bot_purge_keywords",
+        help="When entered, these replace category filtering: any term matching the "
+             "subject, sender, recipient, headers, or decoded message body selects the message.",
+    )
+    bot_keyword_terms = _bot_keyword_terms(bot_keyword_input)
+    all_loaded_bot_msgs = _bot_purge_targets(
+        st.session_state.current_messages, bot_hub_categories, bot_keyword_terms
+    )
 
     if "bot_hub_folder_select" not in st.session_state:
         st.session_state["bot_hub_folder_select"] = ["INBOX"]
@@ -5340,13 +5389,40 @@ if hub_bot_open:
 
     bot_page_size = st.slider("Bot Stream Results Page Size", 5, 200, key="bot_page_size_slider")
 
-    st.caption("⚠️ The purge deletes only the selected-category messages currently shown in the loaded stream. "
-               "It uses their stored IDs. It does not run a new server search.")
+    if bot_keyword_terms:
+        st.caption(
+            f"⚠️ Keyword mode: {len(all_loaded_bot_msgs)} currently loaded message(s) "
+            f"match at least one of {len(bot_keyword_terms)} term(s). The selected "
+            "categories are ignored while keywords are entered."
+        )
+    else:
+        st.caption(
+            "⚠️ Category mode: the purge targets only currently loaded messages "
+            "matching the selected categories."
+        )
+    st.caption("Deletion uses stored message IDs; it does not run a new server search.")
+
+    _purge_target_key = hashlib.sha256(
+        "\n".join(sorted(
+            f"{message.get('folder') or folder}\0{message.get('id') or ''}"
+            for message in all_loaded_bot_msgs
+        )).encode("utf-8")
+    ).hexdigest()[:16]
+    purge_confirmed = False
+    if all_loaded_bot_msgs:
+        purge_confirmed = st.checkbox(
+            f"I confirm permanent deletion of these {len(all_loaded_bot_msgs)} loaded message(s).",
+            key=f"bot_purge_confirm_{_purge_target_key}",
+        )
 
     b_act1, b_act2 = st.columns(2)
 
     with b_act1:
-        if st.button("🔍 Scan Folder for Selected Categories", width="stretch"):
+        bot_scan_button_label = (
+            "🔍 Load Messages for Keyword Purge"
+            if bot_keyword_terms else "🔍 Scan Folder for Selected Categories"
+        )
+        if st.button(bot_scan_button_label, width="stretch"):
             host = resolve_active_host(active_email)
             if not active_email or not active_password or not host:
                 st.error("Please connect first.")
@@ -5373,9 +5449,16 @@ if hub_bot_open:
                     st.error(str(ex))
 
     with b_act2:
-        if st.button("🚨 Mass Delete Selected Category Messages", type="primary", width="stretch"):
+        purge_button_label = (
+            "🚨 Mass Delete Keyword Matches"
+            if bot_keyword_terms else "🚨 Mass Delete Selected Category Messages"
+        )
+        if st.button(
+            purge_button_label, type="primary", width="stretch",
+            disabled=not purge_confirmed,
+        ):
             if not all_loaded_bot_msgs:
-                st.warning("No messages matching the selected categories are loaded to delete.")
+                st.warning("No matching loaded messages are available to delete.")
             else:
                 st.session_state.bot_diag_logs = []
                 host = resolve_active_host(active_email)
@@ -5459,7 +5542,13 @@ if hub_bot_open:
         end_idx = start_idx + bot_page_size
         paged_bot_msgs = all_loaded_bot_msgs[start_idx:end_idx]
 
-        st.markdown(f"**Showing Page {bot_curr_p} of {bot_total_pages} ({len(all_loaded_bot_msgs)} Messages Matching Selected Categories)**")
+        bot_match_label = (
+            "Keyword Matches" if bot_keyword_terms else "Messages Matching Selected Categories"
+        )
+        st.markdown(
+            f"**Showing Page {bot_curr_p} of {bot_total_pages} "
+            f"({len(all_loaded_bot_msgs)} {bot_match_label})**"
+        )
 
         for idx, bm in enumerate(paged_bot_msgs, start_idx + 1):
             _subj = re.sub(r"\s+", " ", str(bm.get("subject", "")))[:120]
@@ -5485,7 +5574,10 @@ if hub_bot_open:
                 save_session_cache()
                 st.rerun()
     else:
-        st.caption("No messages matching the selected categories are currently loaded in session memory.")
+        if bot_keyword_terms:
+            st.caption("No loaded messages match the entered purge keywords.")
+        else:
+            st.caption("No messages matching the selected categories are currently loaded in session memory.")
 
     st.markdown("#### 🛠️ Mass Bot Delete Diagnostic & Diagnose Log Screen")
     if st.session_state.bot_diag_logs:
