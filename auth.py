@@ -1333,8 +1333,17 @@ def _selftest() -> None:
           lambda: "12_MS_Web.py" not in PAGE_DEFAULT_DISABLED)
     check("the ms web page sits before admin",
           lambda: PAGE_ORDER.index("12_MS_Web.py") < PAGE_ORDER.index(PAGE_ADMIN))
-    check("nav token for the ms web page is ms_web",
-          lambda: _nav_tokens(["12_MS_Web.py"]) == ["ms_web"])
+    # v13.86 FIX NAV-TOKEN-COUNT: A NAME WITH A SPACE YIELDS TWO TOKENS, not one.
+    # _nav_tokens emits the underscore form AND the hyphen form for every name,
+    # and only a name with no space (9_AI -> "ai") collapses to a single token
+    # because the second form dedupes against the first. Asserting == ["ms_web"]
+    # therefore failed on "MS Web", which is exactly right. Both forms are
+    # wanted: the two rules per token are what let the nav hide the row.
+    check("nav token for the ms web page is both forms",
+          lambda: _nav_tokens(["12_MS_Web.py"]) == ["ms_web", "ms-web"])
+    check("nav token for a spaced name is both forms",
+          lambda: _nav_tokens(["3_Mailbox_Reader.py"])
+          == ["mailbox_reader", "mailbox-reader"])
 
     # ---- the unlock mark ------------------------------------------------
     # Art, wrapper, hold and the render path are four separate facts, so a
