@@ -230,6 +230,8 @@ if not (hasattr(ms_web, "run_batch") and hasattr(ms_web, "BLOCK_PASSKEY_JS")
         and hasattr(ms_web, "accounts_per_proxy")
         and hasattr(ms_web, "geo_resolve") and hasattr(ms_web, "apply_geo")
         and hasattr(ms_web, "load_geo") and hasattr(ms_web, "save_geo")
+        and hasattr(ms_web, "health_rows") and hasattr(ms_web, "pool_summary")
+        and hasattr(ms_web, "dead_endpoints") and hasattr(ms_web, "country_census")
         and hasattr(ms_web, "_tagged_country") and hasattr(ms_web, "_strip_tag")):
     ms_web = importlib.reload(ms_web)
 
@@ -302,6 +304,9 @@ def _save_state():
     tr = st.session_state.get(_TRACE_KEY)
     if isinstance(tr, list):
         blob["_trace"] = tr[-800:]
+    hl = st.session_state.get(_HEALTH_KEY)
+    if isinstance(hl, dict) and hl:
+        blob["_health"] = hl
     try:
         folder = os.path.dirname(path)
         if folder:
@@ -330,6 +335,8 @@ def _load_state():
         st.session_state[_RESULTS_KEY] = blob["_results"]
     if "_trace" in blob and _TRACE_KEY not in st.session_state:
         st.session_state[_TRACE_KEY] = blob["_trace"]
+    if isinstance(blob.get("_health"), dict) and _HEALTH_KEY not in st.session_state:
+        st.session_state[_HEALTH_KEY] = blob["_health"]
 
 
 _SV_CLEAR = {
@@ -364,7 +371,7 @@ def _clear(which):
         if which == "inspector":
             st.session_state.pop(_INSPECT_KEY, None)
     if which in ("all", "proxies"):
-        # The detected-country cache goes with the pool it describes.
+        # The detected country cache goes with the pool it describes.
         st.session_state[_GEO_LOADED_KEY] = False
         ms_web.save_geo(_geo_path(), {})
     st.session_state.pop(_PENDING_KEY, None)
@@ -593,7 +600,7 @@ with st.sidebar:
     else:
         _pool_lines = []
 
-    st.markdown("###### Country")
+    st.markdown("###### Country and region")
     if not st.session_state.get(_GEO_LOADED_KEY):
         st.session_state[_GEO_LOADED_KEY] = True
         if not _sv("geo"):
@@ -601,16 +608,17 @@ with st.sidebar:
     _geo_map = _sv("geo") or {}
     _tagged_now = len([l for l in _pool_lines if ms_web._tagged_country(l)])
     _known_now = len([l for l in _pool_lines if not ms_web._tagged_country(l)
-                      and (_geo_map.get(ms_web._strip_tag(l)) or "")])
-    st.caption("**%d** of **%d** line(s) have a country (%d already tagged)."
-               % (_tagged_now + _known_now, len(_pool_lines), _tagged_now))
+                      and (_geo_map.get(ms_web._strip_tag(l)) or {})])
+    st.caption("**%d** of **%d** line(s) have a country and region (%d already "
+               "tagged). Probing resolves the rest." %
+               (_tagged_now + _known_now, len(_pool_lines), _tagged_now))
 
     _gb1, _gb2 = st.columns(2)
     with _gb1:
         _geo_go = st.button("Detect countries", width="stretch",
                             disabled=not _pool_lines,
-                            help="Looks each node's exit IP up on ip-api and tags "
-                                 "the line '|us', '|ng' and so on. Cached, so it "
+                            help="Looks each node's exit IP up on ip-api and "
+                                 "keeps its country and region. Cached, so it "
                                  "is a one-off per pool.")
     with _gb2:
         _geo_forget = st.button("Forget countries", width="stretch",
@@ -618,18 +626,24 @@ with st.sidebar:
 
     if _geo_go:
         with st.spinner("looking up %d line(s)" % len(_pool_lines)):
-            _geo_found, _geo_notes = ms_web.geo_resolve(_pool_lines, _geo_map)
-        _geo_map = dict(_geo_map)
-        _geo_map.update(_geo_found)
-        _sv_set("geo", _geo_map)
-        ms_web.save_geo(_geo_path(), _geo_map)
-        _ledger("ms-web geo", "%d line(s) tagged" % len(_geo_found),
-                n=len(_geo_found))
+            _geo_found, _geo_notes, _geo_pending = ms_web.geo_resolve(
+                _pool_lines, _geo_map)
         if _geo_found:
-            st.success("%d line(s) tagged by country." % len(_geo_found))
+            _geo_map = dict(_geo_map)
+            _geo_map.update(_geo_found)
+            _sv_set("geo", _geo_map)
+            ms_web.save_geo(_geo_path(), _geo_map)
+            _ledger("ms-web geo", "%d line(s) resolved" % len(_geo_found),
+                    n=len(_geo_found))
+            st.success("%d line(s) resolved to a country and region."
+                       % len(_geo_found))
+        elif _geo_pending == 0:
+            st.info("Every line already has a country and region. Nothing left "
+                    "to look up.")
         else:
-            st.warning("No country came back. The pool is untagged, so a "
-                       "country filter will fall back to all of it.")
+            st.warning("No country came back for %d line(s). The pool stays "
+                       "untagged, so a country filter will fall back to all of "
+                       "it." % _geo_pending)
         for _geo_note in _geo_notes[:4]:
             st.caption(_geo_note)
 
@@ -698,11 +712,12 @@ with st.sidebar:
 # @@END 009 PROXY
 
 # @@BLOCK 010 POOL_GATE deps=009
-st.markdown("### 3. Proxy health gate")
+st.markdown("### 3. Proxy management & health")
 st.caption("Screened before the run: TCP over the whole pool, then a real HTTPS "
-           "request through a sample of the survivors, scored by latency. A dead "
-           "pool, a thin pool, a sample that cannot proxy, or a best score under "
-           "your floor blocks the run. Direct is never blocked.")
+           "request through a sample of the survivors, scored by latency and "
+           "resolved to a country and region. A dead pool, a thin pool, a sample "
+           "that cannot proxy, or a best score under your floor blocks the run. "
+           "Direct is never blocked.")
 
 _good_pool, _bad_pool = ms_web.clean_proxies(_pool_lines)
 if _own_conn:
@@ -718,13 +733,25 @@ if _tagged_pool:
                % (_tagged_pool, len(_good_pool), _us_pool))
 elif _pool_set in ("us_only", "country"):
     st.warning("No line carries a country tag, so the `%s` filter would drop the "
-               "whole pool and fall back to all of it. Open the proxy panel and "
-               "press **Detect countries**." % _pool_set)
+               "whole pool and fall back to all of it. Press **Probe the pool "
+               "now** - it resolves country and region as it screens."
+               % _pool_set)
+
+_summary = ms_web.pool_summary(_good_pool, st.session_state.get(_HEALTH_KEY))
+_sm = st.columns(6)
+_sm[0].metric("Lines", _summary["lines"])
+_sm[1].metric("Addresses", _summary["ips"])
+_sm[2].metric("Sub-users", _summary["sub_users"])
+_sm[3].metric("Keys", _summary["keys"])
+_sm[4].metric("Alive", _summary["alive"])
+_sm[5].metric("Dead", _summary["dead"])
 
 _hb1, _hb2 = st.columns([0.42, 0.58])
 with _hb1:
     _probe_now = st.button("Probe the pool now", width="stretch",
-                           disabled=not _good_pool)
+                           disabled=not _good_pool,
+                           help="Screens every line, resolves country and "
+                                "region, and scores it.")
 with _hb2:
     _per = ms_web.accounts_per_proxy(len(_accounts), _good_pool)
     st.caption("**%d** usable line(s), set `%s`, floor %d, %.1f account(s) per "
@@ -737,16 +764,19 @@ if _per > ms_web.ACCOUNTS_PER_PROXY_WARN:
 
 _health_verdict = st.empty()
 _health_rows = st.empty()
+_health_census = st.empty()
+_health_dead = st.empty()
 _health_conn = st.empty()
 
 
 def _render_health():
-    """Three slots. `st.empty()` holds ONE element, so sharing a slot meant the "
+    """Five slots. `st.empty()` holds ONE element, so sharing a slot meant the "
     "sample table overwrote the full one."""
     health = st.session_state.get(_HEALTH_KEY) or {}
     if not health:
-        _health_verdict.caption("Not probed yet. Press Probe - Start probes on "
-                                "its own before anything launches.")
+        _health_verdict.caption("Not probed yet. Press Probe - it screens the "
+                                "pool, resolves country and region, and scores "
+                                "every node.")
         return
     ok, code, msg = ms_web.gate_pool(health, _min_alive, _min_frac / 100.0,
                                      _min_score)
@@ -757,13 +787,26 @@ def _render_health():
     else:
         _health_verdict.error("Pool BLOCKS the run - %s." % msg)
 
-    rows = health.get("rows") or []
-    if rows:
-        _health_rows.caption("**All %d line(s)**, scored." % len(rows))
-        _health_rows.dataframe(
-            [{"proxy": r[0], "ok": r[1], "score": r[4] if len(r) > 4 else 0,
-              "note": r[2]} for r in rows],
-            width="stretch", height=300, hide_index=True)
+    geo = _sv("geo") or {}
+    rows = ms_web.health_rows(health, geo)
+    if not rows:
+        return
+
+    _health_rows.caption("**All %d line(s)** - latency, country, region, score."
+                         % len(rows))
+    _health_rows.dataframe(rows, width="stretch", height=360, hide_index=True)
+
+    census = ms_web.country_census(rows)
+    if census:
+        _health_census.caption("**Countries** - %d present." % len(census))
+        _health_census.dataframe(census[:24], width="stretch", height=200,
+                                 hide_index=True)
+
+    dead = ms_web.dead_endpoints(health)
+    if dead:
+        _health_dead.caption("**Dead endpoints** - a host dead under every line "
+                             "is the host, not the key. %d host(s)." % len(dead))
+        _health_dead.dataframe(dead, width="stretch", height=200, hide_index=True)
 
     conn = health.get("connect") or []
     if conn:
@@ -780,13 +823,30 @@ def _render_health():
 _render_health()
 
 if _probe_now:
-    with st.spinner("probing %d line(s)" % len(_good_pool)):
+    with st.spinner("screening %d line(s) and resolving country"
+                    % len(_good_pool)):
+        # Country and region first, so the table below can carry them.
+        _geo_found, _geo_notes, _geo_pending = ms_web.geo_resolve(
+            _good_pool, _sv("geo") or {})
+        if _geo_found:
+            _geo_all = dict(_sv("geo") or {})
+            _geo_all.update(_geo_found)
+            _sv_set("geo", _geo_all)
+            ms_web.save_geo(_geo_path(), _geo_all)
+            _ledger("ms-web geo", "%d line(s) resolved" % len(_geo_found),
+                    n=len(_geo_found))
         _health = ms_web.pool_health(_good_pool)
     st.session_state[_HEALTH_KEY] = _health
     _ok, _code, _msg = ms_web.gate_pool(_health, _min_alive, _min_frac / 100.0,
                                         _min_score)
     _ledger("ms-web gate", "%s: %s" % (_code, _msg), n=_health.get("total") or 0)
+    _save_state()
     _render_health()
+    if _geo_pending and not _geo_found:
+        st.caption("Country lookup returned nothing for %d line(s) - the table "
+                   "keeps them untagged." % _geo_pending)
+    for _geo_note in _geo_notes[:3]:
+        st.caption(_geo_note)
 # @@END 010 POOL_GATE
 
 # @@BLOCK 011 SETTINGS deps=010
