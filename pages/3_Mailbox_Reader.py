@@ -3107,10 +3107,86 @@ def should_blacklist_message(msg, blacklist_input) -> bool:
 
 
 # @@BLOCK 026 SEARCH_AND_FETCH deps=025
+_IMAP_HEADER_FALLBACK_LIMIT = 1000
+
+
 def _imap_search_id_chunks(message_ids, field_cmd):
     chunk_size = 10 if field_cmd.upper() == "HEADERS" else 250
     for offset in range(0, len(message_ids), chunk_size):
         yield message_ids[offset:offset + chunk_size]
+
+
+def _imap_header_search_candidates(mail, query, clean_query, log_func):
+    """Use server-side TEXT as a candidate prefilter, then verify headers only."""
+    try:
+        typ, data = mail.search(None, "TEXT", f'"{clean_query}"')
+    except Exception as ex:
+        log_func(f"  ├─ [HEADERS PREFILTER] Server TEXT search failed: {ex}")
+        return None
+    if typ != "OK" or not data:
+        log_func(f"  ├─ [HEADERS PREFILTER] Server TEXT search unavailable: {typ} {data}")
+        return None
+
+    candidate_ids = (data[0] or b"").split()
+    if not candidate_ids:
+        log_func("  ├─ [HEADERS PREFILTER] Server found no TEXT candidates.")
+        return []
+
+    log_func(f"  ├─ [HEADERS PREFILTER] Server narrowed the search to "
+             f"{len(candidate_ids)} candidate message(s); verifying headers.")
+    matched_ids = set()
+    query_lower = query.lower()
+
+    def _record(mid, payload):
+        if payload and _has_word(payload.decode("utf-8", errors="ignore").lower(),
+                                 [query_lower]):
+            matched_ids.add(mid)
+
+    for chunk_ids in _imap_search_id_chunks(candidate_ids, "HEADERS"):
+        chunk_set = set(chunk_ids)
+        fetched = {}
+        try:
+            typ, fetch_data = mail.fetch(b",".join(chunk_ids), "(BODY.PEEK[HEADER])")
+        except Exception as ex:
+            log_func(f"  ├─ [HEADERS PREFILTER] Header batch fetch failed: {ex}")
+            return None
+        if typ != "OK":
+            log_func(f"  ├─ [HEADERS PREFILTER] Header batch fetch returned {typ}; "
+                     "using the bounded fallback.")
+            return None
+
+        for item in fetch_data or []:
+            if not isinstance(item, tuple) or len(item) < 2:
+                continue
+            meta = item[0]
+            meta_bytes = meta if isinstance(meta, bytes) else str(meta).encode("ascii", errors="ignore")
+            seq_match = re.match(rb"\s*(\d+)", meta_bytes)
+            if seq_match:
+                message_id = seq_match.group(1)
+                if message_id in chunk_set:
+                    fetched[message_id] = item[1]
+
+        for mid in chunk_ids:
+            payload = fetched.get(mid)
+            if payload is None:
+                try:
+                    typ, one_data = mail.fetch(mid, "(BODY.PEEK[HEADER])")
+                except Exception as ex:
+                    log_func(f"  ├─ [HEADERS PREFILTER] Could not fetch candidate "
+                             f"{mid.decode('ascii', errors='replace')}: {ex}")
+                    continue
+                if typ == "OK":
+                    payload = next(
+                        (item[1] for item in (one_data or [])
+                         if isinstance(item, tuple) and len(item) >= 2),
+                        None,
+                    )
+            _record(mid, payload)
+
+    ordered_ids = sorted(matched_ids, key=lambda value: int(value))
+    log_func(f"  ├─ [HEADERS PREFILTER] Verified {len(ordered_ids)} header match(es) "
+             f"from {len(candidate_ids)} candidate(s).")
+    return ordered_ids
 
 
 def _execute_single_imap_search_safely(mail, field_cmd: str, query_term: str, log_func):
@@ -3132,6 +3208,11 @@ def _execute_single_imap_search_safely(mail, field_cmd: str, query_term: str, lo
         except Exception as ex:
             log_func(f"  │   └─ ⚠️ {strat_name} Failed: {ex}")
 
+    if f_cmd == "HEADERS":
+        header_matches = _imap_header_search_candidates(mail, query_term, clean_q, log_func)
+        if header_matches is not None:
+            return "OK_FALLBACK", [b" ".join(header_matches)]
+
     log_func(f"  ├─ [SEARCH STRATEGY 4 - BATCHED SCAN ({f_cmd})] Server native search rejected. Running chunked scan...")
     try:
         typ, data = mail.search(None, "ALL")
@@ -3140,6 +3221,12 @@ def _execute_single_imap_search_safely(mail, field_cmd: str, query_term: str, lo
             if not all_ids:
                 return "OK_FALLBACK", [b""]
 
+            if f_cmd == "HEADERS" and len(all_ids) > _IMAP_HEADER_FALLBACK_LIMIT:
+                original_count = len(all_ids)
+                all_ids = all_ids[-_IMAP_HEADER_FALLBACK_LIMIT:]
+                log_func(f"  │   └─ ⚠️ Server-side TEXT search is unavailable; limiting "
+                         f"header fallback to the newest {_IMAP_HEADER_FALLBACK_LIMIT} "
+                         f"of {original_count} messages in this folder.")
             log_func(f"  │   └─ 🔍 Batch scanning {len(all_ids)} messages for query '{query_term}' in field '{f_cmd}'...")
             matched_ids = []
             q_lower = query_term.lower()
@@ -5150,7 +5237,9 @@ if hub_search_open:
             _SEARCH_FIELD_OPTIONS,
             key="deep_search_field",
             help="Search matches in any selected field. HEADERS includes Subject, From, To, CC "
-                 "and BCC, so those selections are redundant when HEADERS is selected.",
+                 "and BCC, so those selections are redundant when HEADERS is selected. "
+                 "Headers first uses server-side TEXT to narrow candidates, then verifies "
+                 "headers; if unsupported, it scans only the newest 1,000 messages per folder.",
         )
 
     search_query_input = st.text_input("Search term or keyword", key="deep_search_query")
