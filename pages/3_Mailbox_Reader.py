@@ -3192,6 +3192,24 @@ def _part_text(part) -> str:
 _SOCKET_DEAD = (socket.timeout, TimeoutError, OSError, imaplib.IMAP4.abort, imaplib.IMAP4.error)
 
 
+def _imap_batch_fetch_map(fetch_data):
+    """Map IMAP bulk FETCH response tuples by message sequence number."""
+    out = {}
+    for item in fetch_data or []:
+        if not isinstance(item, tuple) or len(item) < 2:
+            continue
+        meta = item[0]
+        if isinstance(meta, bytes):
+            match = re.match(rb"\s*(\d+)", meta)
+            if match:
+                out[match.group(1)] = item
+        else:
+            match = re.match(r"\s*(\d+)", str(meta))
+            if match:
+                out[match.group(1).encode("ascii")] = item
+    return out
+
+
 def fetch_messages_paginated(mail, email_addr, password_val, host_val, target_folders: List[str],
                             search_query: str = "", search_field: str = "TEXT", mode: str = "SEARCH",
                             page_size: int = 15, page_number: int = 1, sort_order: str = "Newest First",
@@ -3314,6 +3332,62 @@ def fetch_messages_paginated(mail, email_addr, password_val, host_val, target_fo
 
         log_func(f"  ├─ [PAGINATION RANGE] Global matches: {total_matched_all_folders} | Page {page_number}/{total_pages_here} | Slice ({start_idx}:{end_idx}) = {len(target_slice)} IDs")
 
+        prefetched = {}
+        batch_groups = []
+        for row in target_slice:
+            if not batch_groups or batch_groups[-1][0][0] != row[0]:
+                batch_groups.append([])
+            batch_groups[-1].append(row)
+
+        for group in batch_groups:
+            f_label = group[0][0]
+            real_imap_encoded = encode_imap_utf7(get_imap_path(f_label))
+            for offset in range(0, len(group), 10):
+                batch = group[offset:offset + 10]
+                mids = [mid for _, mid in batch]
+                message_set = ",".join(mid.decode("ascii") for mid in mids)
+                batch_started = time.perf_counter()
+                for attempt in range(2):
+                    try:
+                        sel_typ, sel_data = mail.select(f'"{real_imap_encoded}"', readonly=True)
+                        if sel_typ != "OK":
+                            log_func(f"  ├─ [BATCH FETCH] Could not select '{f_label}': "
+                                     f"{sel_typ} {sel_data}; falling back to individual fetches.")
+                            break
+                        typ, fetch_data = mail.fetch(message_set, "(FLAGS BODY.PEEK[])")
+                        if typ == "OK":
+                            batch_map = _imap_batch_fetch_map(fetch_data)
+                            batch_found = 0
+                            for mid in mids:
+                                item = batch_map.get(mid)
+                                if item is not None:
+                                    prefetched[(f_label, mid)] = item
+                                    batch_found += 1
+                            log_func(f"  ├─ [BATCH FETCH] '{f_label}': "
+                                     f"{batch_found}/{len(mids)} item(s) in this chunk "
+                                     f"in {time.perf_counter() - batch_started:.2f}s")
+                        else:
+                            log_func(f"  ├─ [BATCH FETCH] '{f_label}' returned {typ}; "
+                                     "falling back to individual fetches.")
+                        break
+                    except _SOCKET_DEAD as ex:
+                        if attempt:
+                            log_func(f"  ├─ [BATCH FETCH] '{f_label}' lost connection "
+                                     f"after reconnect: {ex}; falling back to individual fetches.")
+                            break
+                        log_func(f"  ├─ [BATCH FETCH] '{f_label}' lost connection: {ex}; "
+                                 "reconnecting once.")
+                        try:
+                            mail = _reconnect()
+                        except Exception as rex:
+                            log_func(f"  ├─ [BATCH FETCH] Reconnect failed: {rex}; "
+                                     "falling back to individual fetches.")
+                            break
+                    except Exception as ex:
+                        log_func(f"  ├─ [BATCH FETCH] '{f_label}' failed: {ex}; "
+                                 "falling back to individual fetches.")
+                        break
+
         last_sel = None
         for idx, (f_label, mid) in enumerate(target_slice, 1):
             _attempts = 0
@@ -3334,7 +3408,11 @@ def fetch_messages_paginated(mail, email_addr, password_val, host_val, target_fo
 
                     msg_start = time.time()
 
-                    typ, msgdata = mail.fetch(mid, "(FLAGS BODY.PEEK[])")
+                    prefetched_item = prefetched.get((f_label, mid))
+                    if prefetched_item is not None:
+                        msgdata = [prefetched_item]
+                    else:
+                        typ, msgdata = mail.fetch(mid, "(FLAGS BODY.PEEK[])")
 
                     if not msgdata or not isinstance(msgdata[0], tuple):
                         log_func(f"  │   ├─ [Msg ID #{mid.decode()}] ⚠️ FETCH returned empty structure.")
