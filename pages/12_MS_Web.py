@@ -1002,7 +1002,7 @@ if _dbg_on and _inspect:
                                file_name="clickmap.json", mime="application/json",
                                width="stretch")
 
-    _shots = [n for n in _maps_sorted] if False else []
+    _shots = []
     _all = sorted(os.listdir(_idir)) if os.path.isdir(_idir) else []
     _shots = [n for n in _all if n.startswith("shot_") and n.endswith(".png")]
     if _shots:
