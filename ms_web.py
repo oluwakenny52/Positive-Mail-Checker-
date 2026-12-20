@@ -81,18 +81,29 @@ None of that defeats a risk engine on its own, and none of it is a promise - but
 a warm, sticky, paced session on a clean residential node is a different animal
 from six accounts on one IP in a quarter of an hour.
 
-POOL SCORING
-------------
+STICKY IS PER ATTEMPT, NOT PER ACCOUNT FOREVER
+----------------------------------------------
+A transport retry must not land back on the node that just failed, so the node
+is taken as `pool[(index + attempt - 1) % len(pool)]`: attempt 1 pins the
+account's own node, attempt 2 steps to the next one, and the account still holds
+one egress for the whole of each attempt. With 50 accounts and 10 nodes the
+index wraps, so five accounts share a node inside one run - `accounts_per_proxy`
+reports that so the caller can warn.
+
+POOL SCORING AND FILTERING
+--------------------------
 `probe_proxies` measures latency and `score_rows` turns it into a 0-100 score
 (100 at 20 ms, 0 at 2000 ms, dead = 0). `order_pool` sorts healthy nodes by
-score so the best are used first, and `filter_pool` applies a pool set
-(all / tagged-country / tagged-us / mix) and a minimum score. A line can be
-tagged with a country by appending `|us` or `[us]`; untagged lines only survive
-`all` and `mix`, and the caller is told so.
+score so the best are used first. `filter_pool` applies a pool set
+(all / tagged-country / tagged-us / mix) and a minimum score.
 
-`own_connection` appends the operator's own IP as a marked last resort, so a
-dead pool degrades to direct instead of to nothing. Direct entries are prefixed
-`direct:` internally and never dialled through a proxy.
+A line can be tagged with a country by appending `|us` or `[us]`. UNTAGGED POOLS
+ARE THE TRAP: `us_only` on a pool with no tags drops every line and the run
+silently goes direct. `filter_pool` therefore falls back to the whole pool and
+returns `fell_back=True` when it would otherwise empty.
+
+`own_connection` appends the operator's own IP as a marked last resort. Direct
+entries are prefixed `direct:` internally and never dialled through a proxy.
 
 THE MAILBOX PROOF IS A DOM PROOF, AND IT RETRIES
 ------------------------------------------------
@@ -127,7 +138,7 @@ PROXY HEALTH GATE
 -----------------
 A parallel TCP screen, then a real HTTPS request through an evenly spaced SAMPLE
 of the survivors. TCP alone is a lie - a socket that opens can still refuse
-CONNECT.
+CONNECT. The caller decides whether to block on the result.
 
 TRACE
 -----
@@ -276,6 +287,8 @@ CONNECT_THREADS = 6
 SCORE_FAST_MS = 20.0
 SCORE_SLOW_MS = 2000.0
 MIN_SCORE = 0
+# Above this many accounts per node inside one run, warn about throttling.
+ACCOUNTS_PER_PROXY_WARN = 3
 
 # Pool sets. A line may be tagged '|us' / '[us]' or '|ng' etc.
 POOL_SETS = ("all", "mix", "us_only", "country")
@@ -464,14 +477,19 @@ def score_ms(ms, ok):
 
 
 def score_rows(rows):
-    """Attach a score to each probe row. Returns [(line, ok, note, ms, score)]."""
+    """Attach a score to each probe row. [(line, ok, note, ms, score)]."""
     return [(r[0], r[1], r[2], r[3] if len(r) > 3 else 0.0,
              score_ms(r[3] if len(r) > 3 else 0.0, r[1])) for r in (rows or [])]
 
 
 def filter_pool(lines, pool_set="all", country="", min_score=MIN_SCORE,
                 scores=None):
-    """Apply a pool set and a minimum score. (kept, dropped, note)."""
+    """Apply a pool set and a minimum score. (kept, dropped, note, fell_back).
+
+    An untagged pool under `us_only`/`country` drops EVERY line, which would
+    silently send the run direct. When the filter empties the pool it falls back
+    to the whole pool and says so.
+    """
     lines = list(lines or [])
     if pool_set == "us_only":
         want = "us"
@@ -492,11 +510,18 @@ def filter_pool(lines, pool_set="all", country="", min_score=MIN_SCORE,
                 continue
         kept.append(line)
     note = ""
-    if want and dropped:
+    fell_back = False
+    if want and dropped and not [l for l in kept if not is_direct(l)]:
+        kept = list(lines)
+        dropped = []
+        fell_back = True
+        note = ("no line carries a '%s' tag - fell back to the whole pool"
+                % want)
+    elif want and dropped:
         note = "%d line(s) dropped: no '%s' tag" % (len(dropped), want)
-    if not want and pool_set in ("us_only", "country"):
+    elif want:
         note = "no country tag on the pool - every line kept"
-    return kept, dropped, note
+    return kept, dropped, note, fell_back
 
 
 def order_pool(lines, scores=None, direct_fallback=False):
@@ -510,6 +535,14 @@ def order_pool(lines, scores=None, direct_fallback=False):
     if direct_fallback and not direct:
         direct = [DIRECT_PREFIX + "own"]
     return real + direct
+
+
+def accounts_per_proxy(account_count, pool):
+    """Accounts per usable node in one run. 0.0 when the pool is direct only."""
+    real = len([p for p in (pool or []) if not is_direct(p)])
+    if not real:
+        return 0.0
+    return float(account_count) / float(real)
 
 
 def _proxy_url(conf):
@@ -1417,10 +1450,11 @@ def run_batch(accounts, workers=2, proxies=None, mode="block", sticky=True,
               warm=True, scores=None):
     """Many accounts. One browser per ACCOUNT, one fresh context per account.
 
-    `sticky` keeps one node per account and is the default because rotating a
-    proxy mid-flow is the strongest bot signal there is. `warm` reloads the
-    account's own saved device profile first. `scores` (line -> 0-100) orders
-    the pool best-first.
+    `sticky` pins a node per account and is the default because rotating a proxy
+    mid-flow is the strongest bot signal there is. A transport retry still steps
+    to the NEXT node, so a dead node is never retried on itself. `warm` reloads
+    the account's own saved device profile first. `scores` (line -> 0-100)
+    orders the pool best-first.
     """
     accounts = [a for a in (accounts or []) if a and a[0]]
     if not accounts:
@@ -1458,12 +1492,18 @@ def run_batch(accounts, workers=2, proxies=None, mode="block", sticky=True,
               "sticky=%s, warm=%s, human=%s, transport tries=%d, inspect=%s"
       % (total, workers, len(pool), mode, sticky, warm, human, tries,
          "on" if cfg else "off"))
+    per = accounts_per_proxy(total, pool)
+    if per > ACCOUNTS_PER_PROXY_WARN:
+        t("WARN", "%.1f account(s) per node in one run - above %d the risk "
+                  "engine starts asking for a code"
+          % (per, ACCOUNTS_PER_PROXY_WARN))
 
-    def _proxy_for(index):
+    def _proxy_for(index, attempt=1):
+        """A node for this account. Sticky pins it; a retry steps off it."""
         if not pool:
             return None
         if sticky:
-            return pool[index % len(pool)]
+            return pool[(index + attempt - 1) % len(pool)]
         with lock:
             cursor[0] = (cursor[0] + 1) % len(pool)
             return pool[cursor[0]]
@@ -1498,7 +1538,7 @@ def run_batch(accounts, workers=2, proxies=None, mode="block", sticky=True,
                 if stop is not None and stop.is_set():
                     t("WARN", "stop honoured before account %d" % (i + 1), email)
                     break
-                line = _proxy_for(i)
+                line = _proxy_for(i, n)
                 row["node"] = line or "direct"
                 suffix = "" if n == 1 else " transport retry %d" % (n - 1)
                 t("STEP", "--- account %d/%d%s ---" % (i + 1, total, suffix), email)
@@ -1551,8 +1591,7 @@ def run_batch(accounts, workers=2, proxies=None, mode="block", sticky=True,
                         pass
                 if row["status"] != "error" or n >= tries:
                     break
-                t("WARN", "transport failure - that node did not carry the page",
-                  email)
+                t("WARN", "transport failure - stepping to another node", email)
         finally:
             if rec is not None:
                 _REC.rec = None
