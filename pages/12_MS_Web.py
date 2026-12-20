@@ -318,107 +318,123 @@ st.caption("**%d** usable combo(s)." % len(_accounts))
 
 # @@BLOCK 009 PROXY deps=008
 st.markdown("### 3. Proxies")
-st.caption("Reuse the pool the app already built, paste your own, or take a list "
-           "from the deployment secrets. Direct is fine for a handful of "
-           "accounts; a burst from one IP raises the risk engine.")
+st.caption("Reuse the pool the app already built - the merged pool, either source "
+           "file on its own, or the raw fetched backup - or take the deployment "
+           "secrets directly. Direct is fine for a handful of accounts; a burst "
+           "from one IP raises the risk engine.")
 
-_SOURCES = ("Direct (my IP)", "My saved pool (proxies.txt)", "Paste below",
-            "Deployment secrets")
+# The real per-user files, exactly as app.py block 043/052 name them.
+PROXY_FILE = "proxies.txt"
+SRC_SECRET_FILE = "proxies_secret.txt"
+SRC_CUSTOM_FILE = "proxies_custom.txt"
+ALL_FILE = "proxies_all.txt"
+
+_SOURCES = ("Direct (my IP)", "Merged pool (proxies.txt)",
+            "Provider list (proxies_secret.txt)", "My pasted list (proxies_custom.txt)",
+            "Raw fetched pool (proxies_all.txt)", "Paste below", "Deployment secrets")
 
 
-def _secrets_lines():
-    """Proxy lines from secrets, best effort. Returns (lines, notes)."""
-    out, notes = [], []
-    try:
-        sec = st.secrets
-    except Exception:
-        return out, ["no secrets available"]
-    for key in ("MS_PROXIES", "PROXIES", "PROXY_LIST"):
+def _user_lines(name):
+    """Lines from one of this passkey's own proxy files. Empty if absent."""
+    for cand in (auth.user_file(name), name):
         try:
-            raw = sec.get(key)
+            if os.path.exists(cand):
+                with open(cand, encoding="utf-8", errors="ignore") as fh:
+                    return [l.strip() for l in fh
+                            if l.strip() and not l.strip().startswith("#")]
         except Exception:
-            raw = None
-        if not raw:
             continue
-        parts = (raw.replace(",", "\n").splitlines() if isinstance(raw, str)
-                 else list(raw))
-        before = len(out)
-        for p in parts:
-            p = str(p).strip()
-            if p and ms_web.parse_proxy(p):
-                out.append(p)
-        notes.append("%s: %d usable" % (key, len(out) - before))
-    try:
-        base = str(sec.get("OXYLABS_BASE") or "").strip()
-        if base and ms_web.parse_proxy(base):
-            out.append(base)
-            notes.append("OXYLABS_BASE used verbatim")
-        elif base:
-            notes.append("OXYLABS_BASE present but not a proxy line - ignored")
-    except Exception:
-        pass
-    try:
-        keys = sec.get("WEBSHARE_KEYS")
-        if keys:
-            bits = (keys if not isinstance(keys, str)
-                    else keys.replace(",", "\n").splitlines())
-            added = 0
-            for b in bits:
-                b = str(b).strip()
-                if not b:
-                    continue
-                if ms_web.parse_proxy(b):
-                    out.append(b)
-                    added += 1
-                elif ":" in b:
-                    out.append("%s@p.webshare.io:80" % b)
-                    added += 1
-            notes.append("WEBSHARE_KEYS: %d composed onto p.webshare.io:80" % added)
-    except Exception:
-        pass
-    return out, notes
+    return []
 
+
+def _secret_value(name):
+    """A secret by name. st.secrets first, the bridged env var second."""
+    try:
+        val = st.secrets.get(name)
+        if val:
+            return val
+    except Exception:
+        pass
+    try:
+        return os.getenv(name)
+    except Exception:
+        return None
+
+
+def _as_lines(raw):
+    if not raw:
+        return []
+    if isinstance(raw, str):
+        return [x.strip() for x in raw.splitlines() if x.strip()]
+    try:
+        return [str(x).strip() for x in raw if str(x).strip()]
+    except Exception:
+        return []
+
+
+# OXYLABS_BASE is literal proxy lines, with OXYLABS_PROXIES as its fallback -
+# block 043 reads them in exactly that order.
+_oxy = _as_lines(_secret_value("OXYLABS_BASE")) or _as_lines(
+    _secret_value("OXYLABS_PROXIES"))
+# A WEBSHARE key is an API TOKEN, not user:pass. It has to be pulled.
+_ws_keys = _as_lines(_secret_value("WEBSHARE_KEYS"))
 
 _src = st.radio("Proxy source", _SOURCES, horizontal=True, key="_mw_src", index=0)
 
-_saved_pool = []
-try:
-    _pool_path = auth.user_file("proxies.txt")
-    if os.path.exists(_pool_path):
-        with open(_pool_path, encoding="utf-8", errors="ignore") as _fh:
-            _saved_pool = [l.strip() for l in _fh if l.strip()]
-except Exception:
-    _saved_pool = []
-
-_secret_pool, _secret_notes = _secrets_lines()
-
-if _src == "My saved pool (proxies.txt)":
-    if _saved_pool:
-        st.caption("Using **%d** line(s) from your own pool." % len(_saved_pool))
-    else:
-        st.warning("`proxies.txt` is empty for this passkey. Fetch a pool on the "
-                   "checker first, or pick another source.")
-elif _src == "Paste below":
+if _src == "Paste below":
     st.text_area("Proxy lines", height=110, key="_mw_proxies",
                  placeholder="host:port\nuser:pass@host:port\nsocks5://host:port")
 elif _src == "Deployment secrets":
-    if _secret_pool:
-        st.caption("Found **%d** usable line(s) in secrets. %s"
-                   % (len(_secret_pool), "; ".join(_secret_notes)))
+    _sc1, _sc2 = st.columns([0.55, 0.45])
+    with _sc1:
+        st.caption("Oxylabs lines from secrets: **%d**. Webshare keys: **%d**."
+                   % (len(_oxy), len(_ws_keys)))
+    with _sc2:
+        _pull = st.button("Pull Webshare lines", width="stretch",
+                          disabled=not _ws_keys,
+                          help="Calls the Webshare proxy list API with each key. "
+                               "Listing only - the gate and the browser test them.")
+    if _pull:
+        with st.spinner("pulling %d key(s)" % len(_ws_keys)):
+            _pulled, _notes = ms_web.webshare_pull(_ws_keys)
+        st.session_state["_mw_ws"] = _pulled
+        st.session_state["_mw_ws_notes"] = _notes
+        st.success("%d line(s) pulled." % len(_pulled))
+    _ws_cached = st.session_state.get("_mw_ws") or []
+    _ws_notes = st.session_state.get("_mw_ws_notes") or []
+    if _ws_notes:
+        st.caption("  ·  ".join(_ws_notes))
+    if not _ws_cached:
+        st.caption("Press **Pull Webshare lines** - the keys are API tokens, so "
+                   "nothing can be read from them without a call.")
+elif _src in ("Merged pool (proxies.txt)", "Provider list (proxies_secret.txt)",
+              "My pasted list (proxies_custom.txt)",
+              "Raw fetched pool (proxies_all.txt)"):
+    _name = {"Merged pool (proxies.txt)": PROXY_FILE,
+             "Provider list (proxies_secret.txt)": SRC_SECRET_FILE,
+             "My pasted list (proxies_custom.txt)": SRC_CUSTOM_FILE,
+             "Raw fetched pool (proxies_all.txt)": ALL_FILE}[_src]
+    _n_have = len(_user_lines(_name))
+    if _n_have:
+        st.caption("Using **%d** line(s) from `%s`." % (_n_have, _name))
     else:
-        st.warning("No usable proxy line in secrets. Supported: `MS_PROXIES`, "
-                   "`PROXIES`, `PROXY_LIST` (comma or newline separated), "
-                   "`OXYLABS_BASE` verbatim, and `WEBSHARE_KEYS` composed onto "
-                   "`p.webshare.io:80`.")
+        st.warning("`%s` is empty for this passkey. Fetch or import on the checker "
+                   "first, or pick another source." % _name)
 
-if _src == "My saved pool (proxies.txt)":
-    _pool_lines = _saved_pool
+if _src == "Merged pool (proxies.txt)":
+    _pool_lines = _user_lines(PROXY_FILE)
+elif _src == "Provider list (proxies_secret.txt)":
+    _pool_lines = _user_lines(SRC_SECRET_FILE)
+elif _src == "My pasted list (proxies_custom.txt)":
+    _pool_lines = _user_lines(SRC_CUSTOM_FILE)
+elif _src == "Raw fetched pool (proxies_all.txt)":
+    _pool_lines = _user_lines(ALL_FILE)
 elif _src == "Paste below":
     _pool_lines = [l.strip() for l in
                    (st.session_state.get("_mw_proxies") or "").splitlines()
                    if l.strip()]
 elif _src == "Deployment secrets":
-    _pool_lines = _secret_pool
+    _pool_lines = list(_oxy) + list(st.session_state.get("_mw_ws") or [])
 else:
     _pool_lines = []
 
