@@ -1,4 +1,4 @@
-# @@FILE pages/12_MS_Web.py blocks=19 version=v13.86
+# @@FILE pages/12_MS_Web.py blocks=20 version=v13.86
 # @@BLOCK 000 FILE_HEADER deps=-
 """
 pages/12_MS_Web.py - Microsoft account check by real web sign-in, with a live
@@ -27,11 +27,20 @@ rejects at once. The page renders the password form on first paint and the
 passkey screen is not built. The link click and the "Sign in another way" route
 are kept as second and third layers, not as the mechanism.
 
+A PASSKEY FAILURE IS NOT A WRONG PASSWORD
+-----------------------------------------
+When the shim rejects the passkey, Microsoft paints "We couldn't sign you in"
+with a "Try again" button. That page says "try again", and the rejection table
+used to hold "try again" - so a passkey account was read as a bad password and
+confirmed invalid. It is its own signal now, and the flow recovers from it by
+taking "Sign in another way" and re-entering the password.
+
 PROOF, NOT OPTIMISM
 -------------------
 A password submit is not a verdict. Every outcome except a rejection goes on to
-open the mailbox, and only a mailbox that loads without a login form returns
-valid. A 2FA read that never opened the mailbox is a guess, not an answer.
+open the mailbox, and only a mailbox that shows a signed-in marker and HOLDS it
+returns valid. The URL alone is not proof: OWA serves its shell at
+outlook.live.com before any bounce.
 
 THE PROXY GATE
 --------------
@@ -47,11 +56,20 @@ trace panel as it happens, and mirrored to a per-user log file. The trace is the
 first thing on the page because it is the only way to see where a run is when it
 stalls - and a stalled passkey is exactly the failure it was built for.
 
+THE INSPECTOR
+-------------
+Section 11 is a headless DevTools, off unless switched on. One account, one
+bundle: console, network, DOM snapshots, a numbered click map with a CSS path
+per control, an overlay screenshot per checkpoint, scripts, resources, storage
+keys. A click map index can be replayed, so a control can be pin-pointed
+without a mouse. Zip it and send it.
+
 WHAT IS WRITTEN, AND WHERE
 --------------------------
 Nothing for a failed account. A valid one writes four session files under this
 passkey's own prefix in <hash>_ms_cookies/. The trace goes to
-<hash>_ms_web_trace.log. Two people on one deployment share neither.
+<hash>_ms_web_trace.log. Inspector bundles go under <hash>_ms_cookies/debug/.
+Two people on one deployment share neither.
 """
 
 import importlib
@@ -183,7 +201,8 @@ import ms_web
 # Stale-module guard: test names only the CURRENT module has.
 if not (hasattr(ms_web, "run_batch") and hasattr(ms_web, "BLOCK_PASSKEY_JS")
         and hasattr(ms_web, "probe_proxies") and hasattr(ms_web, "pool_health")
-        and hasattr(ms_web, "gate_pool") and hasattr(ms_web, "webshare_pull")):
+        and hasattr(ms_web, "gate_pool") and hasattr(ms_web, "webshare_pull")
+        and hasattr(ms_web, "inspect_one") and hasattr(ms_web, "zip_bundle")):
     ms_web = importlib.reload(ms_web)
 
 _OWNER_KEY = "_mw_owner"
@@ -193,6 +212,7 @@ _TRACE_KEY = "_mw_trace"
 _TRACE_LOCK = "_mw_trace_lock"
 _PROBE_KEY = "_mw_probe"
 _HEALTH_KEY = "_mw_health"
+_INSPECT_KEY = "_mw_inspect"
 _TRACE_MAX = 3000
 
 
@@ -206,7 +226,8 @@ def _owner():
 _owner = _owner()
 if st.session_state.get(_OWNER_KEY) != _owner:
     st.session_state[_OWNER_KEY] = _owner
-    for _k in (_RESULTS_KEY, _STOP_KEY, _TRACE_KEY, _PROBE_KEY, _HEALTH_KEY):
+    for _k in (_RESULTS_KEY, _STOP_KEY, _TRACE_KEY, _PROBE_KEY, _HEALTH_KEY,
+               _INSPECT_KEY):
         st.session_state.pop(_k, None)
 
 if not isinstance(st.session_state.get(_TRACE_KEY), list):
@@ -265,12 +286,17 @@ with st.expander("\U0001f4d6 What the passkey does, how it is blocked, and what 
         "`credentials.get()` rejects at once. The page paints the password form "
         "immediately and never offers a passkey. The **Use your password** link "
         "and **Sign in another way** are kept as a second and third layer.\n\n"
+        "**If the passkey still fails.** Microsoft paints *We couldn't sign you "
+        "in* with a **Try again** button. That is not a wrong password. It has its "
+        "own signal, and the flow takes **Sign in another way** and re-enters the "
+        "password on its own, up to twice, before it calls anything invalid.\n\n"
         "**Mode.** `Password only` is the block and is the default. `Allow "
         "passkey` drops the shim and registers a virtual authenticator instead, "
         "for the case where a screen ignores both.\n\n"
         "**The proof.** A submit is not a verdict. Every outcome except a "
-        "rejection goes on to open the mailbox, and only a mailbox that loads "
-        "without a login form returns **valid**.\n\n"
+        "rejection goes on to open the mailbox, and only a mailbox that shows a "
+        "signed-in marker and holds it for a couple of seconds returns **valid**. "
+        "The URL alone is not proof - OWA serves its shell before any bounce.\n\n"
         "**The proxy gate.** The pool is probed before the run. A dead or thin "
         "pool refuses to start, because a run through it proves nothing about a "
         "single password. Direct is never blocked.\n\n"
@@ -403,7 +429,7 @@ elif _src == "Deployment secrets":
     _ws_cached = st.session_state.get("_mw_ws") or []
     _ws_notes = st.session_state.get("_mw_ws_notes") or []
     if _ws_notes:
-        st.caption("  ·  ".join(_ws_notes))
+        st.caption("  \u00b7  ".join(_ws_notes))
     if not _ws_cached:
         st.caption("Press **Pull Webshare lines** - the keys are API tokens, so "
                    "nothing can be read from them without a call.")
@@ -822,11 +848,11 @@ st.markdown("---")
 with st.expander("\u2139 What each verdict means, and what it does not"):
     st.markdown(
         "| verdict | meaning |\n| --- | --- |\n"
-        "| **valid** | password accepted **and** the mailbox opened with no login "
-        "form. Cookies exported. |\n"
+        "| **valid** | password accepted **and** the mailbox opened and held a "
+        "signed-in marker. Cookies exported. |\n"
         "| **2FA** | password accepted and a **real** second factor is demanded - "
-        "a code, an approval, an authenticator. The mailbox did not open, so the "
-        "password is proven and the factor is not. |\n"
+        "a code, an approval, an authenticator, a verify-your-email screen. The "
+        "mailbox did not open, so the password is proven and the factor is not. |\n"
         "| **invalid** | password refused on **two independent attempts**. |\n"
         "| **locked** | locked, suspended, blocked, or unusual-activity. |\n"
         "| **error** | transport, timeout, browser or proxy. Not an account "
@@ -835,10 +861,13 @@ with st.expander("\u2139 What each verdict means, and what it does not"):
         "be refused for a lost form POST or a risk-engine verdict rather than the "
         "password, so one refusal is not a verdict. The detail says `(confirmed on "
         "2 attempts)` when both refused.\n\n"
-        "**\"Recovery nudge\" is not 2FA.** *Help us protect your account* appears "
-        "after a correct password and the mailbox opens straight through it. It is "
-        "its own signal now, so a valid account is never described as needing a "
-        "second factor.\n\n"
+        "**A passkey failure is not a wrong password.** *We couldn't sign you in* "
+        "with a **Try again** button is the passkey being refused, not the "
+        "password. The flow takes *Sign in another way* and re-enters the password "
+        "itself, up to twice. If it still cannot get through, the mailbox decides.\n\n"
+        "**\"Recovery nudge\" is not 2FA.** *Help us protect your account* and "
+        "*Is your security info still accurate?* appear after a correct password "
+        "and the mailbox opens straight through them.\n\n"
         "**How to confirm a valid session independently of this page.** Take the "
         "`_cookies.txt` file and run:\n\n"
         "```\ncurl -s -b cookies.txt -A \"Mozilla/5.0 (Windows NT 10.0; Win64; "
@@ -849,7 +878,163 @@ with st.expander("\u2139 What each verdict means, and what it does not"):
     )
 # @@END 017 NOTES
 
-# @@BLOCK 018 FOOTER deps=017
+# @@BLOCK 018 INSPECTOR deps=017
+st.markdown("---")
+st.markdown("### 11. Inspector (debug mode)")
+st.caption("A headless DevTools, off unless you switch it on. One account, one "
+           "bundle: console, network, DOM snapshot per step, a numbered click map "
+           "with a CSS path per control, an overlay screenshot per step, scripts, "
+           "resources and storage keys. Zip it and send it.")
+
+_dbg_on = st.toggle("Debug / inspector mode", key="_mw_debug", value=False,
+                    help="Runs ONE account with the recorder attached and writes "
+                         "a bundle. Slower and heavier than a normal check - use it "
+                         "when a screen does something you did not expect.")
+
+if _dbg_on:
+    _dbg_default = ("%s:%s" % _accounts[0]) if _accounts else ""
+    _d1, _d2 = st.columns([0.62, 0.38])
+    with _d1:
+        _dbg_combo = st.text_input("One combo", value=_dbg_default,
+                                   key="_mw_dbg_combo",
+                                   placeholder="someone@outlook.com:Password1")
+    with _d2:
+        _dbg_shots = st.number_input("Max screenshots", 2, 24, 10, 1,
+                                     key="_mw_dbg_shots")
+
+    _dbg_click = st.text_input(
+        "Click after the run (blank = none)", key="_mw_dbg_click",
+        placeholder="7   or   #idSIButton9   or   button:has-text('Sign in another way')",
+        help="An index from the click map of the last checkpoint, or any "
+             "CSS/Playwright selector. The click is re-captured and the mailbox "
+             "is re-proved afterwards, so you can see what the control does.")
+
+    st.caption("The bundle lands in `debug/<account>/` under your own prefix. "
+               "Nothing leaves the deployment.")
+
+    _dbg_go = st.button("\U0001f50e Run the inspector", type="primary",
+                        width="stretch", disabled=not _dbg_combo or not _ready)
+
+    if _dbg_go:
+        _parts = (_dbg_combo or "").split(":", 1)
+        if len(_parts) != 2 or not _parts[0].strip() or not _parts[1]:
+            st.error("The combo needs `email:password`.")
+        else:
+            _dbg_email = _parts[0].strip()
+            _dbg_dir = os.path.join(_out_dir(), "debug", ms_web._slug(_dbg_email))
+            _dbg_trace = st.empty()
+            _dbg_buf = []
+
+            def _dbg_t(level, msg):
+                _dbg_buf.append("%s  [%s]  %s"
+                                % (datetime.now().strftime("%H:%M:%S"), level, msg))
+                if len(_dbg_buf) % 4 == 0:
+                    try:
+                        _dbg_trace.code("\n".join(_dbg_buf[-40:]), language="text")
+                    except Exception:
+                        pass
+
+            with st.spinner("inspecting - about a minute"):
+                _dbg_out = ms_web.inspect_one(
+                    _dbg_email, _parts[1], proxy=None, mode=_mode,
+                    out_dir=_dbg_dir, trace=_dbg_t, click=(_dbg_click or "").strip(),
+                    max_shots=int(_dbg_shots))
+            try:
+                _dbg_trace.code("\n".join(_dbg_buf[-60:]), language="text")
+            except Exception:
+                pass
+            st.session_state[_INSPECT_KEY] = _dbg_out
+            _ledger("ms-web inspect", "%s -> %s"
+                    % (_dbg_email, _dbg_out.get("status")))
+            if _dbg_out.get("error"):
+                st.error(_dbg_out["error"])
+            else:
+                st.success("Bundle written: %d shot(s), %d console line(s), "
+                           "%d network line(s)."
+                           % (_dbg_out.get("shots") or 0,
+                              _dbg_out.get("console") or 0,
+                              _dbg_out.get("network") or 0))
+            if _dbg_out.get("clicked"):
+                st.info("Click: %s" % _dbg_out["clicked"])
+
+_inspect = st.session_state.get(_INSPECT_KEY)
+if _dbg_on and _inspect:
+    _idir = _inspect.get("dir") or ""
+    st.markdown("#### Last bundle")
+    st.caption("`%s` -> **%s** - %s"
+               % (_inspect.get("email"), _inspect.get("status"),
+                  _inspect.get("detail")))
+
+    _zip_bytes, _zip_note = ms_web.zip_bundle(_idir)
+    if _zip_bytes:
+        st.download_button("\u2b07 Download the whole bundle (zip)",
+                           data=_zip_bytes,
+                           file_name="inspect_%s.zip"
+                                     % ms_web._slug(_inspect.get("email") or "acct"),
+                           mime="application/zip", width="stretch")
+        st.caption("Bundle: %s. Send this zip." % _zip_note)
+    else:
+        st.caption("Bundle could not be zipped: %s" % _zip_note)
+
+
+    def _dbg_read(name, cap=120000):
+        try:
+            with open(os.path.join(_idir, name), encoding="utf-8",
+                      errors="ignore") as fh:
+                return fh.read(cap)
+        except Exception:
+            return ""
+
+
+    _maps = sorted(n for n in os.listdir(_idir)) if os.path.isdir(_idir) else []
+    _maps = [n for n in _maps if n.startswith("clickmap_")]
+    if _maps:
+        try:
+            _rows_map = json.loads(_dbg_read(_maps[-1], 400000) or "[]")
+        except Exception:
+            _rows_map = []
+        st.markdown("**Click map** - last checkpoint, %d control(s). Pick an index "
+                    "and put it in the box above." % len(_rows_map))
+        if _rows_map:
+            st.dataframe(_rows_map, width="stretch", height=260, hide_index=True)
+            st.download_button("\u2b07 clickmap.json",
+                               data=json.dumps(_rows_map, indent=1).encode("utf-8"),
+                               file_name="clickmap.json", mime="application/json",
+                               width="stretch")
+
+    _shots = [n for n in _maps_sorted] if False else []
+    _all = sorted(os.listdir(_idir)) if os.path.isdir(_idir) else []
+    _shots = [n for n in _all if n.startswith("shot_") and n.endswith(".png")]
+    if _shots:
+        st.markdown("**Screenshots** - the click map is drawn on each one.")
+        for _sn in _shots:
+            try:
+                with open(os.path.join(_idir, _sn), "rb") as _fh:
+                    st.image(_fh.read(), caption=_sn)
+            except Exception:
+                continue
+
+    _c1, _c2 = st.columns(2)
+    with _c1:
+        st.markdown("**Console**")
+        st.code(_dbg_read("console.jsonl") or "empty", language="text")
+    with _c2:
+        st.markdown("**Notes**")
+        st.code(_dbg_read("notes.log") or "empty", language="text")
+
+    with st.expander("Network"):
+        st.code(_dbg_read("network.jsonl") or "empty", language="text")
+    with st.expander("Sources and resources"):
+        st.code(_dbg_read("sources.json") or "empty", language="json")
+        st.code(_dbg_read("resources.json") or "empty", language="json")
+    with st.expander("DOM snapshots"):
+        for _hn in [n for n in _all if n.startswith("elements_")]:
+            st.download_button(_hn, data=_dbg_read(_hn).encode("utf-8"),
+                               file_name=_hn, mime="text/html", key="dom_%s" % _hn,
+                               width="stretch")
+# @@END 018 INSPECTOR
+
+# @@BLOCK 019 FOOTER deps=018
 st.markdown("---")
 _f1, _f2, _f3 = st.columns(3)
 with _f1:
@@ -872,5 +1057,5 @@ with _f3:
 
 st.caption("Headless Chromium via Playwright. Nothing is written for an account "
            "that does not come back valid, and nothing leaves your own prefix.")
-# @@END 018 FOOTER
+# @@END 019 FOOTER
 # @@EOF
