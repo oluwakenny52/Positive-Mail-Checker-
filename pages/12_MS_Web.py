@@ -819,19 +819,33 @@ if _uploads is not None and st.button("Test this session", width="stretch"):
 
 # @@BLOCK 017 NOTES deps=016
 st.markdown("---")
-with st.expander("\u2139 What each verdict means"):
+with st.expander("\u2139 What each verdict means, and what it does not"):
     st.markdown(
         "| verdict | meaning |\n| --- | --- |\n"
         "| **valid** | password accepted **and** the mailbox opened with no login "
         "form. Cookies exported. |\n"
-        "| **2FA** | password accepted, a second factor is demanded and the "
-        "mailbox did not open. The password is proven. |\n"
-        "| **invalid** | password rejected, or no such account. |\n"
+        "| **2FA** | password accepted and a **real** second factor is demanded - "
+        "a code, an approval, an authenticator. The mailbox did not open, so the "
+        "password is proven and the factor is not. |\n"
+        "| **invalid** | password refused on **two independent attempts**. |\n"
         "| **locked** | locked, suspended, blocked, or unusual-activity. |\n"
         "| **error** | transport, timeout, browser or proxy. Not an account "
         "fact - read the trace, then re-run. |\n\n"
-        "A 2FA result is not a failure. It is the correct answer for an account "
-        "with a second factor, and the password behind it is confirmed."
+        "**A rejection is retried once, on a fresh page load.** A web sign-in can "
+        "be refused for a lost form POST or a risk-engine verdict rather than the "
+        "password, so one refusal is not a verdict. The detail says `(confirmed on "
+        "2 attempts)` when both refused.\n\n"
+        "**\"Recovery nudge\" is not 2FA.** *Help us protect your account* appears "
+        "after a correct password and the mailbox opens straight through it. It is "
+        "its own signal now, so a valid account is never described as needing a "
+        "second factor.\n\n"
+        "**How to confirm a valid session independently of this page.** Take the "
+        "`_cookies.txt` file and run:\n\n"
+        "```\ncurl -s -b cookies.txt -A \"Mozilla/5.0 (Windows NT 10.0; Win64; "
+        "x64) AppleWebKit/537.36 (KHTML, like Gecko) Chrome/121.0.0.0 Safari/537.36\" "
+        "https://outlook.live.com/mail/0/ | head -c 400\n```\n\n"
+        "A signed-in response carries no `login.live.com` redirect. The cookies "
+        "that prove it are `__Host-MSAAUTH` and `amsc`; `MUID` is only a device id."
     )
 # @@END 017 NOTES
 
