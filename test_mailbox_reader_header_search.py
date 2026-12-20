@@ -111,13 +111,16 @@ class MailboxReaderHeaderSearchTests(unittest.TestCase):
     def test_text_candidates_are_verified_against_headers(self):
         mail = _CandidateMail()
         logs = []
+        progress = []
         result = _imap_header_search_candidates(
-            mail, "Order", "Order", logs.append
+            mail, "Order", "Order", logs.append, progress.append
         )
         self.assertEqual(result, [b"2", b"3"])
         self.assertEqual(mail.search_calls, [("TEXT", '"Order"')])
         self.assertEqual(len(mail.fetch_calls), 1)
         self.assertIn("3 candidate message(s)", "\n".join(logs))
+        self.assertIn("Checking 3 possible header matches...", progress)
+        self.assertTrue(any("3/3 candidates" in message for message in progress))
 
     def test_empty_server_candidate_set_returns_without_fetching(self):
         mail = _CandidateMail()

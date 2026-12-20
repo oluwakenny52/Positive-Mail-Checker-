@@ -3139,7 +3139,8 @@ def _imap_search_summary(data):
     return f"{len(ids)} IDs (first: {sample}{suffix})"
 
 
-def _imap_header_search_candidates(mail, query, clean_query, log_func):
+def _imap_header_search_candidates(mail, query, clean_query, log_func,
+                                   progress_callback=None):
     """Use server-side TEXT as a candidate prefilter, then verify headers only."""
     try:
         typ, data = mail.search(None, "TEXT", f'"{clean_query}"')
@@ -3157,6 +3158,10 @@ def _imap_header_search_candidates(mail, query, clean_query, log_func):
 
     log_func(f"  ├─ [HEADERS PREFILTER] Server narrowed the search to "
              f"{len(candidate_ids)} candidate message(s); verifying headers.")
+    if progress_callback:
+        progress_callback(
+            f"Checking {len(candidate_ids):,} possible header matches..."
+        )
     matched_ids = set()
     query_lower = query.lower()
 
@@ -3208,9 +3213,16 @@ def _imap_header_search_candidates(mail, query, clean_query, log_func):
                     )
             _record(mid, payload)
         if chunk_number == 1 or chunk_number % 10 == 0 or chunk_number == len(chunks):
+            checked_count = min(chunk_number * 250, len(candidate_ids))
+            elapsed = time.perf_counter() - header_started
             log_func(f"  ├─ [HEADERS PREFILTER PROGRESS] {min(chunk_number * 250, len(candidate_ids))}/"
                      f"{len(candidate_ids)} candidates checked in "
-                     f"{time.perf_counter() - header_started:.1f}s.")
+                     f"{elapsed:.1f}s.")
+            if progress_callback:
+                progress_callback(
+                    f"Checking headers: {checked_count:,}/{len(candidate_ids):,} "
+                    f"candidates ({elapsed:.0f}s)"
+                )
 
     ordered_ids = sorted(matched_ids, key=lambda value: int(value))
     log_func(f"  ├─ [HEADERS PREFILTER] Verified {len(ordered_ids)} header match(es) "
@@ -3218,7 +3230,8 @@ def _imap_header_search_candidates(mail, query, clean_query, log_func):
     return ordered_ids
 
 
-def _execute_single_imap_search_safely(mail, field_cmd: str, query_term: str, log_func):
+def _execute_single_imap_search_safely(mail, field_cmd: str, query_term: str,
+                                       log_func, progress_callback=None):
     clean_q = re.sub(r'([\\(){}\"\[\]])', r'\\\1', query_term).strip()
     f_cmd = field_cmd.upper()
 
@@ -3239,7 +3252,9 @@ def _execute_single_imap_search_safely(mail, field_cmd: str, query_term: str, lo
             log_func(f"  │   └─ ⚠️ {strat_name} Failed: {ex}")
 
     if f_cmd == "HEADERS":
-        header_matches = _imap_header_search_candidates(mail, query_term, clean_q, log_func)
+        header_matches = _imap_header_search_candidates(
+            mail, query_term, clean_q, log_func, progress_callback
+        )
         if header_matches is not None:
             return "OK_FALLBACK", [b" ".join(header_matches)]
 
@@ -3303,7 +3318,8 @@ def _execute_single_imap_search_safely(mail, field_cmd: str, query_term: str, lo
     return "NO", [b""]
 
 
-def execute_imap_search_safely(mail, field_cmd, query_term: str, log_func):
+def execute_imap_search_safely(mail, field_cmd, query_term: str, log_func,
+                               progress_callback=None):
     fields = [field_cmd] if isinstance(field_cmd, str) else field_cmd
     fields = _normalize_search_fields(fields)
     matched_ids = set()
@@ -3312,7 +3328,9 @@ def execute_imap_search_safely(mail, field_cmd, query_term: str, log_func):
     for field in fields:
         field_started = time.perf_counter()
         log_func(f"  ├─ [FIELD SEARCH] Searching {field} for '{query_term}'")
-        typ, data = _execute_single_imap_search_safely(mail, field, query_term, log_func)
+        typ, data = _execute_single_imap_search_safely(
+            mail, field, query_term, log_func, progress_callback
+        )
         field_elapsed = time.perf_counter() - field_started
         if typ in ("OK", "OK_FALLBACK"):
             successful = True
@@ -3424,7 +3442,8 @@ _SOCKET_DEAD = (socket.timeout, TimeoutError, OSError, imaplib.IMAP4.abort, imap
 def fetch_messages_paginated(mail, email_addr, password_val, host_val, target_folders: List[str],
                             search_query: str = "", search_field: str = "TEXT", mode: str = "SEARCH",
                             page_size: int = 15, page_number: int = 1, sort_order: str = "Newest First",
-                            log_target: str = "DEBUG", defer_search_bodies: bool = False):
+                            log_target: str = "DEBUG", defer_search_bodies: bool = False,
+                            progress_callback=None):
     if log_target == "SEARCH":
         st.session_state.search_diag_logs = []
         log_func = search_log
@@ -3461,7 +3480,15 @@ def fetch_messages_paginated(mail, email_addr, password_val, host_val, target_fo
     _cache_pause()
     try:
         collected = []
-        for f_label in target_folders:
+        for folder_index, f_label in enumerate(target_folders, 1):
+            folder_progress = (
+                lambda message: progress_callback(f"{f_label}: {message}")
+                if progress_callback else None
+            )
+            if progress_callback:
+                progress_callback(
+                    f"Searching folder {folder_index}/{len(target_folders)}: {f_label}"
+                )
             real_imap_folder = get_imap_path(f_label)
             real_imap_encoded = encode_imap_utf7(real_imap_folder)
             log_func(f"\n📂 [PROCESSING FOLDER] Label='{f_label}' -> IMAP Path='{real_imap_folder}' (Encoded: '{real_imap_encoded}')")
@@ -3491,7 +3518,9 @@ def fetch_messages_paginated(mail, email_addr, password_val, host_val, target_fo
                             matched_ids_set = set()
                             for t_idx, term in enumerate(terms[:max_terms], 1):
                                 log_func(f"  │   ├─ [Term #{t_idx}/{min(len(terms), max_terms)}]: '{term}'")
-                                sub_typ, sub_data = execute_imap_search_safely(mail, field_cmd, term, log_func)
+                                sub_typ, sub_data = execute_imap_search_safely(
+                                    mail, field_cmd, term, log_func, folder_progress
+                                )
                                 if sub_typ in ("OK", "OK_FALLBACK") and sub_data and sub_data[0]:
                                     found_ids = (sub_data[0] or b"").split()
                                     matched_ids_set.update(found_ids)
@@ -3500,7 +3529,9 @@ def fetch_messages_paginated(mail, email_addr, password_val, host_val, target_fo
                             data = [b" ".join(sorted(matched_ids_set, key=lambda x: int(x)))]
                         else:
                             log_func(f"  ├─ [SINGLE-TERM SEARCH] Querying term: '{clean_query}' via fields {field_cmd}")
-                            typ, data = execute_imap_search_safely(mail, field_cmd, clean_query, log_func)
+                            typ, data = execute_imap_search_safely(
+                                mail, field_cmd, clean_query, log_func, folder_progress
+                            )
 
                     log_func(f"  ├─ [IMAP SEARCH RESPONSE] Status: '{typ}' | "
                              f"Results: {_imap_search_summary(data)}")
@@ -3512,6 +3543,11 @@ def fetch_messages_paginated(mail, email_addr, password_val, host_val, target_fo
                     log_func(f"  ├─ [FOLDER MATCHES] '{f_label}' returned {len(ids)} IDs.")
                     log_func(f"  └─ [FOLDER TIMING] '{f_label}': "
                              f"{time.perf_counter() - folder_started:.2f}s")
+                    if progress_callback:
+                        progress_callback(
+                            f"Finished {f_label}: {len(ids):,} match(es) "
+                            f"({folder_index}/{len(target_folders)} folders)"
+                        )
                     for mid in ids:
                         collected.append((f_label, mid))
                     break
@@ -5379,7 +5415,15 @@ if hub_search_open:
     )
     defer_search_bodies = not search_blacklist_active
 
-    search_page_size = st.slider("Search Results Page Size", 5, 200, key="search_page_size_slider")
+    search_page_size = st.slider(
+        "Search Results Page Size", 5, 200, key="search_page_size_slider",
+        help="Controls how many matching messages are displayed after the mailbox search. "
+             "It does not limit how many folders or messages must be checked.",
+    )
+    st.caption(
+        f"This search will check all {len(search_scope_choice)} selected folder(s). "
+        "Unselect folders in Search Scope Option to narrow the scan."
+    )
 
     if st.button("🔍 Execute Keyword Search", type="primary", width="stretch", key="deep_search_btn"):
         host = resolve_active_host(active_email)
@@ -5392,18 +5436,30 @@ if hub_search_open:
         elif not search_scope_choice:
             st.warning("Please select at least one folder for Search Scope Option.")
         else:
+            search_status = None
             try:
                 target_scope = search_scope_choice
                 effective_search_fields = _normalize_search_fields(search_field_choice)
-                with st.spinner(
-                    f"Scanning target mailboxes ({len(target_scope)} folder/s) for "
-                    f"[{', '.join(effective_search_fields)}: '{search_query_input.strip()}']..."
-                ):
+                st.session_state.search_messages = []
+                st.session_state.search_total_matched_count = 0
+                st.session_state.search_page_rows = 0
+                st.session_state.search_current_page = 1
+                save_session_cache()
+                with st.status(
+                    f"Searching {len(target_scope)} selected folder(s) for "
+                    f"[{', '.join(effective_search_fields)}: "
+                    f"'{search_query_input.strip()}']...",
+                    expanded=True,
+                ) as search_status:
+                    def _search_progress(message):
+                        search_status.update(label=message, state="running")
+
                     mail = get_active_mail(active_email, active_password, host)
                     msgs = fetch_messages_paginated(
                         mail, active_email, active_password, host, target_scope, search_query_input, search_field_choice,
                         mode="SEARCH", page_size=search_page_size, page_number=1, sort_order=sort_order,
-                        log_target="SEARCH", defer_search_bodies=defer_search_bodies
+                        log_target="SEARCH", defer_search_bodies=defer_search_bodies,
+                        progress_callback=_search_progress,
                     )
                     st.session_state.search_messages = msgs
                     st.session_state.search_current_page = 1
@@ -5413,9 +5469,17 @@ if hub_search_open:
                     st.session_state["search_exec_field"] = search_field_choice
                     save_session_cache()
                     log(f"Search found {st.session_state.search_total_matched_count} total matches across target scope.")
+                    search_status.update(
+                        label=f"Search complete: "
+                              f"{st.session_state.search_total_matched_count:,} match(es) "
+                              f"across {len(target_scope)} folder(s)",
+                        state="complete",
+                    )
                     flash(f"Search complete. Found {st.session_state.search_total_matched_count} match(es).")
                     st.rerun()
             except Exception as e:
+                if search_status is not None:
+                    search_status.update(label=f"Search failed: {e}", state="error")
                 st.error(str(e))
 
     st.markdown("#### ✉️ Search Results Message Stream")
