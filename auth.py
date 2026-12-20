@@ -250,10 +250,17 @@ def user_dir(name=""):
 PAGE_ADMIN = "11_Admin.py"
 PAGE_ORDER = ("1_Notifications.py", "2_Diagnostics.py", "3_Mailbox_Reader.py",
               "4_Downloads.py", "5_Blocks.py", "6_User_Guide.py", "7_Logs.py",
-              "8_Breach.py", "9_AI.py", "10_Debug.py", PAGE_ADMIN)
-# The three that ship enabled. Everything else ships disabled, and the Admin page
+              "8_Breach.py", "9_AI.py", "10_Debug.py", "12_MS_Web.py", PAGE_ADMIN)
+# The four that ship enabled. Everything else ships disabled, and the Admin page
 # can never be disabled - it is the only way back to this panel.
-PAGE_DEFAULT_ON = frozenset({"3_Mailbox_Reader.py", "4_Downloads.py", PAGE_ADMIN})
+#
+# v13.86: 12_MS_Web.py joins this set. The pair must move TOGETHER or the
+# arithmetic in block 005 breaks: PAGE_DEFAULT_DISABLED is derived as
+# PAGE_ORDER minus PAGE_DEFAULT_ON, so a page added to the order alone grows the
+# disabled set by one and both "eight pages" and "every page but the four" go
+# red. 12 entries - 4 on = 8 off, unchanged.
+PAGE_DEFAULT_ON = frozenset({"3_Mailbox_Reader.py", "4_Downloads.py",
+                             "12_MS_Web.py", PAGE_ADMIN})
 PAGE_DEFAULT_DISABLED = tuple(p for p in PAGE_ORDER if p not in PAGE_DEFAULT_ON)
 
 
@@ -1290,7 +1297,7 @@ def _selftest() -> None:
           lambda: PAGE_ADMIN not in PAGE_DEFAULT_DISABLED)
     check("the default set covers eight pages",
           lambda: len(PAGE_DEFAULT_DISABLED) == 8)
-    check("the default set is every page but the three",
+    check("the default set is every page but the four",
           lambda: set(PAGE_DEFAULT_DISABLED)
           == set(PAGE_ORDER) - set(PAGE_DEFAULT_ON))
     check("on and disabled never overlap",
@@ -1319,6 +1326,15 @@ def _selftest() -> None:
           lambda: "mailbox_reader" in _nav_tokens(["3_Mailbox_Reader.py"]))
     check("nav token skips admin", lambda: _nav_tokens([PAGE_ADMIN]) == [])
     check("nav token skips junk", lambda: _nav_tokens([None, 7]) == [])
+    # v13.86: the new page must be ON by default and must never hide itself.
+    check("the ms web page ships enabled",
+          lambda: "12_MS_Web.py" in PAGE_DEFAULT_ON)
+    check("the ms web page is not in the disabled set",
+          lambda: "12_MS_Web.py" not in PAGE_DEFAULT_DISABLED)
+    check("the ms web page sits before admin",
+          lambda: PAGE_ORDER.index("12_MS_Web.py") < PAGE_ORDER.index(PAGE_ADMIN))
+    check("nav token for the ms web page is ms_web",
+          lambda: _nav_tokens(["12_MS_Web.py"]) == ["ms_web"])
 
     # ---- the unlock mark ------------------------------------------------
     # Art, wrapper, hold and the render path are four separate facts, so a
