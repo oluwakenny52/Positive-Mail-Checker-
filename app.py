@@ -16898,11 +16898,7 @@ def _kw_pop_scan(mail, words, limit, fields, trace):
     except Exception as e:
         trace("ERR", "list", "%s: %s" % (type(e).__name__, e))
         return hits, "the server would not list the mailbox", KW_STATE_UNSCANNED
-    nums = []
-    for ln in (_lines or []):
-        _p = str(ln).split()
-        if _p and _p[0].isdigit():
-            nums.append(int(_p[0]))
+    nums = mailsearch._pop_message_numbers(_lines)
     if not nums:
         _rung = str(getattr(mail, "_kw_rung", "") or "")
         trace("INFO", "folder", "POP3 INBOX is empty")

@@ -34,6 +34,12 @@ class _FakeMail:
 
 
 class KeywordHeaderSearchTests(unittest.TestCase):
+    def test_pop3_message_numbers_accept_bytes_and_text(self):
+        self.assertEqual(
+            mailsearch._pop_message_numbers([b"1 1200", "2 900", b"."]),
+            [1, 2],
+        )
+
     def test_all_headers_finds_custom_header(self):
         hits, note = mailsearch.search(
             _FakeMail(), "INBOX", "ZXQ-918",

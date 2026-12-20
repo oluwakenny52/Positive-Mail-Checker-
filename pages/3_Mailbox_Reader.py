@@ -1106,6 +1106,16 @@ def _ui_search_fields(value):
               if isinstance(item, str) and item in _SEARCH_FIELD_OPTIONS]
     return list(dict.fromkeys(fields))
 
+
+def _normalize_search_fields(value):
+    fields = _ui_search_fields(value)
+    if "TEXT" in fields:
+        return ["TEXT"]
+    if "HEADERS" in fields:
+        fields = [field for field in fields
+                  if field not in ("SUBJECT", "FROM", "TO", "CC", "BCC")]
+    return fields or ["TEXT"]
+
 # otp_category_select is a LIST but not of folders, so _ui_list() cannot validate
 # it against _ui_folder_options() - every category name would be filtered out and
 # the selection lost. It gets its own option tuple and its own restore.
@@ -3130,17 +3140,26 @@ def _execute_single_imap_search_safely(mail, field_cmd: str, query_term: str, lo
 
 def execute_imap_search_safely(mail, field_cmd, query_term: str, log_func):
     fields = [field_cmd] if isinstance(field_cmd, str) else field_cmd
-    fields = _ui_search_fields(fields) or ["TEXT"]
+    fields = _normalize_search_fields(fields)
     matched_ids = set()
     successful = False
 
     for field in fields:
+        field_started = time.perf_counter()
         log_func(f"  ├─ [FIELD SEARCH] Searching {field} for '{query_term}'")
         typ, data = _execute_single_imap_search_safely(mail, field, query_term, log_func)
+        field_elapsed = time.perf_counter() - field_started
         if typ in ("OK", "OK_FALLBACK"):
             successful = True
             if data and data[0]:
-                matched_ids.update((data[0] or b"").split())
+                field_ids = (data[0] or b"").split()
+                matched_ids.update(field_ids)
+                log_func(f"  │   └─ [FIELD TIMING] {field}: {field_elapsed:.2f}s, "
+                         f"{len(field_ids)} match(es)")
+            else:
+                log_func(f"  │   └─ [FIELD TIMING] {field}: {field_elapsed:.2f}s, 0 matches")
+        else:
+            log_func(f"  │   └─ [FIELD TIMING] {field}: {field_elapsed:.2f}s, search failed")
 
     ordered_ids = sorted(matched_ids, key=lambda value: int(value))
     return ("OK" if successful else "NO"), [b" ".join(ordered_ids)]
@@ -3217,6 +3236,7 @@ def fetch_messages_paginated(mail, email_addr, password_val, host_val, target_fo
             real_imap_folder = get_imap_path(f_label)
             real_imap_encoded = encode_imap_utf7(real_imap_folder)
             log_func(f"\n📂 [PROCESSING FOLDER] Label='{f_label}' -> IMAP Path='{real_imap_folder}' (Encoded: '{real_imap_encoded}')")
+            folder_started = time.perf_counter()
 
             _attempts = 0
             while True:
@@ -3233,7 +3253,7 @@ def fetch_messages_paginated(mail, email_addr, password_val, host_val, target_fo
                         log_func("  ├─ [EXECUTING COMMAND] mail.search(None, 'ALL')")
                         typ, data = mail.search(None, "ALL")
                     else:
-                        field_cmd = _ui_search_fields(search_field)
+                        field_cmd = _normalize_search_fields(search_field)
                         terms = clean_query.split()
 
                         if len(terms) > 1:
@@ -3260,6 +3280,8 @@ def fetch_messages_paginated(mail, email_addr, password_val, host_val, target_fo
                         ids = list(reversed(ids))
 
                     log_func(f"  ├─ [FOLDER MATCHES] '{f_label}' returned {len(ids)} IDs.")
+                    log_func(f"  └─ [FOLDER TIMING] '{f_label}': "
+                             f"{time.perf_counter() - folder_started:.2f}s")
                     for mid in ids:
                         collected.append((f_label, mid))
                     break
@@ -4317,11 +4339,23 @@ if st.button("Connect & Discover Folders", type="primary", width="stretch"):
         last, connected_host, folders, success = "no host", "", ["INBOX"], False
         test_mail = None
 
-        with st.spinner(f"Connecting to {acc_email} and discovering folders..."):
+        connect_started = time.perf_counter()
+        login_elapsed = 0.0
+        folder_list_elapsed = 0.0
+        with st.status(f"Connecting to {acc_email} and discovering folders...",
+                       expanded=True) as connect_status:
             for host in hosts:
                 try:
+                    connect_status.update(label=f"Connecting to {host}...")
+                    login_started = time.perf_counter()
                     test_mail = open_mail(acc_email, acc_pass, host)
+                    login_elapsed = time.perf_counter() - login_started
+                    connect_status.update(
+                        label=f"Connected to {host} in {login_elapsed:.1f}s; listing folders..."
+                    )
+                    folder_list_started = time.perf_counter()
                     folders = list_folders(test_mail, email_addr=acc_email, host_val=host)
+                    folder_list_elapsed = time.perf_counter() - folder_list_started
                     connected_host = host
                     success = True
                     break
@@ -4342,6 +4376,13 @@ if st.button("Connect & Discover Folders", type="primary", width="stretch"):
                             pass
 
         if success:
+            connect_status.update(
+                label=(f"Connected to {connected_host}: login {login_elapsed:.1f}s, "
+                       f"folder discovery {folder_list_elapsed:.1f}s, "
+                       f"total {time.perf_counter() - connect_started:.1f}s"),
+                state="complete",
+                expanded=False,
+            )
             combo = f"{acc_email}:{acc_pass}"
             _combo_key = f"{combo}@{connected_host}:{st.session_state.app_config.get('imap_port', 993)}"
             if st.session_state.active_mail and st.session_state.get("connected_account_combo") != _combo_key:
@@ -4356,9 +4397,15 @@ if st.button("Connect & Discover Folders", type="primary", width="stretch"):
             st.session_state.mb_folders = folders
             save_session_cache()
             log(f"Discovered {len(folders)} folders via {connected_host}")
-            flash(f"Connected: {connected_host} ({len(folders)} folders) — path: {_conn_path()}")
+            flash(f"Connected: {connected_host} ({len(folders)} folders) — path: {_conn_path()}; "
+                  f"login {login_elapsed:.1f}s, folder discovery {folder_list_elapsed:.1f}s")
             st.rerun()
         else:
+            connect_status.update(
+                label=f"Connection failed after {time.perf_counter() - connect_started:.1f}s: {last}",
+                state="error",
+                expanded=True,
+            )
             _tail = f" — {_untried} more host(s) untried" if _untried else ""
             if acc_email.split("@")[-1].lower() in ZERO_ACCESS_PROVIDERS:
                 st.error(f"{last}{_tail} — this provider has no standard IMAP endpoint (needs an app password / bridge).")
@@ -4406,6 +4453,7 @@ if st.button("📂 Load Folder Messages", type="primary", width="stretch"):
         st.error("Please connect and load folders first.")
     else:
         try:
+            load_started = time.perf_counter()
             with st.spinner(f"Loading folder '{folder}'..."):
                 mail = get_active_mail(active_email, active_password, host)
                 msgs = fetch_messages_paginated(
@@ -4415,8 +4463,9 @@ if st.button("📂 Load Folder Messages", type="primary", width="stretch"):
                 st.session_state.current_messages = msgs
                 st.session_state.current_page = 1
                 save_session_cache()
-                log(f"Loaded {len(msgs)} messages from folder '{folder}'.")
-                flash(f"Loaded {len(msgs)} messages from '{folder}'.")
+                load_elapsed = time.perf_counter() - load_started
+                log(f"Loaded {len(msgs)} messages from folder '{folder}' in {load_elapsed:.2f}s.")
+                flash(f"Loaded {len(msgs)} messages from '{folder}' in {load_elapsed:.1f}s.")
                 st.rerun()
         except Exception as e:
             st.error(str(e))
@@ -5052,7 +5101,8 @@ if hub_search_open:
             "Search Field Option",
             _SEARCH_FIELD_OPTIONS,
             key="deep_search_field",
-            help="Search matches in any selected field. HEADERS scans all message headers.",
+            help="Search matches in any selected field. HEADERS includes Subject, From, To, CC "
+                 "and BCC, so those selections are redundant when HEADERS is selected.",
         )
 
     search_query_input = st.text_input("Search term or keyword", key="deep_search_query")
@@ -5073,9 +5123,10 @@ if hub_search_open:
         else:
             try:
                 target_scope = search_scope_choice
+                effective_search_fields = _normalize_search_fields(search_field_choice)
                 with st.spinner(
                     f"Scanning target mailboxes ({len(target_scope)} folder/s) for "
-                    f"[{', '.join(search_field_choice)}: '{search_query_input.strip()}']..."
+                    f"[{', '.join(effective_search_fields)}: '{search_query_input.strip()}']..."
                 ):
                     mail = get_active_mail(active_email, active_password, host)
                     msgs = fetch_messages_paginated(

@@ -79,6 +79,18 @@ def _keywords(words):
     return out[:_MAX_KEYWORDS]
 
 
+def _pop_message_numbers(lines):
+    """Parse POP3 LIST entries, which are bytes in Python's poplib."""
+    numbers = []
+    for line in lines or []:
+        if isinstance(line, bytes):
+            line = line.decode("ascii", errors="replace")
+        parts = str(line).split()
+        if parts and parts[0].isdigit():
+            numbers.append(int(parts[0]))
+    return numbers
+
+
 def list_folders(mail):
     r"""(folders, note). \Noselect containers are dropped - they cannot be selected."""
     out = []
