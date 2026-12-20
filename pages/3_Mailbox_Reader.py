@@ -4584,7 +4584,10 @@ if len(active_msgs) > 0 or total_msgs > 0:
 
         for idx, msg in enumerate(active_msgs):
             with st.expander(
-                msg_label(msg, idx), expanded=False, on_change="rerun",
+                msg_label(msg, idx),
+                expanded=False,
+                key=f"main_msg_{idx}_{msg.get('folder', '')}_{msg.get('id', '')}",
+                on_change="rerun",
             ) as message_expander:
                 if not message_expander.open:
                     continue
@@ -4834,7 +4837,10 @@ if hub_otp_open:
 
         for idx, msg in enumerate(otp_msgs):
             with st.expander(
-                msg_label(msg, idx), expanded=False, on_change="rerun",
+                msg_label(msg, idx),
+                expanded=False,
+                key=f"otp_msg_{idx}_{msg.get('folder', '')}_{msg.get('id', '')}",
+                on_change="rerun",
             ) as message_expander:
                 if not message_expander.open:
                     continue
@@ -5054,7 +5060,10 @@ if hub_search_open:
 
         for idx, msg in enumerate(search_msgs):
             with st.expander(
-                msg_label(msg, idx), expanded=False, on_change="rerun",
+                msg_label(msg, idx),
+                expanded=False,
+                key=f"search_msg_{idx}_{msg.get('folder', '')}_{msg.get('id', '')}",
+                on_change="rerun",
             ) as message_expander:
                 if not message_expander.open:
                     continue
