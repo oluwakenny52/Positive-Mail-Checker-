@@ -1076,7 +1076,7 @@ _UI_TEXT = ("otp_custom_kw", "otp_blacklist_kw", "deep_search_query",
             "deep_search_blacklist_kw", "folder_sel", "mv_view", "bot_filter_view",
             "mv_html_contrast")
 
-_UI_PICK = ("otp_search_field", "deep_search_field", "sort_order_sel")
+_UI_PICK = ("otp_search_field", "sort_order_sel")
 
 _UI_NUMS = {
     "ui_font_size": (12, 22, 16),
@@ -1093,6 +1093,18 @@ _UI_NUMS = {
 }
 
 _UI_LISTS = ("otp_scan_scope", "deep_search_scope", "bot_hub_folder_select")
+
+_SEARCH_FIELD_OPTIONS = ("TEXT", "BODY", "SUBJECT", "FROM", "TO", "CC", "BCC", "HEADERS")
+
+
+def _ui_search_fields(value):
+    if isinstance(value, str):
+        value = [value]
+    if not isinstance(value, list):
+        return ["TEXT"]
+    fields = [item for item in value
+              if isinstance(item, str) and item in _SEARCH_FIELD_OPTIONS]
+    return list(dict.fromkeys(fields))
 
 # otp_category_select is a LIST but not of folders, so _ui_list() cannot validate
 # it against _ui_folder_options() - every category name would be filtered out and
@@ -1134,7 +1146,7 @@ _READER_UI_DEFAULTS = {
     "bot_filter_view": "All",
     "mv_html_contrast": "Balanced",
     "otp_search_field": "TEXT",
-    "deep_search_field": "TEXT",
+    "deep_search_field": ["TEXT"],
     "sort_order_sel": "Newest First",
     "ui_font_size": 16,
     "ui_content_scale": 100,
@@ -1273,6 +1285,8 @@ def _ui_reseed() -> None:
     for k in _UI_PICK:
         if k in settings and k not in st.session_state:
             st.session_state[k] = _ui_text(settings.get(k))
+    if "deep_search_field" in settings and "deep_search_field" not in st.session_state:
+        st.session_state["deep_search_field"] = _ui_search_fields(settings.get("deep_search_field"))
     for k, (lo, hi, dflt) in _UI_NUMS.items():
         if k in settings and k not in st.session_state:
             st.session_state[k] = _ui_int(settings.get(k), lo, hi, dflt)
@@ -1331,10 +1345,12 @@ def _reader_ui_restore() -> None:
             if k in settings and k not in st.session_state:
                 st.session_state[k] = _ui_text(settings.get(k))
         # _UI_PICK was in the whitelist but was never restored here, so Scan
-        # Field, Search Field and Sort Order never survived anything at all.
+        # Field and Sort Order never survived anything at all.
         for k in _UI_PICK:
             if k in settings and k not in st.session_state:
                 st.session_state[k] = _ui_text(settings.get(k))
+        if "deep_search_field" in settings and "deep_search_field" not in st.session_state:
+            st.session_state["deep_search_field"] = _ui_search_fields(settings.get("deep_search_field"))
         for k, (lo, hi, dflt) in _UI_NUMS.items():
             if k in settings and k not in st.session_state:
                 st.session_state[k] = _ui_int(settings.get(k), lo, hi, dflt)
@@ -1377,6 +1393,9 @@ def _reader_ui_snapshot() -> dict:
         v = st.session_state.get(k)
         if isinstance(v, str):
             out[k] = v
+    fields = st.session_state.get("deep_search_field")
+    if isinstance(fields, list):
+        out["deep_search_field"] = _ui_search_fields(fields)
     for k in _UI_NUMS:
         v = st.session_state.get(k)
         if isinstance(v, (int, float)):
@@ -3034,15 +3053,16 @@ def should_blacklist_message(msg, blacklist_input) -> bool:
 
 
 # @@BLOCK 026 SEARCH_AND_FETCH deps=025
-def execute_imap_search_safely(mail, field_cmd: str, query_term: str, log_func):
+def _execute_single_imap_search_safely(mail, field_cmd: str, query_term: str, log_func):
     clean_q = re.sub(r'([\\(){}\"\[\]])', r'\\\1', query_term).strip()
     f_cmd = field_cmd.upper()
 
-    for strat_name, search_params in [
+    strategies = [] if f_cmd == "HEADERS" else [
         ("Native Raw Unquoted", f'{f_cmd} {clean_q}'),
         ("Native Raw Quoted", f'{f_cmd} "{clean_q}"'),
         ("CHARSET UTF-8 Raw", f'CHARSET UTF-8 {f_cmd} "{clean_q}"'),
-    ]:
+    ]
+    for strat_name, search_params in strategies:
         log_func(f"  ├─ [SEARCH STRATEGY] Trying: mail.search(None, {repr(search_params)})")
         try:
             typ, data = mail.search(None, search_params)
@@ -3064,12 +3084,21 @@ def execute_imap_search_safely(mail, field_cmd: str, query_term: str, log_func):
             matched_ids = []
             q_lower = query_term.lower()
 
-            if f_cmd == "SUBJECT":
-                fetch_query = "(BODY.PEEK[HEADER.FIELDS (SUBJECT)])"
-            elif f_cmd == "FROM":
-                fetch_query = "(BODY.PEEK[HEADER.FIELDS (FROM)])"
-            else:
+            header_fields = {
+                "SUBJECT": "SUBJECT",
+                "FROM": "FROM",
+                "TO": "TO",
+                "CC": "CC",
+                "BCC": "BCC",
+            }
+            if f_cmd in header_fields:
+                fetch_query = f"(BODY.PEEK[HEADER.FIELDS ({header_fields[f_cmd]})])"
+            elif f_cmd == "HEADERS":
+                fetch_query = "(BODY.PEEK[HEADER])"
+            elif f_cmd == "BODY":
                 fetch_query = "(BODY.PEEK[TEXT])"
+            else:
+                fetch_query = "(BODY.PEEK[])"
 
             chunk_size = 250
             for i in range(0, len(all_ids), chunk_size):
@@ -3097,6 +3126,25 @@ def execute_imap_search_safely(mail, field_cmd: str, query_term: str, log_func):
         log_func(f"  │   └─ ❌ Batched Scan Exception: {ex4}")
 
     return "NO", [b""]
+
+
+def execute_imap_search_safely(mail, field_cmd, query_term: str, log_func):
+    fields = [field_cmd] if isinstance(field_cmd, str) else field_cmd
+    fields = _ui_search_fields(fields) or ["TEXT"]
+    matched_ids = set()
+    successful = False
+
+    for field in fields:
+        log_func(f"  ├─ [FIELD SEARCH] Searching {field} for '{query_term}'")
+        typ, data = _execute_single_imap_search_safely(mail, field, query_term, log_func)
+        if typ in ("OK", "OK_FALLBACK"):
+            successful = True
+            if data and data[0]:
+                matched_ids.update((data[0] or b"").split())
+
+    ordered_ids = sorted(matched_ids, key=lambda value: int(value))
+    return ("OK" if successful else "NO"), [b" ".join(ordered_ids)]
+
 
 def html_to_text(raw_html: str) -> str:
     """Minimal, dependency-free HTML -> text for HTML-only mail."""
@@ -3185,7 +3233,7 @@ def fetch_messages_paginated(mail, email_addr, password_val, host_val, target_fo
                         log_func("  ├─ [EXECUTING COMMAND] mail.search(None, 'ALL')")
                         typ, data = mail.search(None, "ALL")
                     else:
-                        field_cmd = search_field if search_field in ("TEXT", "SUBJECT", "FROM", "BODY") else "TEXT"
+                        field_cmd = _ui_search_fields(search_field)
                         terms = clean_query.split()
 
                         if len(terms) > 1:
@@ -3202,7 +3250,7 @@ def fetch_messages_paginated(mail, email_addr, password_val, host_val, target_fo
                             typ = "OK"
                             data = [b" ".join(sorted(matched_ids_set, key=lambda x: int(x)))]
                         else:
-                            log_func(f"  ├─ [SINGLE-TERM SEARCH] Querying term: '{clean_query}' via field '{field_cmd}'")
+                            log_func(f"  ├─ [SINGLE-TERM SEARCH] Querying term: '{clean_query}' via fields {field_cmd}")
                             typ, data = execute_imap_search_safely(mail, field_cmd, clean_query, log_func)
 
                     log_func(f"  ├─ [IMAP SEARCH RESPONSE] Status: '{typ}' | Raw Bytes: {data}")
@@ -4979,8 +5027,9 @@ if hub_search_open:
         st.session_state["deep_search_query"] = ""
     if "deep_search_blacklist_kw" not in st.session_state:
         st.session_state["deep_search_blacklist_kw"] = "Telegram, spam, scam, promo"
-    if st.session_state.get("deep_search_field") not in ("TEXT", "SUBJECT", "BODY", "FROM"):
-        st.session_state["deep_search_field"] = "TEXT"
+    st.session_state["deep_search_field"] = _ui_search_fields(
+        st.session_state.get("deep_search_field", ["TEXT"])
+    )
     if not isinstance(st.session_state.get("search_page_size_slider"), int):
         st.session_state["search_page_size_slider"] = 15
 
@@ -4999,7 +5048,12 @@ if hub_search_open:
     with s_col1:
         search_scope_choice = st.multiselect("Search Scope Option", search_scope_options, key="deep_search_scope")
     with s_col2:
-        search_field_choice = st.selectbox("Search Field Option", ["TEXT", "SUBJECT", "BODY", "FROM"], key="deep_search_field")
+        search_field_choice = st.multiselect(
+            "Search Field Option",
+            _SEARCH_FIELD_OPTIONS,
+            key="deep_search_field",
+            help="Search matches in any selected field. HEADERS scans all message headers.",
+        )
 
     search_query_input = st.text_input("Search term or keyword", key="deep_search_query")
     search_blacklist_input = st.text_input("Blacklist Keywords (comma-separated)", key="deep_search_blacklist_kw")
@@ -5012,12 +5066,17 @@ if hub_search_open:
             st.error("Please connect and load folders first.")
         elif not search_query_input.strip():
             st.warning("Please enter a keyword or search term.")
+        elif not search_field_choice:
+            st.warning("Please select at least one field for Search Field Option.")
         elif not search_scope_choice:
             st.warning("Please select at least one folder for Search Scope Option.")
         else:
             try:
                 target_scope = search_scope_choice
-                with st.spinner(f"Scanning target mailboxes ({len(target_scope)} folder/s) for [{search_field_choice}: '{search_query_input.strip()}']..."):
+                with st.spinner(
+                    f"Scanning target mailboxes ({len(target_scope)} folder/s) for "
+                    f"[{', '.join(search_field_choice)}: '{search_query_input.strip()}']..."
+                ):
                     mail = get_active_mail(active_email, active_password, host)
                     msgs = fetch_messages_paginated(
                         mail, active_email, active_password, host, target_scope, search_query_input, search_field_choice,
