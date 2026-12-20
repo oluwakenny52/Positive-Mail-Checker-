@@ -18,51 +18,64 @@ The login page offers a passkey first and paints "Signing in with your
 passkey... / Verifying ...". Behind that text it awaits
 navigator.credentials.get(), and headless Chromium has no platform
 authenticator to answer it, so the promise never settles and the password input
-is never inserted. Clicking the "Use your password" link therefore races a
-promise that never resolves.
-
-The block is now at the API level, in an init script that runs before any page
-script: the platform authenticator reports unavailable, and credentials.get()
-rejects at once. The page renders the password form on first paint and the
-passkey screen is not built. The link click and the "Sign in another way" route
-are kept as second and third layers, not as the mechanism.
+is never inserted. The block is at the API level, in an init script that runs
+before any page script: the platform authenticator reports unavailable and
+credentials.get() rejects at once. The link click and the "Sign in another way"
+route are kept as second and third layers.
 
 A PASSKEY FAILURE IS NOT A WRONG PASSWORD
 -----------------------------------------
-When the shim rejects the passkey, Microsoft paints "We couldn't sign you in"
-with a "Try again" button. That page says "try again", and the rejection table
-used to hold "try again" - so a passkey account was read as a bad password and
-confirmed invalid. It is its own signal now, and the flow recovers from it by
-taking "Sign in another way" and re-entering the password.
+"We couldn't sign you in" with a **Try again** button, and "Face, fingerprint,
+PIN or security key", both appear AFTER a correct password. They say "try
+again" and "passkey", and the rejection table used to hold "try again" - so a
+passkey account was read as a bad password and confirmed invalid. It is its own
+signal now and the flow recovers by taking the escape and re-entering the
+password. On one of those screens the escape is a link, so it is looked for as a
+button, a link, then text.
 
 PROOF, NOT OPTIMISM
 -------------------
-A password submit is not a verdict. Every outcome except a rejection goes on to
-open the mailbox, and only a mailbox that shows a signed-in marker and HOLDS it
-returns valid. The URL alone is not proof: OWA serves its shell at
-outlook.live.com before any bounce.
+A submit is not a verdict. Every outcome except a rejection opens the mailbox,
+and only a mailbox that shows a signed-in marker and HOLDS it returns valid. The
+URL alone is not proof: OWA serves its shell before any bounce. The goto
+retries, because a navigation fired mid-redirect aborts.
+
+OWA CAN ALSO BOUNCE TO A MARKETING PAGE
+---------------------------------------
+When its silent auth answers interaction_required, `outlook.live.com/mail/0/`
+lands on www.microsoft.com/microsoft-365/outlook and never grows a mailbox. That
+is named as an interstitial, the mail URL is retried once, then it fails fast
+instead of burning thirty seconds on a page that will never change.
 
 THE PROXY GATE
 --------------
-A run through a dead pool reports `error` for every account and proves nothing
-about a single password. So the pool is probed over TCP before the run starts,
-and a pool with nothing alive - or alive below a floor - blocks the start with
-the table on screen. Direct is never blocked: no proxies is a pass.
+TCP over the whole pool, then a real HTTPS request through a sampled slice of
+the survivors. A dead pool, a thin pool, or a sample that cannot proxy at all
+blocks the start. TCP alone is a lie - a socket can open and CONNECT still fail.
+Direct is never blocked.
 
-THE LIVE TRACE
---------------
-Every step, selector, escape attempt, URL change and decision is written to the
-trace panel as it happens, and mirrored to a per-user log file. The trace is the
-first thing on the page because it is the only way to see where a run is when it
-stalls - and a stalled passkey is exactly the failure it was built for.
+NODES ROTATE PER ACCOUNT
+------------------------
+A proxy is fixed at browser launch, so a browser is launched per account. A
+transport failure is retried on another node before it is recorded.
+
+THE LIVE TRACE, AND WHY IT USED TO STALL
+----------------------------------------
+The run's callbacks fire on worker threads, and a bare thread has no Streamlit
+script context - every widget write from there was dropped silently. The trace
+and the progress bar therefore only looked right at the end. A single painter
+thread now owns every widget write: the workers enqueue, the painter drains and
+repaints on a throttle, with the main thread's context attached. The same
+painter feeds the live inspector strip.
 
 THE INSPECTOR
 -------------
-Section 11 is a headless DevTools, off unless switched on. One account, one
-bundle: console, network, DOM snapshots, a numbered click map with a CSS path
-per control, an overlay screenshot per checkpoint, scripts, resources, storage
-keys. A click map index can be replayed, so a control can be pin-pointed
-without a mouse. Zip it and send it.
+Section 11 is a headless DevTools, off unless switched on, and it runs DURING a
+normal batch - one bundle per account that needs one. You choose which streams
+to record (console, network, elements, sources, resources - the first three are
+on) and which FINAL STATUSES deserve screenshots (Valid, 2FA, Invalid, Locked,
+Error, or none at all). Shots are written as they happen so the live strip can
+show them, then pruned for accounts that do not qualify.
 
 WHAT IS WRITTEN, AND WHERE
 --------------------------
@@ -75,6 +88,7 @@ Two people on one deployment share neither.
 import importlib
 import json
 import os
+import queue
 import sys
 import threading
 import time
@@ -202,7 +216,9 @@ import ms_web
 if not (hasattr(ms_web, "run_batch") and hasattr(ms_web, "BLOCK_PASSKEY_JS")
         and hasattr(ms_web, "probe_proxies") and hasattr(ms_web, "pool_health")
         and hasattr(ms_web, "gate_pool") and hasattr(ms_web, "webshare_pull")
-        and hasattr(ms_web, "inspect_one") and hasattr(ms_web, "zip_bundle")):
+        and hasattr(ms_web, "probe_connect") and hasattr(ms_web, "inspect_one")
+        and hasattr(ms_web, "zip_bundle") and hasattr(ms_web, "list_bundles")
+        and hasattr(ms_web, "DEFAULT_CAPTURES")):
     ms_web = importlib.reload(ms_web)
 
 _OWNER_KEY = "_mw_owner"
@@ -242,15 +258,15 @@ def _ensure_chromium():
 
 
 def _out_dir():
-    """Cookie directory for this passkey, resolved on THIS thread.
-
-    user_file() reads st.session_state, and a worker thread has no session, so
-    every path is resolved here and passed down.
-    """
+    """Cookie directory for this passkey, resolved on THIS thread."""
     try:
         return os.path.dirname(auth.user_file(os.path.join("ms_cookies", "x")))
     except Exception:
         return "ms_cookies"
+
+
+def _debug_root():
+    return os.path.join(_out_dir(), "debug")
 
 
 def _trace_file():
@@ -281,35 +297,40 @@ with st.expander("\U0001f4d6 What the passkey does, how it is blocked, and what 
         "**How the passkey is blocked.** Not by clicking. The login page awaits "
         "`navigator.credentials.get()`, which never settles in a headless browser "
         "with no platform authenticator - so the password field is never inserted "
-        "and the screen sits on *Verifying*. An init script now runs before any "
-        "page script: the platform authenticator reports unavailable and "
+        "and the screen sits on *Verifying*. An init script runs before any page "
+        "script: the platform authenticator reports unavailable and "
         "`credentials.get()` rejects at once. The page paints the password form "
         "immediately and never offers a passkey. The **Use your password** link "
         "and **Sign in another way** are kept as a second and third layer.\n\n"
-        "**If the passkey still fails.** Microsoft paints *We couldn't sign you "
-        "in* with a **Try again** button. That is not a wrong password. It has its "
-        "own signal, and the flow takes **Sign in another way** and re-enters the "
-        "password on its own, up to twice, before it calls anything invalid.\n\n"
+        "**If the passkey still fails.** *We couldn't sign you in* with a **Try "
+        "again** button, or *Face, fingerprint, PIN or security key*, is the "
+        "passkey being refused - not the password. The flow takes the escape and "
+        "re-enters the password itself, up to twice, before it calls anything "
+        "invalid. The escape is a link on one of those screens, so it is searched "
+        "as a button, a link, then text.\n\n"
         "**Mode.** `Password only` is the block and is the default. `Allow "
-        "passkey` drops the shim and registers a virtual authenticator instead, "
-        "for the case where a screen ignores both.\n\n"
+        "passkey` drops the shim and registers a virtual authenticator.\n\n"
         "**The proof.** A submit is not a verdict. Every outcome except a "
-        "rejection goes on to open the mailbox, and only a mailbox that shows a "
-        "signed-in marker and holds it for a couple of seconds returns **valid**. "
-        "The URL alone is not proof - OWA serves its shell before any bounce.\n\n"
-        "**The proxy gate.** The pool is probed before the run. A dead or thin "
-        "pool refuses to start, because a run through it proves nothing about a "
-        "single password. Direct is never blocked.\n\n"
-        "**The trace.** Section 6 shows every step live and mirrors it to "
-        "`ms_web_trace.log` under your own prefix. If a run stalls, that panel "
-        "says where.\n\n"
-        "**The files.** Written only for a valid account, only under your "
-        "prefix: `_cookie_editor.json`, `_cookies.txt`, `_key_cookies.json` and "
-        "`_storage_state.json`. Import the JSON in Cookie-Editor, paste, Save, "
-        "reload. Cookies expire - `expirationDate` says when.\n\n"
+        "rejection opens the mailbox, and only a mailbox that shows a signed-in "
+        "marker and holds it returns **valid**. The URL alone is not proof - OWA "
+        "serves its shell before any bounce. The goto retries, because a "
+        "navigation fired mid-redirect aborts.\n\n"
+        "**The marketing bounce.** When OWA's silent auth answers "
+        "*interaction_required* it drops the tab on a microsoft.com page that "
+        "never becomes a mailbox. That is named as an interstitial, retried once, "
+        "then failed fast instead of waiting out the budget.\n\n"
+        "**The proxy gate.** TCP over the pool, then a real HTTPS request through "
+        "a sample of the survivors. A dead pool, a thin pool, or a sample that "
+        "cannot proxy at all refuses to start. Direct is never blocked.\n\n"
+        "**The trace is live.** One painter thread owns every widget write, "
+        "because the run's callbacks are on worker threads and a bare thread has "
+        "no Streamlit context - which is why the trace and the bar used to only "
+        "look right at the end.\n\n"
+        "**The inspector** runs during a normal batch, in section 11, and only "
+        "for the statuses you tick. It is off by default.\n\n"
         "**Limits.** Keep workers at 2-3. A burst from one IP raises Microsoft's "
-        "risk engine and returns captchas. 2FA accounts correctly return **2FA**: "
-        "the password is proven, the factor cannot be answered headlessly."
+        "risk engine. 2FA accounts correctly return **2FA**: the password is "
+        "proven, the factor cannot be answered headlessly."
     )
 # @@END 007 DESCRIPTION
 
@@ -361,7 +382,6 @@ _SOURCES = ("Direct (my IP)", "Merged pool (proxies.txt)",
 
 
 def _user_lines(name):
-    """Lines from one of this passkey's own proxy files. Empty if absent."""
     for cand in (auth.user_file(name), name):
         try:
             if os.path.exists(cand):
@@ -374,7 +394,6 @@ def _user_lines(name):
 
 
 def _secret_value(name):
-    """A secret by name. st.secrets first, the bridged env var second."""
     try:
         val = st.secrets.get(name)
         if val:
@@ -398,11 +417,8 @@ def _as_lines(raw):
         return []
 
 
-# OXYLABS_BASE is literal proxy lines, with OXYLABS_PROXIES as its fallback -
-# block 043 reads them in exactly that order.
 _oxy = _as_lines(_secret_value("OXYLABS_BASE")) or _as_lines(
     _secret_value("OXYLABS_PROXIES"))
-# A WEBSHARE key is an API TOKEN, not user:pass. It has to be pulled.
 _ws_keys = _as_lines(_secret_value("WEBSHARE_KEYS"))
 
 _src = st.radio("Proxy source", _SOURCES, horizontal=True, key="_mw_src", index=0)
@@ -474,17 +490,19 @@ with _p1:
     _sticky = st.toggle("One proxy per account", key="_mw_sticky", value=False,
                         help="On: an account keeps the same node for its whole "
                              "check, so a failure is attributable to that node. "
-                             "Off: the node advances per attempt.")
+                             "Off: a node is taken per account from a rotating "
+                             "cursor.")
 with _p2:
     st.caption("**%d** usable line(s) in play." % len(_good_pool))
 # @@END 009 PROXY
 
 # @@BLOCK 010 POOL_GATE deps=009
 st.markdown("### 4. Proxy health gate")
-st.caption("The pool is probed over TCP before the run starts. A dead or thin "
-           "pool refuses to start, because a run through it reports `error` for "
-           "every account and proves nothing about a single password. Direct is "
-           "never blocked.")
+st.caption("The pool is screened before the run starts: TCP over the whole pool, "
+           "then a real HTTPS request through a sample of the survivors. A dead "
+           "pool, a thin pool, or a sample that cannot proxy at all refuses to "
+           "start - TCP alone is a lie, a socket can open and CONNECT still fail. "
+           "Direct is never blocked.")
 
 _g1, _g2, _g3 = st.columns([0.34, 0.33, 0.33])
 with _g1:
@@ -502,7 +520,6 @@ _health_box = st.empty()
 
 
 def _render_health():
-    """Paint the gate verdict and the table from the stored probe."""
     health = st.session_state.get(_HEALTH_KEY) or {}
     if not health:
         _health_box.caption("Not probed yet. Press Probe, or press Start - the "
@@ -520,6 +537,13 @@ def _render_health():
         _health_box.dataframe(
             [{"proxy": r[0], "ok": r[1], "note": r[2]} for r in rows],
             width="stretch", height=220, hide_index=True)
+    conn = health.get("connect") or []
+    if conn:
+        _health_box.caption("HTTPS sample: **%d of %d** carried a request."
+                            % (health.get("connect_alive") or 0, len(conn)))
+        _health_box.dataframe(
+            [{"sampled proxy": r[0], "ok": r[1], "note": r[2]} for r in conn],
+            width="stretch", height=180, hide_index=True)
 
 
 _render_health()
@@ -557,8 +581,8 @@ if not _ready:
 _s1, _s2 = st.columns([0.5, 0.5])
 with _s1:
     _workers = st.slider("Workers", 1, 4, 2, 1, key="_mw_workers",
-                         help="One browser per worker, one fresh context per "
-                              "account. 2-3 is the sweet spot.")
+                         help="One browser per account, one fresh context. 2-3 "
+                              "is the sweet spot.")
 with _s2:
     _mode_label = st.radio("Passkey mode", ("Password only (block)", "Allow passkey"),
                            key="_mw_mode",
@@ -624,6 +648,24 @@ with _tf2:
 # @@BLOCK 013 RUN deps=012
 st.markdown("### 7. Run")
 
+# The inspector settings live in section 11, which runs AFTER this block, but a
+# widget's value is already in session_state by the time the rerun reaches here.
+_inspect_on = bool(st.session_state.get("_mw_debug"))
+_inspect_caps = st.session_state.get("_mw_dbg_capture") or list(
+    ms_web.DEFAULT_CAPTURES)
+_inspect_statuses = st.session_state.get("_mw_dbg_shots")
+if _inspect_statuses is None:
+    _inspect_statuses = list(ms_web.DEFAULT_SHOT_STATUSES)
+_inspect_max = int(st.session_state.get("_mw_dbg_shots_max") or 10)
+_inspect_only = None
+_only_raw = (st.session_state.get("_mw_dbg_only") or "").strip()
+if _only_raw:
+    _inspect_only = [x.strip() for x in _only_raw.splitlines() if x.strip()]
+
+_inspect_cfg = {"on": _inspect_on, "capture": _inspect_caps,
+                "shot_statuses": _inspect_statuses, "max_shots": _inspect_max,
+                "only": _inspect_only, "root": _debug_root()}
+
 _r1, _r2 = st.columns([0.6, 0.4])
 with _r1:
     _go = st.button("\U0001f511 Check accounts", type="primary", width="stretch",
@@ -639,11 +681,9 @@ if _stop_clicked:
     st.info("Stop asked. Accounts in flight finish their current step.")
 
 if _go:
-    # THE GATE, before anything launches. It probes on its own so a stale table
-    # cannot authorise a run, and it reports even when overridden.
     _blocked = False
     if _gate_on and _good_pool:
-        with st.spinner("gate: probing %d proxy line(s)" % len(_good_pool)):
+        with st.spinner("gate: screening %d proxy line(s)" % len(_good_pool)):
             _health = ms_web.pool_health(_good_pool)
         st.session_state[_HEALTH_KEY] = _health
         _gate_ok, _gate_code, _gate_msg = ms_web.gate_pool(
@@ -667,42 +707,99 @@ if _go:
 
         _bar = st.progress(0.0, text="starting")
         _live = st.empty()
-        _state = {"last_paint": 0.0}
-        _paint_lock = threading.Lock()
+        _live_inspect = st.empty()
+
+        # THE PAINTER. Worker threads have no script context, so every widget
+        # write from a callback used to be dropped. One thread owns them all and
+        # the main thread's context is attached to it.
+        _events = queue.Queue()
+        _paint_stop = threading.Event()
+        _paint_state = {"last_trace": 0.0}
+        _ctx = None
+        try:
+            from streamlit.runtime.scriptrunner import (
+                get_script_run_ctx, add_script_run_ctx)
+            _ctx = get_script_run_ctx()
+        except Exception:
+            get_script_run_ctx = add_script_run_ctx = None
+
+        def _paint_loop():
+            if _ctx is not None and add_script_run_ctx is not None:
+                try:
+                    add_script_run_ctx(threading.current_thread(), _ctx)
+                except Exception:
+                    pass
+            while not _paint_stop.is_set():
+                try:
+                    item = _events.get(timeout=0.25)
+                except queue.Empty:
+                    continue
+                if item is None:
+                    break
+                kind = item[0]
+                try:
+                    if kind == "trace":
+                        now = time.time()
+                        if now - _paint_state["last_trace"] < 0.4:
+                            continue
+                        _paint_state["last_trace"] = now
+                        if _trace_on:
+                            _render_trace()
+                    elif kind == "progress":
+                        _done, _total, _text = item[1], item[2], item[3]
+                        _bar.progress(min(1.0, _done / float(_total or 1)),
+                                      text=_text)
+                        _live.caption(_text)
+                    elif kind == "inspect":
+                        _who, _msg, _shot = item[1], item[2], item[3]
+                        if _shot:
+                            try:
+                                with open(_shot, "rb") as _fh:
+                                    _live_inspect.image(
+                                        _fh.read(),
+                                        caption="%s - %s" % (_who, _msg),
+                                        width=560)
+                            except Exception:
+                                _live_inspect.caption("%s - %s" % (_who, _msg))
+                        else:
+                            _live_inspect.caption("inspecting `%s` - %s"
+                                                  % (_who, _msg))
+                except Exception:
+                    pass
+
+        _painter = threading.Thread(target=_paint_loop, daemon=True)
+        _painter.start()
 
         def _trace_cb(level, msg, who, line):
             with _tlock:
                 _trace.append(line)
                 if len(_trace) > _TRACE_MAX:
                     del _trace[:len(_trace) - _TRACE_MAX]
-            if not _trace_on:
-                return
-            now = time.time()
-            with _paint_lock:
-                if now - _state["last_paint"] < 0.45:
-                    return
-                _state["last_paint"] = now
-            try:
-                _render_trace()
-            except Exception:
-                pass
+            _events.put(("trace",))
 
         def _progress(done, total, email, status):
-            try:
-                _bar.progress(min(1.0, done / float(total)),
-                              text="%d / %d - %s" % (done, total, status))
-                _live.caption("last: `%s` -> **%s**" % (email, status))
-            except Exception:
-                pass
+            _events.put(("progress", done, total,
+                         "%d / %d - %s (%s)" % (done, total, email, status)))
+
+        def _inspect_note(email, msg, shot):
+            _events.put(("inspect", email, msg, shot))
 
         try:
             _rows = ms_web.run_batch(
                 _accounts, workers=_workers, proxies=_good_pool, mode=_mode,
                 sticky=_sticky, out_dir=_dir, progress=_progress, stop=_stop,
-                trace=_trace_cb, trace_path=_tpath)
+                trace=_trace_cb, trace_path=_tpath,
+                inspect=_inspect_cfg, inspect_note=_inspect_note)
         except Exception as _exc:
             _rows = []
             st.error("The run itself raised: %s: %s" % (type(_exc).__name__, _exc))
+
+        _paint_stop.set()
+        _events.put(None)
+        try:
+            _painter.join(2.0)
+        except Exception:
+            pass
 
         st.session_state[_RESULTS_KEY] = _rows
         _bar.progress(1.0, text="finished")
@@ -714,8 +811,7 @@ if _go:
         st.success("Finished. %d account(s): %s"
                    % (len(_rows), ", ".join("%s %d" % (k, v)
                                             for k, v in sorted(_counts.items()))))
-        if _trace_on:
-            _render_trace()
+        _render_trace()
 # @@END 013 RUN
 
 # @@BLOCK 014 RESULTS deps=013
@@ -857,14 +953,18 @@ with st.expander("\u2139 What each verdict means, and what it does not"):
         "| **locked** | locked, suspended, blocked, or unusual-activity. |\n"
         "| **error** | transport, timeout, browser or proxy. Not an account "
         "fact - read the trace, then re-run. |\n\n"
-        "**A rejection is retried once, on a fresh page load.** A web sign-in can "
-        "be refused for a lost form POST or a risk-engine verdict rather than the "
-        "password, so one refusal is not a verdict. The detail says `(confirmed on "
-        "2 attempts)` when both refused.\n\n"
+        "**A rejection is retried once, on a fresh page load.** One refusal is "
+        "not a verdict. The detail says `(confirmed on 2 attempts)` when both "
+        "refused.\n\n"
         "**A passkey failure is not a wrong password.** *We couldn't sign you in* "
-        "with a **Try again** button is the passkey being refused, not the "
-        "password. The flow takes *Sign in another way* and re-enters the password "
-        "itself, up to twice. If it still cannot get through, the mailbox decides.\n\n"
+        "with a **Try again** button, or *Face, fingerprint, PIN or security key*, "
+        "is the passkey being refused. The flow takes the escape and re-enters the "
+        "password itself, up to twice. If it still cannot get through, the mailbox "
+        "decides.\n\n"
+        "**A microsoft.com bounce is not a mailbox.** When OWA's silent auth "
+        "answers *interaction_required* the tab lands on a marketing page. That is "
+        "named as an interstitial and retried once, then failed fast - it used to "
+        "burn the full thirty seconds.\n\n"
         "**\"Recovery nudge\" is not 2FA.** *Help us protect your account* and "
         "*Is your security info still accurate?* appear after a correct password "
         "and the mailbox opens straight through them.\n\n"
@@ -881,157 +981,176 @@ with st.expander("\u2139 What each verdict means, and what it does not"):
 # @@BLOCK 018 INSPECTOR deps=017
 st.markdown("---")
 st.markdown("### 11. Inspector (debug mode)")
-st.caption("A headless DevTools, off unless you switch it on. One account, one "
-           "bundle: console, network, DOM snapshot per step, a numbered click map "
-           "with a CSS path per control, an overlay screenshot per step, scripts, "
-           "resources and storage keys. Zip it and send it.")
+st.caption("A headless DevTools that runs DURING a normal batch, off unless you "
+           "switch it on. It records the streams you pick, and screenshots only "
+           "the statuses you tick. Each account gets its own bundle, zipped for "
+           "download.")
 
 _dbg_on = st.toggle("Debug / inspector mode", key="_mw_debug", value=False,
-                    help="Runs ONE account with the recorder attached and writes "
-                         "a bundle. Slower and heavier than a normal check - use it "
-                         "when a screen does something you did not expect.")
+                    help="Attaches a recorder to every account in the run. Slower "
+                         "and heavier than a normal check - use it when a screen "
+                         "does something you did not expect.")
 
 if _dbg_on:
-    _dbg_default = ("%s:%s" % _accounts[0]) if _accounts else ""
-    _d1, _d2 = st.columns([0.62, 0.38])
+    _dbg_capture = st.multiselect(
+        "What to capture", list(ms_web.CAPTURES),
+        default=[c for c in ms_web.DEFAULT_CAPTURES],
+        key="_mw_dbg_capture",
+        help="Console and network are the cheap, high-value two; elements adds the "
+             "DOM snapshot and the click map. Sources and resources cost a page "
+             "walk on every checkpoint.")
+
+    _dbg_shots = st.multiselect(
+        "Take screenshots for", list(ms_web.STATUSES),
+        default=[s for s in ms_web.DEFAULT_SHOT_STATUSES],
+        key="_mw_dbg_shots",
+        help="Only accounts that END in a ticked status keep their screenshots. "
+             "Tick none and the screenshot path is never touched. Everything else "
+             "is still recorded.")
+
+    _d1, _d2 = st.columns([0.5, 0.5])
     with _d1:
-        _dbg_combo = st.text_input("One combo", value=_dbg_default,
-                                   key="_mw_dbg_combo",
-                                   placeholder="someone@outlook.com:Password1")
+        st.number_input("Max screenshots per account", 1, 24, 10, 1,
+                        key="_mw_dbg_shots_max")
     with _d2:
-        _dbg_shots = st.number_input("Max screenshots", 2, 24, 10, 1,
-                                     key="_mw_dbg_shots")
+        st.caption("**%d** capture stream(s), screenshots for **%d** status(es)."
+                   % (len(st.session_state.get("_mw_dbg_capture") or []),
+                      len(st.session_state.get("_mw_dbg_shots") or [])))
 
-    _dbg_click = st.text_input(
-        "Click after the run (blank = none)", key="_mw_dbg_click",
-        placeholder="7   or   #idSIButton9   or   button:has-text('Sign in another way')",
-        help="An index from the click map of the last checkpoint, or any "
-             "CSS/Playwright selector. The click is re-captured and the mailbox "
-             "is re-proved afterwards, so you can see what the control does.")
+    _dbg_only = st.text_area(
+        "Only these accounts (blank = every account in the run)", height=80,
+        key="_mw_dbg_only", placeholder="someone@outlook.com")
+    st.caption("Bundles land in `debug/<account>/` under your own prefix. Nothing "
+               "leaves the deployment.")
 
-    st.caption("The bundle lands in `debug/<account>/` under your own prefix. "
-               "Nothing leaves the deployment.")
-
-    _dbg_go = st.button("\U0001f50e Run the inspector", type="primary",
-                        width="stretch", disabled=not _dbg_combo or not _ready)
-
-    if _dbg_go:
-        _parts = (_dbg_combo or "").split(":", 1)
-        if len(_parts) != 2 or not _parts[0].strip() or not _parts[1]:
-            st.error("The combo needs `email:password`.")
-        else:
-            _dbg_email = _parts[0].strip()
-            _dbg_dir = os.path.join(_out_dir(), "debug", ms_web._slug(_dbg_email))
-            _dbg_trace = st.empty()
-            _dbg_buf = []
-
-            def _dbg_t(level, msg):
-                _dbg_buf.append("%s  [%s]  %s"
-                                % (datetime.now().strftime("%H:%M:%S"), level, msg))
-                if len(_dbg_buf) % 4 == 0:
-                    try:
-                        _dbg_trace.code("\n".join(_dbg_buf[-40:]), language="text")
-                    except Exception:
-                        pass
-
-            with st.spinner("inspecting - about a minute"):
-                _dbg_out = ms_web.inspect_one(
-                    _dbg_email, _parts[1], proxy=None, mode=_mode,
-                    out_dir=_dbg_dir, trace=_dbg_t, click=(_dbg_click or "").strip(),
-                    max_shots=int(_dbg_shots))
-            try:
-                _dbg_trace.code("\n".join(_dbg_buf[-60:]), language="text")
-            except Exception:
-                pass
-            st.session_state[_INSPECT_KEY] = _dbg_out
-            _ledger("ms-web inspect", "%s -> %s"
-                    % (_dbg_email, _dbg_out.get("status")))
-            if _dbg_out.get("error"):
-                st.error(_dbg_out["error"])
+    with st.expander("Single-account run with a click replay"):
+        _dbg_combo = st.text_input("One combo", key="_mw_dbg_combo",
+                                   placeholder="someone@outlook.com:Password1")
+        _dbg_click = st.text_input(
+            "Click after the run (blank = none)", key="_mw_dbg_click",
+            placeholder="7   or   #idSIButton9   or   button:has-text('Sign in another way')",
+            help="An index from the last click map, or any CSS/Playwright "
+                 "selector. The click is re-captured and the mailbox re-proved.")
+        if st.button("\U0001f50e Run the inspector on this one", width="stretch",
+                     disabled=not _dbg_combo or not _ready):
+            _parts = (_dbg_combo or "").split(":", 1)
+            if len(_parts) != 2 or not _parts[0].strip() or not _parts[1]:
+                st.error("The combo needs `email:password`.")
             else:
-                st.success("Bundle written: %d shot(s), %d console line(s), "
-                           "%d network line(s)."
-                           % (_dbg_out.get("shots") or 0,
-                              _dbg_out.get("console") or 0,
-                              _dbg_out.get("network") or 0))
-            if _dbg_out.get("clicked"):
-                st.info("Click: %s" % _dbg_out["clicked"])
+                _dbg_email = _parts[0].strip()
+                _dbg_dir = os.path.join(_debug_root(), ms_web._slug(_dbg_email))
+                _buf = []
+                _tlog = st.empty()
 
-_inspect = st.session_state.get(_INSPECT_KEY)
-if _dbg_on and _inspect:
-    _idir = _inspect.get("dir") or ""
-    st.markdown("#### Last bundle")
-    st.caption("`%s` -> **%s** - %s"
-               % (_inspect.get("email"), _inspect.get("status"),
-                  _inspect.get("detail")))
+                def _dt(level, msg):
+                    _buf.append("%s  [%s]  %s"
+                                % (datetime.now().strftime("%H:%M:%S"), level, msg))
+                    if len(_buf) % 4 == 0:
+                        try:
+                            _tlog.code("\n".join(_buf[-40:]), language="text")
+                        except Exception:
+                            pass
 
-    _zip_bytes, _zip_note = ms_web.zip_bundle(_idir)
-    if _zip_bytes:
-        st.download_button("\u2b07 Download the whole bundle (zip)",
-                           data=_zip_bytes,
-                           file_name="inspect_%s.zip"
-                                     % ms_web._slug(_inspect.get("email") or "acct"),
-                           mime="application/zip", width="stretch")
-        st.caption("Bundle: %s. Send this zip." % _zip_note)
-    else:
-        st.caption("Bundle could not be zipped: %s" % _zip_note)
+                with st.spinner("inspecting - about a minute"):
+                    _out = ms_web.inspect_one(
+                        _dbg_email, _parts[1], proxy=None, mode=_mode,
+                        out_dir=_dbg_dir, trace=_dt,
+                        click=(_dbg_click or "").strip(),
+                        max_shots=int(st.session_state.get("_mw_dbg_shots_max")
+                                      or 10),
+                        capture=st.session_state.get("_mw_dbg_capture") or (),
+                        shot_statuses=st.session_state.get("_mw_dbg_shots") or ())
+                try:
+                    _tlog.code("\n".join(_buf[-60:]), language="text")
+                except Exception:
+                    pass
+                st.session_state[_INSPECT_KEY] = _out
+                _ledger("ms-web inspect", "%s -> %s"
+                        % (_dbg_email, _out.get("status")))
+                if _out.get("error"):
+                    st.error(_out["error"])
+                else:
+                    st.success("Done: **%s** - %s. %d shot(s) kept of %d taken."
+                               % (_out.get("status"), _out.get("detail"),
+                                  _out.get("shots") or 0,
+                                  _out.get("captured") or 0))
 
+    st.markdown("#### Bundles")
+    _bundles = []
+    for _r in (st.session_state.get(_RESULTS_KEY) or []):
+        if _r.get("inspect"):
+            _bundles.append((_r.get("email"), _r.get("inspect"),
+                             _r.get("status")))
+    _single = st.session_state.get(_INSPECT_KEY)
+    if _single and _single.get("dir"):
+        _bundles.insert(0, (_single.get("email"), _single.get("dir"),
+                            _single.get("status")))
 
-    def _dbg_read(name, cap=120000):
-        try:
-            with open(os.path.join(_idir, name), encoding="utf-8",
-                      errors="ignore") as fh:
-                return fh.read(cap)
-        except Exception:
-            return ""
+    if not _bundles:
+        st.caption("No bundle yet. Run a batch with this on, or use the single "
+                   "run above.")
+    for _b_email, _b_dir, _b_status in _bundles[:40]:
+        _zip_bytes, _zip_note = ms_web.zip_bundle(_b_dir)
+        with st.expander("%s - %s" % (_b_email, _b_status),
+                         expanded=(_b_email == (_single or {}).get("email"))):
+            st.caption("`%s`" % _b_dir)
+            if _zip_bytes:
+                st.download_button(
+                    "\u2b07 Download this bundle (zip)", data=_zip_bytes,
+                    file_name="inspect_%s.zip" % ms_web._slug(_b_email),
+                    mime="application/zip", key="zip_%s" % ms_web._slug(_b_email),
+                    width="stretch")
+            else:
+                st.caption("Could not zip: %s" % _zip_note)
 
+            _all = sorted(os.listdir(_b_dir)) if os.path.isdir(_b_dir) else []
+            _maps = [n for n in _all if n.startswith("clickmap_")]
 
-    _maps = sorted(n for n in os.listdir(_idir)) if os.path.isdir(_idir) else []
-    _maps = [n for n in _maps if n.startswith("clickmap_")]
-    if _maps:
-        try:
-            _rows_map = json.loads(_dbg_read(_maps[-1], 400000) or "[]")
-        except Exception:
-            _rows_map = []
-        st.markdown("**Click map** - last checkpoint, %d control(s). Pick an index "
-                    "and put it in the box above." % len(_rows_map))
-        if _rows_map:
-            st.dataframe(_rows_map, width="stretch", height=260, hide_index=True)
-            st.download_button("\u2b07 clickmap.json",
-                               data=json.dumps(_rows_map, indent=1).encode("utf-8"),
-                               file_name="clickmap.json", mime="application/json",
-                               width="stretch")
+            def _read(_name, _cap=120000):
+                try:
+                    with open(os.path.join(_b_dir, _name), encoding="utf-8",
+                              errors="ignore") as _fh:
+                        return _fh.read(_cap)
+                except Exception:
+                    return ""
 
-    _shots = []
-    _all = sorted(os.listdir(_idir)) if os.path.isdir(_idir) else []
-    _shots = [n for n in _all if n.startswith("shot_") and n.endswith(".png")]
-    if _shots:
-        st.markdown("**Screenshots** - the click map is drawn on each one.")
-        for _sn in _shots:
-            try:
-                with open(os.path.join(_idir, _sn), "rb") as _fh:
-                    st.image(_fh.read(), caption=_sn)
-            except Exception:
-                continue
+            if _maps:
+                try:
+                    _map_rows = json.loads(_read(_maps[-1], 400000) or "[]")
+                except Exception:
+                    _map_rows = []
+                st.markdown("**Click map** - last checkpoint, %d control(s)."
+                            % len(_map_rows))
+                if _map_rows:
+                    st.dataframe(_map_rows, width="stretch", height=220,
+                                 hide_index=True)
 
-    _c1, _c2 = st.columns(2)
-    with _c1:
-        st.markdown("**Console**")
-        st.code(_dbg_read("console.jsonl") or "empty", language="text")
-    with _c2:
-        st.markdown("**Notes**")
-        st.code(_dbg_read("notes.log") or "empty", language="text")
+            for _sn in [n for n in _all if n.startswith("shot_")]:
+                try:
+                    with open(os.path.join(_b_dir, _sn), "rb") as _fh:
+                        st.image(_fh.read(), caption=_sn)
+                except Exception:
+                    continue
 
-    with st.expander("Network"):
-        st.code(_dbg_read("network.jsonl") or "empty", language="text")
-    with st.expander("Sources and resources"):
-        st.code(_dbg_read("sources.json") or "empty", language="json")
-        st.code(_dbg_read("resources.json") or "empty", language="json")
-    with st.expander("DOM snapshots"):
-        for _hn in [n for n in _all if n.startswith("elements_")]:
-            st.download_button(_hn, data=_dbg_read(_hn).encode("utf-8"),
-                               file_name=_hn, mime="text/html", key="dom_%s" % _hn,
-                               width="stretch")
+            _cc1, _cc2 = st.columns(2)
+            with _cc1:
+                st.markdown("**Console**")
+                st.code(_read("console.jsonl") or "not captured", language="text")
+            with _cc2:
+                st.markdown("**Notes**")
+                st.code(_read("notes.log") or "empty", language="text")
+            with st.expander("Network"):
+                st.code(_read("network.jsonl") or "not captured", language="text")
+            with st.expander("Sources and resources"):
+                st.code(_read("sources.json") or "not captured", language="json")
+                st.code(_read("resources.json") or "not captured", language="json")
+            with st.expander("DOM snapshots"):
+                for _hn in [n for n in _all if n.startswith("elements_")]:
+                    st.download_button(_hn, data=_read(_hn).encode("utf-8"),
+                                       file_name=_hn, mime="text/html",
+                                       key="dom_%s_%s" % (ms_web._slug(_b_email),
+                                                          _hn),
+                                       width="stretch")
 # @@END 018 INSPECTOR
 
 # @@BLOCK 019 FOOTER deps=018
