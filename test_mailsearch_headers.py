@@ -50,10 +50,10 @@ class _FakeMail:
 
 
 class KeywordHeaderSearchTests(unittest.TestCase):
-    def test_header_search_fetches_are_small_and_keep_all_ids(self):
+    def test_header_search_batches_keep_all_ids(self):
         ids = [str(number).encode("ascii") for number in range(1, 26)]
         chunks = list(_imap_search_id_chunks(ids, "HEADERS"))
-        self.assertEqual([len(chunk) for chunk in chunks], [10, 10, 5])
+        self.assertEqual([len(chunk) for chunk in chunks], [25])
         self.assertEqual([message_id for chunk in chunks for message_id in chunk], ids)
 
     def test_other_search_fallback_chunk_size_is_unchanged(self):

@@ -1001,7 +1001,7 @@ def save_session_cache():
         KEEP_KEYS = {
             "id", "folder", "from", "to", "subject", "date",
             "is_read", "is_bot", "categories", "flags", "size_bytes",
-            "pins", "links", "cards", "creds",
+            "pins", "links", "cards", "creds", "body_loaded",
             "raw", "body", "body_raw",
         }
         for k_name, key_in_state in [
@@ -3111,9 +3111,32 @@ _IMAP_HEADER_FALLBACK_LIMIT = 1000
 
 
 def _imap_search_id_chunks(message_ids, field_cmd):
-    chunk_size = 10 if field_cmd.upper() == "HEADERS" else 250
+    chunk_size = 250
     for offset in range(0, len(message_ids), chunk_size):
         yield message_ids[offset:offset + chunk_size]
+
+
+def _imap_batch_fetch_map(fetch_data):
+    """Map bulk IMAP FETCH tuples by message sequence number."""
+    out = {}
+    for item in fetch_data or []:
+        if not isinstance(item, tuple) or len(item) < 2:
+            continue
+        meta = item[0]
+        meta_bytes = meta if isinstance(meta, bytes) else str(meta).encode("ascii", errors="ignore")
+        match = re.match(rb"\s*(\d+)", meta_bytes)
+        if match:
+            out[match.group(1)] = item
+    return out
+
+
+def _imap_search_summary(data):
+    ids = (data[0] or b"").split() if data else []
+    if not ids:
+        return "0 IDs"
+    sample = b" ".join(ids[:12]).decode("ascii", errors="replace")
+    suffix = " ..." if len(ids) > 12 else ""
+    return f"{len(ids)} IDs (first: {sample}{suffix})"
 
 
 def _imap_header_search_candidates(mail, query, clean_query, log_func):
@@ -3142,7 +3165,9 @@ def _imap_header_search_candidates(mail, query, clean_query, log_func):
                                  [query_lower]):
             matched_ids.add(mid)
 
-    for chunk_ids in _imap_search_id_chunks(candidate_ids, "HEADERS"):
+    header_started = time.perf_counter()
+    chunks = list(_imap_search_id_chunks(candidate_ids, "HEADERS"))
+    for chunk_number, chunk_ids in enumerate(chunks, 1):
         chunk_set = set(chunk_ids)
         fetched = {}
         try:
@@ -3182,6 +3207,10 @@ def _imap_header_search_candidates(mail, query, clean_query, log_func):
                         None,
                     )
             _record(mid, payload)
+        if chunk_number == 1 or chunk_number % 10 == 0 or chunk_number == len(chunks):
+            log_func(f"  ├─ [HEADERS PREFILTER PROGRESS] {min(chunk_number * 250, len(candidate_ids))}/"
+                     f"{len(candidate_ids)} candidates checked in "
+                     f"{time.perf_counter() - header_started:.1f}s.")
 
     ordered_ids = sorted(matched_ids, key=lambda value: int(value))
     log_func(f"  ├─ [HEADERS PREFILTER] Verified {len(ordered_ids)} header match(es) "
@@ -3203,7 +3232,8 @@ def _execute_single_imap_search_safely(mail, field_cmd: str, query_term: str, lo
         try:
             typ, data = mail.search(None, search_params)
             if typ == "OK" and data:
-                log_func(f"  │   └─ ✅ {strat_name} Successful! Response: {data}")
+                log_func(f"  │   └─ ✅ {strat_name} Successful! "
+                         f"Response: {_imap_search_summary(data)}")
                 return typ, data
         except Exception as ex:
             log_func(f"  │   └─ ⚠️ {strat_name} Failed: {ex}")
@@ -3324,13 +3354,77 @@ def _part_text(part) -> str:
         return ""
 
 
+def _parse_imap_message(raw_msg_bytes, mid, folder_label, flags_str, load_body=True):
+    msg = message_from_bytes(raw_msg_bytes)
+    subject = decode_hdr(msg.get("Subject", ""))
+    frm = decode_hdr(msg.get("From", ""))
+    to_hdr = decode_hdr(msg.get("To", ""))
+    date_val = decode_hdr(msg.get("Date", ""))
+    body_text, html_text = "", ""
+    if load_body:
+        if msg.is_multipart():
+            for part in msg.walk():
+                ctype = part.get_content_type()
+                if ctype == "text/plain" and not body_text:
+                    body_text = _part_text(part)
+                elif ctype == "text/html" and not html_text:
+                    html_text = _part_text(part)
+        else:
+            _single = _part_text(msg)
+            if msg.get_content_type() == "text/html":
+                html_text = _single
+            else:
+                body_text = _single
+        if not body_text.strip() and html_text:
+            body_text = html_to_text(html_text)
+
+    if load_body:
+        _extortion = is_extortion_spam(subject, body_text, frm)
+        cleaned_body = clean_boilerplate(body_text)
+        pins, links = extract_pins_and_links(body_text)
+        if st.session_state.get("otp_regex_chk", True):
+            cards, creds = extract_credentials_and_cards(body_text)
+        else:
+            cards, creds = [], []
+        detected_categories = detect_specific_categories(
+            subject, body_text, frm, pins, cards, creds
+        )
+        if _extortion and "🕵️ EXTORTION / RANSOM" not in detected_categories:
+            detected_categories.append("🕵️ EXTORTION / RANSOM")
+    else:
+        cleaned_body = ""
+        pins, links, cards, creds, detected_categories = [], [], [], [], []
+
+    return {
+        "id": mid.decode() if isinstance(mid, bytes) else str(mid),
+        "folder": folder_label,
+        "from": frm,
+        "to": to_hdr,
+        "subject": subject,
+        "date": date_val,
+        "is_read": "\\Seen" in str(flags_str),
+        "is_bot": len(detected_categories) > 0,
+        "categories": detected_categories,
+        "body": cleaned_body,
+        "body_raw": body_text,
+        "pins": pins,
+        "links": links,
+        "cards": cards,
+        "creds": creds,
+        "raw": raw_msg_bytes,
+        "flags": str(flags_str),
+        "size_bytes": len(raw_msg_bytes) if load_body else 0,
+        "body_loaded": bool(load_body),
+    }
+
+
 _SOCKET_DEAD = (socket.timeout, TimeoutError, OSError, imaplib.IMAP4.abort, imaplib.IMAP4.error)
 
 
 def fetch_messages_paginated(mail, email_addr, password_val, host_val, target_folders: List[str],
                             search_query: str = "", search_field: str = "TEXT", mode: str = "SEARCH",
                             page_size: int = 15, page_number: int = 1, sort_order: str = "Newest First",
-                            log_target: str = "DEBUG"):
+                            log_target: str = "DEBUG", defer_search_bodies: bool = False):
     if log_target == "SEARCH":
         st.session_state.search_diag_logs = []
         log_func = search_log
@@ -3408,7 +3502,8 @@ def fetch_messages_paginated(mail, email_addr, password_val, host_val, target_fo
                             log_func(f"  ├─ [SINGLE-TERM SEARCH] Querying term: '{clean_query}' via fields {field_cmd}")
                             typ, data = execute_imap_search_safely(mail, field_cmd, clean_query, log_func)
 
-                    log_func(f"  ├─ [IMAP SEARCH RESPONSE] Status: '{typ}' | Raw Bytes: {data}")
+                    log_func(f"  ├─ [IMAP SEARCH RESPONSE] Status: '{typ}' | "
+                             f"Results: {_imap_search_summary(data)}")
                     ids = (data[0] or b"").split() if typ in ("OK", "OK_FALLBACK") and data else []
 
                     if sort_order == "Newest First":
@@ -3449,6 +3544,61 @@ def fetch_messages_paginated(mail, email_addr, password_val, host_val, target_fo
 
         log_func(f"  ├─ [PAGINATION RANGE] Global matches: {total_matched_all_folders} | Page {page_number}/{total_pages_here} | Slice ({start_idx}:{end_idx}) = {len(target_slice)} IDs")
 
+        prefetched_search_headers = {}
+        if mode == "SEARCH" and defer_search_bodies and target_slice:
+            header_groups = []
+            for row in target_slice:
+                if not header_groups or header_groups[-1][0][0] != row[0]:
+                    header_groups.append([])
+                header_groups[-1].append(row)
+
+            for group in header_groups:
+                f_label = group[0][0]
+                real_imap_encoded = encode_imap_utf7(get_imap_path(f_label))
+                try:
+                    sel_typ, sel_data = mail.select(f'"{real_imap_encoded}"', readonly=True)
+                    if sel_typ != "OK":
+                        log_func(f"  ├─ [SEARCH HEADER PREFETCH] Could not select "
+                                 f"'{f_label}': {sel_typ} {sel_data}; using individual fetches.")
+                        continue
+                    for offset in range(0, len(group), 50):
+                        batch = group[offset:offset + 50]
+                        mids = [mid for _, mid in batch]
+                        id_set = set(mids)
+                        batch_started = time.perf_counter()
+                        try:
+                            typ, fetch_data = mail.fetch(
+                                ",".join(mid.decode("ascii") for mid in mids),
+                                "(FLAGS BODY.PEEK[HEADER])",
+                            )
+                        except Exception as ex:
+                            log_func(f"  ├─ [SEARCH HEADER PREFETCH] Batch for "
+                                     f"'{f_label}' failed: {ex}; using individual fetches.")
+                            continue
+                        if typ == "OK":
+                            batch_map = _imap_batch_fetch_map(fetch_data)
+                            for mid in mids:
+                                item = batch_map.get(mid)
+                                if item is not None and mid in id_set:
+                                    prefetched_search_headers[(f_label, mid)] = item
+                        else:
+                            log_func(f"  ├─ [SEARCH HEADER PREFETCH] Batch for "
+                                     f"'{f_label}' returned {typ}; using individual fetches.")
+                        log_func(f"  ├─ [SEARCH HEADER PREFETCH] '{f_label}': "
+                                 f"{len(mids)} header(s) fetched in "
+                                 f"{time.perf_counter() - batch_started:.2f}s.")
+                except _SOCKET_DEAD as ex:
+                    log_func(f"  ├─ [SEARCH HEADER PREFETCH] Connection lost in "
+                             f"'{f_label}': {ex}; reconnecting before message fetch.")
+                    try:
+                        mail = _reconnect()
+                    except Exception as rex:
+                        log_func(f"  ├─ [SEARCH HEADER PREFETCH] Reconnect failed: {rex}; "
+                                 "remaining messages will use individual fetches.")
+                except Exception as ex:
+                    log_func(f"  ├─ [SEARCH HEADER PREFETCH] Failed in '{f_label}': {ex}; "
+                             "using individual fetches.")
+
         last_sel = None
         for idx, (f_label, mid) in enumerate(target_slice, 1):
             _attempts = 0
@@ -3468,78 +3618,40 @@ def fetch_messages_paginated(mail, email_addr, password_val, host_val, target_fo
                         last_sel = real_imap_encoded
 
                     msg_start = time.time()
+                    prefetched_item = prefetched_search_headers.get((f_label, mid))
+                    body_loaded = not (mode == "SEARCH" and defer_search_bodies)
+                    if body_loaded:
+                        typ, msgdata = mail.fetch(mid, "(FLAGS BODY.PEEK[])")
+                    elif prefetched_item is not None:
+                        typ = "OK"
+                        msgdata = [prefetched_item]
+                    else:
+                        typ, msgdata = mail.fetch(mid, "(FLAGS BODY.PEEK[HEADER])")
 
-                    typ, msgdata = mail.fetch(mid, "(FLAGS BODY.PEEK[])")
-
-                    if not msgdata or not isinstance(msgdata[0], tuple):
-                        log_func(f"  │   ├─ [Msg ID #{mid.decode()}] ⚠️ FETCH returned empty structure.")
-                        break
+                    if typ != "OK" or not msgdata or not isinstance(msgdata[0], tuple):
+                        if not body_loaded:
+                            log_func(f"  │   ├─ [Msg ID #{mid.decode()}] ⚠️ Header-only FETCH failed; "
+                                     "retrying with full message.")
+                            typ, msgdata = mail.fetch(mid, "(FLAGS BODY.PEEK[])")
+                            body_loaded = True
+                        if typ != "OK" or not msgdata or not isinstance(msgdata[0], tuple):
+                            log_func(f"  │   ├─ [Msg ID #{mid.decode()}] ⚠️ FETCH returned empty structure.")
+                            break
 
                     raw_msg_bytes = msgdata[0][1]
-                    msg = message_from_bytes(raw_msg_bytes)
-                    subject = decode_hdr(msg.get("Subject", ""))
-                    frm = decode_hdr(msg.get("From", ""))
-                    to_hdr = decode_hdr(msg.get("To", ""))
-                    date_val = decode_hdr(msg.get("Date", ""))
                     flags_str = str(msgdata[0][0])
-                    is_read = "\\Seen" in flags_str
-
-                    body_text, html_text = "", ""
-                    if msg.is_multipart():
-                        for part in msg.walk():
-                            ctype = part.get_content_type()
-                            if ctype == "text/plain" and not body_text:
-                                body_text = _part_text(part)
-                            elif ctype == "text/html" and not html_text:
-                                html_text = _part_text(part)
-                    else:
-                        _single = _part_text(msg)
-                        if msg.get_content_type() == "text/html":
-                            html_text = _single
-                        else:
-                            body_text = _single
-                    if not body_text.strip() and html_text:
-                        body_text = html_to_text(html_text)
-
-                    _extortion = is_extortion_spam(subject, body_text, frm)
-
-                    cleaned_body = clean_boilerplate(body_text)
-                    pins, links = extract_pins_and_links(body_text)
-                    if st.session_state.get("otp_regex_chk", True):
-                        cards, creds = extract_credentials_and_cards(body_text)
-                    else:
-                        cards, creds = [], []
-                    detected_categories = detect_specific_categories(subject, body_text, frm, pins, cards, creds)
-                    if _extortion and "🕵️ EXTORTION / RANSOM" not in detected_categories:
-                        detected_categories.append("🕵️ EXTORTION / RANSOM")
-                    is_bot = len(detected_categories) > 0
-
-                    messages.append({
-                        "id": mid.decode(),
-                        "folder": f_label,
-                        "from": frm,
-                        "to": to_hdr,
-                        "subject": subject,
-                        "date": date_val,
-                        "is_read": is_read,
-                        "is_bot": is_bot,
-                        "categories": detected_categories,
-                        "body": cleaned_body,
-                        "body_raw": body_text,
-                        "pins": pins,
-                        "links": links,
-                        "cards": cards,
-                        "creds": creds,
-                        "raw": raw_msg_bytes,
-                        "flags": flags_str,
-                        "size_bytes": len(raw_msg_bytes)
-                    })
+                    parsed_message = _parse_imap_message(
+                        raw_msg_bytes, mid, f_label, flags_str,
+                        load_body=body_loaded,
+                    )
+                    messages.append(parsed_message)
 
                     fetch_elapsed = round((time.time() - msg_start) * 1000, 2)
                     log_func(
                         f"  │   ├─ [Msg #{idx} | ID: {mid.decode()}] Parsed in {fetch_elapsed}ms | Size: {len(raw_msg_bytes)}B | "
-                        f"From: '{frm}' | To: '{to_hdr}' | Subject: '{subject}' | "
-                        f"Flags: {flags_str} | Categories={detected_categories} | Pins={pins} | Cards={cards}"
+                        f"From: '{parsed_message['from']}' | To: '{parsed_message['to']}' | "
+                        f"Subject: '{parsed_message['subject']}' | Flags: {flags_str} | "
+                        f"Body loaded={body_loaded} | Categories={parsed_message['categories']}"
                     )
                     break
 
@@ -4613,7 +4725,7 @@ render_flash()
 
 # @@BLOCK 038 MAIN_STREAM deps=037
 def _reader_reload_page(page_no, folders, mode, page_size, sort_order, log_target,
-                        bucket, query="", field="TEXT"):
+                        bucket, query="", field="TEXT", defer_search_bodies=False):
     """Re-fetch one page for a pager button."""
     host = resolve_active_host(active_email)
     if not active_email or not active_password or not host:
@@ -4625,13 +4737,31 @@ def _reader_reload_page(page_no, folders, mode, page_size, sort_order, log_targe
         msgs = fetch_messages_paginated(
             mail, active_email, active_password, host, folders, query, field,
             mode=mode, page_size=page_size, page_number=page_no,
-            sort_order=sort_order, log_target=log_target)
+            sort_order=sort_order, log_target=log_target,
+            defer_search_bodies=defer_search_bodies)
     except Exception as exc:
         st.error(str(exc))
         return
     st.session_state[bucket] = msgs
     save_session_cache()
     st.rerun()
+
+
+def _reader_load_search_message_body(message, host):
+    mail = get_active_mail(active_email, active_password, host)
+    real_folder = encode_imap_utf7(get_imap_path(message["folder"]))
+    sel_typ, sel_data = mail.select(f'"{real_folder}"', readonly=True)
+    if sel_typ != "OK":
+        raise RuntimeError(f"Could not select '{message['folder']}': {sel_data}")
+    typ, data = mail.fetch(message["id"], "(FLAGS BODY.PEEK[])")
+    if typ != "OK" or not data or not isinstance(data[0], tuple):
+        raise RuntimeError(f"Could not load message {message['id']}: {typ} {data}")
+    parsed = _parse_imap_message(
+        data[0][1], message["id"], message["folder"], str(data[0][0]),
+        load_body=True,
+    )
+    message.update(parsed)
+    save_session_cache()
 
 
 # One switch for the whole page. Off = no pixel ever calls home.
@@ -5244,6 +5374,10 @@ if hub_search_open:
 
     search_query_input = st.text_input("Search term or keyword", key="deep_search_query")
     search_blacklist_input = st.text_input("Blacklist Keywords (comma-separated)", key="deep_search_blacklist_kw")
+    search_blacklist_active = any(
+        word.strip() for word in search_blacklist_input.split(",")
+    )
+    defer_search_bodies = not search_blacklist_active
 
     search_page_size = st.slider("Search Results Page Size", 5, 200, key="search_page_size_slider")
 
@@ -5269,7 +5403,7 @@ if hub_search_open:
                     msgs = fetch_messages_paginated(
                         mail, active_email, active_password, host, target_scope, search_query_input, search_field_choice,
                         mode="SEARCH", page_size=search_page_size, page_number=1, sort_order=sort_order,
-                        log_target="SEARCH"
+                        log_target="SEARCH", defer_search_bodies=defer_search_bodies
                     )
                     st.session_state.search_messages = msgs
                     st.session_state.search_current_page = 1
@@ -5314,6 +5448,15 @@ if hub_search_open:
             ) as message_expander:
                 if not message_expander.open:
                     continue
+                if not msg.get("body_loaded", True):
+                    try:
+                        with st.spinner("Loading message body..."):
+                            _reader_load_search_message_body(
+                                msg, resolve_active_host(active_email)
+                            )
+                    except Exception as ex:
+                        st.error(f"Could not load this message body: {ex}")
+                        continue
                 st.write(f"**Folder:** {msg['folder']}")
                 st.write(f"**From:** {msg['from']}")
                 st.write(f"**To:** {msg['to']}")
@@ -5405,7 +5548,8 @@ if hub_search_open:
                                     "SEARCH", search_page_size, sort_order, "SEARCH",
                                     "search_messages",
                                     query=st.session_state.get("search_exec_query") or search_query_input,
-                                    field=st.session_state.get("search_exec_field") or search_field_choice)
+                                    field=st.session_state.get("search_exec_field") or search_field_choice,
+                                    defer_search_bodies=defer_search_bodies)
 
         with sp_col2:
             st.markdown(f"<h4 style='text-align: center; margin: 0;'>Page {search_curr_p} of {search_total_pages}</h4>", unsafe_allow_html=True)
@@ -5418,7 +5562,8 @@ if hub_search_open:
                                     "SEARCH", search_page_size, sort_order, "SEARCH",
                                     "search_messages",
                                     query=st.session_state.get("search_exec_query") or search_query_input,
-                                    field=st.session_state.get("search_exec_field") or search_field_choice)
+                                    field=st.session_state.get("search_exec_field") or search_field_choice,
+                                    defer_search_bodies=defer_search_bodies)
 
     st.markdown("#### 🛠️ Deep Search Debugging & Diagnostic Log Screen")
     with st.expander("🔍 Search Engine IMAP Diagnostic Traces & Logs", expanded=False):

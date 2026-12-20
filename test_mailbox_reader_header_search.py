@@ -1,8 +1,10 @@
 #!/usr/bin/env python3
 """Regression tests for the Mailbox Reader's server-prefiltered header search."""
 import ast
+from email import message_from_bytes
 from pathlib import Path
 import re
+import time
 import unittest
 
 
@@ -12,7 +14,10 @@ _reader_source = (Path(__file__).parent / "pages" / "3_Mailbox_Reader.py").read_
 _reader_tree = ast.parse(_reader_source)
 _helper_names = {
     "_imap_search_id_chunks",
+    "_imap_batch_fetch_map",
+    "_imap_search_summary",
     "_imap_header_search_candidates",
+    "_parse_imap_message",
 }
 _helpers = [
     node for node in _reader_tree.body
@@ -26,10 +31,20 @@ def _has_word(haystack, needles):
                for needle in needles)
 
 
-_namespace = {"re": re, "_has_word": _has_word}
+_namespace = {
+    "re": re,
+    "time": time,
+    "_has_word": _has_word,
+    "message_from_bytes": message_from_bytes,
+    "decode_hdr": lambda value: value,
+}
 exec(compile(ast.Module(body=_helpers, type_ignores=[]),
              "<mailbox-reader-header-search-tests>", "exec"), _namespace)
 _imap_header_search_candidates = _namespace["_imap_header_search_candidates"]
+_imap_search_id_chunks = _namespace["_imap_search_id_chunks"]
+_imap_batch_fetch_map = _namespace["_imap_batch_fetch_map"]
+_imap_search_summary = _namespace["_imap_search_summary"]
+_parse_imap_message = _namespace["_parse_imap_message"]
 
 
 class _CandidateMail:
@@ -60,6 +75,39 @@ class _CandidateMail:
 
 
 class MailboxReaderHeaderSearchTests(unittest.TestCase):
+    def test_candidate_ids_are_chunked_into_250_id_batches(self):
+        ids = [str(i).encode("ascii") for i in range(1, 502)]
+        chunks = list(_imap_search_id_chunks(ids, "HEADERS"))
+        self.assertEqual([len(chunk) for chunk in chunks], [250, 250, 1])
+        self.assertEqual(chunks[0][0], b"1")
+        self.assertEqual(chunks[-1], [b"501"])
+
+    def test_batch_fetch_results_are_mapped_by_message_sequence_number(self):
+        first = (b"7 (FLAGS (\\Seen) BODY[HEADER] {10}", b"Subject: one")
+        second = (b"12 (FLAGS () BODY[HEADER] {10}", b"Subject: two")
+        result = _imap_batch_fetch_map([first, b"ignored", second])
+        self.assertEqual(result, {b"7": first, b"12": second})
+
+    def test_search_summary_limits_id_diagnostics(self):
+        self.assertEqual(_imap_search_summary([b""]), "0 IDs")
+        self.assertEqual(
+            _imap_search_summary([b" ".join(str(i).encode() for i in range(1, 20))]),
+            "19 IDs (first: 1 2 3 4 5 6 7 8 9 10 11 12 ...)",
+        )
+
+    def test_header_only_message_parse_marks_body_as_unloaded(self):
+        parsed = _parse_imap_message(
+            b"From: sender@example.test\r\nSubject: Order\r\n\r\n",
+            b"17",
+            "INBOX",
+            "(FLAGS ())",
+            load_body=False,
+        )
+        self.assertEqual(parsed["subject"], "Order")
+        self.assertEqual(parsed["from"], "sender@example.test")
+        self.assertEqual(parsed["body"], "")
+        self.assertFalse(parsed["body_loaded"])
+
     def test_text_candidates_are_verified_against_headers(self):
         mail = _CandidateMail()
         logs = []
