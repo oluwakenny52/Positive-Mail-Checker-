@@ -589,6 +589,8 @@ with _t6:
 | **`pages/8_Breach.py`** | Breach exposure for a list of combos, addresses or passwords, from free keyless sources. Verdict is about how **recent** the exposure is: NEW / PARTIAL / OLD / CLEAN / UNKNOWN. | free, through your own pool |
 | **`pages/9_AI.py`** | The UNKNOWN-tail classifier on its own page: enable, key, model, per-run and per-day caps, the queue, the drain and the trace. | zero, spends Gemini quota, never proxy credit |
 | **`pages/10_Debug.py`** | Operator debug console: live counters, the probe log, the quarantine and strike maps, the gate table, thread census and the diagnostic bundle. | zero |
+| **`pages/11_Admin.py`** | Page Control: enable, disable and hide any page. A disabled page opens on a notice and runs **nothing** - no imports, no stylesheet, no watchdog, no thread. Admin itself can never be disabled; it is the way back. | zero |
+| **`pages/12_MS_Web.py`** | Microsoft account check by driving the real `login.live.com` sign-in in headless Chromium, with the passkey prompt taken out of the way before it can stall the run. Verdicts are VALID / 2FA / INVALID / LOCKED / ERROR, and a valid account's session is exported as Cookie-Editor JSON, Netscape `cookies.txt` and `storage_state.json`. | zero proxy credit of its own - only proxies pasted on the page, or your own IP |
 """
     )
     st.markdown(
@@ -652,6 +654,45 @@ The cache (6 hours, so a re-run sends no request) and your history have their
 own counters and their own Clear buttons on that page and in the app's resource
 monitor. Nothing on that page is written outside your own files, and the history
 is yours alone.
+"""
+    )
+
+    ug_h("The Microsoft web checker, in more detail")
+    st.markdown(
+        """
+Microsoft switched off basic auth for personal mail, so an IMAP attempt on a
+correct password answers *Basic authentication is disabled* - a false negative
+on every account without an app password. **`pages/9_AI.py` is not the fix and
+neither is the main ladder**: `pages/12_MS_Web.py` signs in the way you do, on
+the real page, and reads the verdict there.
+
+**The passkey is the hard part, and it is handled, not worked around.** The
+login page now offers a passkey as the *first* factor and paints *Signing in
+with your passkey... / Verifying ...* while it waits for a sheet a headless
+browser cannot show. The page's own **Use your password** link is clicked after
+the address and **before** Next, so the passkey screen is never reached. If it
+appears anyway, **Use your password** and **Sign in another way** are clicked
+on it, repeatedly, inside a bounded budget.
+
+| Verdict | Meaning |
+|---|---|
+| **VALID** | password accepted **and** the mailbox opened with no login form. Cookies exported. |
+| **2FA** | password accepted, a second factor is demanded. The password is proven; MFA cannot be answered headlessly. |
+| **INVALID** | password rejected, or no such account. |
+| **LOCKED** | locked, suspended, blocked, or an unusual-activity interstitial. |
+| **ERROR** | transport, timeout, browser or proxy. **Not** an account fact - re-run it. |
+
+A 2FA result is not a failure. It is the correct answer for an account with a
+second factor, and the password behind it is confirmed.
+
+A valid account exports four files under your own prefix in `ms_cookies/`:
+Cookie-Editor JSON, Netscape `cookies.txt`, a key-cookie subset, and
+`storage_state.json`. Import the JSON in Cookie-Editor, paste, Save, reload.
+Cookies expire - the `expirationDate` in the file says when, and section 7 of
+that page re-injects a `storage_state.json` to prove it still works.
+
+Keep workers at **2-3**. A burst from one IP raises Microsoft's risk engine and
+starts returning captchas.
 """
     )
 # @@END 013 TAB_PAGES
