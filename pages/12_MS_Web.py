@@ -183,7 +183,7 @@ import ms_web
 # Stale-module guard: test names only the CURRENT module has.
 if not (hasattr(ms_web, "run_batch") and hasattr(ms_web, "BLOCK_PASSKEY_JS")
         and hasattr(ms_web, "probe_proxies") and hasattr(ms_web, "pool_health")
-        and hasattr(ms_web, "gate_pool")):
+        and hasattr(ms_web, "gate_pool") and hasattr(ms_web, "webshare_pull")):
     ms_web = importlib.reload(ms_web)
 
 _OWNER_KEY = "_mw_owner"
