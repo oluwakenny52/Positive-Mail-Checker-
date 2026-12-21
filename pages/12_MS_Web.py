@@ -911,11 +911,12 @@ st.caption("Cookies and the trace land in your own folder: `%s/`" % _out_dir())
 # @@BLOCK 012 TRACE deps=011
 st.markdown("### 5. Live trace")
 st.caption("Everything the run touches, as it touches it. Newest last. Mirrored "
-           "to `ms_web_trace.log` under your prefix.")
+           "to `ms_web_trace.log` under your prefix. The panel is collapsed "
+           "until you open it.")
 
 _tc1, _tc2, _tc3 = st.columns([0.34, 0.33, 0.33])
 with _tc1:
-    _trace_on = st.toggle("Show trace", key="_mw_show_trace",
+    _trace_on = st.toggle("Show the trace panel", key="_mw_show_trace",
                           value=bool(_sv("show_trace", True)))
     _sv_set("show_trace", _trace_on)
 with _tc2:
@@ -931,37 +932,36 @@ with _tc3:
                             value=bool(_sv("follow", True)))
     _sv_set("follow", _autoscroll)
 
-_trace_box = st.empty()
+with st.expander("Live trace", expanded=bool(_trace_on)):
+    _trace_box = st.empty()
 
+    def _render_trace():
+        rows = st.session_state.get(_TRACE_KEY) or []
+        if _trace_levels:
+            rows = [r for r in rows if r.split("[")[-1].split("]")[0].strip()
+                    in _trace_levels]
+        if not rows:
+            _trace_box.caption("Nothing traced yet.")
+            return
+        tail = rows[-400:] if _autoscroll else rows[:400]
+        _trace_box.code("\n".join(tail), language="text")
 
-def _render_trace():
-    rows = st.session_state.get(_TRACE_KEY) or []
-    if _trace_levels:
-        rows = [r for r in rows if r.split("[")[-1].split("]")[0].strip()
-                in _trace_levels]
-    if not rows:
-        _trace_box.caption("Nothing traced yet.")
-        return
-    tail = rows[-400:] if _autoscroll else rows[:400]
-    _trace_box.code("\n".join(tail), language="text")
+    if _trace_on:
+        _render_trace()
 
-
-if _trace_on:
-    _render_trace()
-
-_tf1, _tf2 = st.columns(2)
-with _tf1:
-    st.download_button(
-        "\u2b07 Download the trace",
-        data=("\n".join(st.session_state.get(_TRACE_KEY) or []) + "\n").encode("utf-8"),
-        file_name="ms_web_trace_%s.log" % datetime.now().strftime("%Y%m%d_%H%M%S"),
-        mime="text/plain", width="stretch",
-        disabled=not (st.session_state.get(_TRACE_KEY) or []))
-with _tf2:
-    if st.button("Clear the trace", width="stretch",
-                 disabled=not (st.session_state.get(_TRACE_KEY) or [])):
-        _clear("trace")
-        st.rerun()
+    _tf1, _tf2 = st.columns(2)
+    with _tf1:
+        st.download_button(
+            "\u2b07 Download the trace",
+            data=("\n".join(st.session_state.get(_TRACE_KEY) or []) + "\n").encode("utf-8"),
+            file_name="ms_web_trace_%s.log" % datetime.now().strftime("%Y%m%d_%H%M%S"),
+            mime="text/plain", width="stretch",
+            disabled=not (st.session_state.get(_TRACE_KEY) or []))
+    with _tf2:
+        if st.button("Clear the trace", width="stretch",
+                     disabled=not (st.session_state.get(_TRACE_KEY) or [])):
+            _clear("trace")
+            st.rerun()
 # @@END 012 TRACE
 
 # @@BLOCK 013 RUN deps=012
