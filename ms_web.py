@@ -34,6 +34,14 @@ as a wrong password and confirmed invalid. "try again" is out of `_BADPW`; those
 pages have their own group, `_PASSKEY_ERR`, and `_settle` returns a `passkey`
 token the caller recovers from. Bounded to PASSKEY_RECOVER.
 
+THE RECOVERY NEEDS A WAIT, NOT A SWEEP
+--------------------------------------
+`_click_escape` checks nine patterns against button, link and text. When nothing
+has rendered it returns in about 90 ms, so the recovery loop used to conclude
+"no escape on the passkey page" on the first frame and give up - a 95 ms sweep
+against a page that needs a second to paint. `_wait_escape` re-scans for a
+budget instead of once, and the recovery is real again.
+
 THE THROTTLE PAGE IS NOT A WRONG PASSWORD
 -----------------------------------------
 "We can't sign you in - You've used an incorrect account or password too many
@@ -151,10 +159,21 @@ every login host. `ERR_ABORTED` is retried. A bounce to the www.microsoft.com
 marketing page (OWA silent auth answered interaction_required) is named as an
 interstitial, retried once, then failed fast.
 
-The proof runs on a SHORTER budget when the verdict is already `twofa`: the
-factor cannot be answered headlessly, so the mailbox can only ever add
-"blocked" to a status the page already knows. 30 s is kept for every other
-status, where the mailbox is the thing being decided.
+THE GOTO FIRES INTO A NAVIGATION THAT IS STILL RUNNING
+-----------------------------------------------------
+`_settle` returns the moment a signal is on screen, and the sign-in POST is
+often still in flight. A `goto` issued into that is superseded and raises
+ERR_ABORTED - on every account, first attempt, every run. `_goto_mailbox` waits
+for the page to settle and takes a breath before the first attempt, and logs a
+superseded first attempt as a NAV note rather than a failure.
+
+A TWOFA PROOF CANNOT SUCCEED, SO IT GETS LESS
+---------------------------------------------
+There is no session to prove while a factor is outstanding: OWA answers
+interaction_required, the tab lands on the marketing page, and the verdict is
+already known. A `twofa` proof therefore runs on MAIL_BUDGET_TWOFA and skips the
+interstitial retry. Every other status keeps the full budget and the retry,
+because for those the mailbox IS the decision.
 
 ONE-SHOT RETRY ON A REJECTION
 -----------------------------
@@ -165,7 +184,9 @@ ONE-SHOT RETRY ON A REJECTION
 -----------------------------------------
 It is a recovery nudge shown after a correct password and the mailbox opens
 straight through it. The account.live.com "Is your security info still
-accurate?" screen is the same nudge.
+accurate?" screen is the same nudge. It is checked after `_2FA` in
+`_read_outcome`, because the proof picker carries the same heading and a nudge
+read as 2FA is the safer mistake.
 
 TRANSPORT RETRY
 ---------------
@@ -370,9 +391,10 @@ POST_SRF_GRACE = 8.0
 MAIL_STABLE = 2.5
 MAIL_GOTO_TRIES = 3
 MAIL_INTERSTITIAL_RETRY = 1
-# The mailbox cannot open without the factor, so a twofa proof gets less of it.
-MAIL_BUDGET_TWOFA = 14.0
+# A twofa proof has no session to open, so it gets a shorter leash.
+MAIL_BUDGET_TWOFA = 10.0
 MAIL_BUDGET = 30.0
+ESCAPE_WAIT = 4.0
 
 HUMAN_FILL = (0.18, 0.45)
 HUMAN_SUBMIT = (0.35, 0.9)
@@ -1327,6 +1349,23 @@ def _click_escape(page, t, budget_ms=1500):
     return None
 
 
+def _wait_escape(page, t, budget=ESCAPE_WAIT):
+    """Click an escape, re-scanning while the page paints.
+
+    One sweep is over in ~90 ms, so a single call against a page that has not
+    rendered yet always answered "no escape" and the passkey recovery gave up on
+    the first frame. This keeps looking for a budget instead.
+    """
+    end = time.time() + max(0.5, float(budget or ESCAPE_WAIT))
+    while True:
+        got = _click_escape(page, t, 1500)
+        if got:
+            return got
+        if time.time() >= end:
+            return None
+        time.sleep(0.5)
+
+
 def _body(page):
     try:
         return (page.inner_text("body") or "").lower()
@@ -1518,10 +1557,13 @@ def _has_auth_cookie(ctx):
 
 
 def _goto_mailbox(page, t, budget_ms=30000):
+    # _settle returns on a body signal while the POST is still navigating, and a
+    # goto fired into that is superseded (ERR_ABORTED) on every single account.
     try:
-        page.wait_for_load_state("domcontentloaded", timeout=5000)
+        page.wait_for_load_state("domcontentloaded", timeout=3000)
     except Exception:
         pass
+    time.sleep(0.4)
     last = None
     for n in range(1, MAIL_GOTO_TRIES + 1):
         try:
@@ -1532,16 +1574,19 @@ def _goto_mailbox(page, t, budget_ms=30000):
         except Exception as exc:
             last = exc
             aborted = "ERR_ABORTED" in str(exc)
-            t("WARN", "mailbox goto %d/%d failed (%s%s)"
-              % (n, MAIL_GOTO_TRIES, type(exc).__name__,
-                 ", aborted" if aborted else ""))
+            if n == 1 and aborted:
+                t("NAV", "mailbox goto superseded the sign-in navigation, retrying")
+            else:
+                t("WARN", "mailbox goto %d/%d failed (%s%s)"
+                  % (n, MAIL_GOTO_TRIES, type(exc).__name__,
+                     ", aborted" if aborted else ""))
             if n >= MAIL_GOTO_TRIES:
                 break
             time.sleep(1.2 if aborted else 0.6)
     return False, last
 
 
-def _confirm_mailbox(page, t, budget=MAIL_BUDGET):
+def _confirm_mailbox(page, t, budget=MAIL_BUDGET, interstitial_retry=1):
     t("NAV", "opening the mailbox to prove the session")
     _probe(page, "mailbox-open", kind="signal", shot=False)
     ok, exc = _goto_mailbox(page, t)
@@ -1562,11 +1607,11 @@ def _confirm_mailbox(page, t, budget=MAIL_BUDGET):
             return False, "bounced back to a password field"
         if _on_interstitial(url):
             _probe(page, "mailbox-interstitial", kind="signal", shot=True)
-            if retried < MAIL_INTERSTITIAL_RETRY:
+            if retried < int(interstitial_retry or 0):
                 retried += 1
                 t("WARN", "landed on the microsoft.com interstitial - OWA silent "
                           "auth did not complete, retrying the mail URL (%d/%d)"
-                  % (retried, MAIL_INTERSTITIAL_RETRY))
+                  % (retried, interstitial_retry))
                 time.sleep(1.5)
                 ok2, _exc2 = _goto_mailbox(page, t)
                 if ok2:
@@ -1699,8 +1744,8 @@ def _login_once(page, email, password, mode, t, human=True):
         recoveries += 1
         t("WARN", "passkey page after the submit - recovery %d/%d"
           % (recoveries, PASSKEY_RECOVER))
-        if not _click_escape(page, t, 2500):
-            t("WARN", "no escape on the passkey page")
+        if not _wait_escape(page, t):
+            t("WARN", "no escape on the passkey page after %.0fs" % ESCAPE_WAIT)
             break
         if not _wait_password(page, t, 8):
             t("WARN", "escape did not reach a password field")
@@ -1734,10 +1779,14 @@ def _login_once(page, email, password, mode, t, human=True):
         return "throttle", detail
 
     if status in ("valid", "twofa", "nudge", "passkey", "unknown"):
-        # A twofa account has no session, so the mailbox can only ever say
-        # "blocked". Spend less on it and more on the statuses that need it.
-        budget = MAIL_BUDGET_TWOFA if status == "twofa" else MAIL_BUDGET
-        ok, why = _confirm_mailbox(page, t, budget)
+        # A twofa account has no session: OWA can only answer
+        # interaction_required, so the proof gets a short leash and no
+        # interstitial retry. Everything else keeps both - there the mailbox is
+        # the decision.
+        if status == "twofa":
+            ok, why = _confirm_mailbox(page, t, MAIL_BUDGET_TWOFA, 0)
+        else:
+            ok, why = _confirm_mailbox(page, t, MAIL_BUDGET, MAIL_INTERSTITIAL_RETRY)
         if ok:
             return "valid", detail + " / " + why
         if status == "valid":
