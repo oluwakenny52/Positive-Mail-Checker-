@@ -1313,9 +1313,14 @@ if _rows:
         st.warning("%d account(s) were THROTTLED - too many attempts, not a "
                    "password verdict. Let them rest, then re-run alone on one "
                    "worker." % len(_th))
+    _jar = [r for r in _rows if r.get("cookies") or r.get("storage_state")]
+    if _jar:
+        st.success("%d account(s) produced a session. `valid` is proven on the "
+                   "mailbox; a `2FA` jar is still a real sign-in and still "
+                   "exportable. Downloads are in section 8." % len(_jar))
     _v = [r for r in _rows if r.get("status") == "valid"]
     if _v:
-        st.success("%d valid session(s). Download them in section 8." % len(_v))
+        st.info("%d of those opened the mailbox outright." % len(_v))
     _e = [r for r in _rows if r.get("status") in ("error", "unknown")]
     if _e:
         with st.expander("\u26a0 %d account(s) did not resolve" % len(_e)):
@@ -1336,46 +1341,97 @@ else:
 # @@END 014 RESULTS
 
 # @@BLOCK 015 DOWNLOADS deps=014
-_v = [r for r in _rows if r.get("status") == "valid"]
+_sess = [r for r in _rows if r.get("cookies") or r.get("storage_state")]
 
-if _v:
+if _sess:
     st.markdown("### 8. Session downloads")
-    st.caption("Cookie-Editor: Import -> paste the JSON -> Save -> reload. The "
-               "Netscape file is for curl/wget. `storage_state.json` is what the "
-               "warm profile reloads.")
+    st.caption("Three files per account, one per host, in the only order that "
+               "works: destination hosts first, `login.live.com` LAST, because "
+               "`amsc` is issued per host and the login host carries the "
+               "freshest one. Each file goes into its own URL field. Clear the "
+               "host and turn shields off before each import - a `__Host-` "
+               "cookie is refused silently with a shield on.")
 
-    for _i, _r in enumerate(_v):
+    for _i, _r in enumerate(_sess):
         _email = _r.get("email") or "acct"
-        with st.expander(_email, expanded=_i == 0):
-            _c1, _c2, _c3 = st.columns(3)
-            with _c1:
-                st.download_button(
-                    "Cookie-Editor JSON",
-                    data=json.dumps(ms_web.to_cookie_editor(_r.get("cookies")),
-                                    indent=2).encode("utf-8"),
-                    file_name="%s_cookie_editor.json" % ms_web._slug(_email),
-                    mime="application/json", key="ce_%d" % _i, width="stretch")
-            with _c2:
-                st.download_button(
-                    "Netscape cookies.txt",
-                    data=ms_web.to_netscape(_r.get("cookies")).encode("utf-8"),
-                    file_name="%s_cookies.txt" % ms_web._slug(_email),
-                    mime="text/plain", key="ns_%d" % _i, width="stretch")
-            with _c3:
-                _state = _r.get("storage_state")
-                st.download_button(
-                    "storage_state.json",
-                    data=json.dumps(_state or {}, indent=2).encode("utf-8"),
-                    file_name="%s_storage_state.json" % ms_web._slug(_email),
-                    mime="application/json", key="ss_%d" % _i,
-                    disabled=not _state, width="stretch")
+        _slug = ms_web._slug(_email)
+        with st.expander("%s - %s" % (_email, _r.get("status")), expanded=_i == 0):
+            _cookies = _r.get("cookies") or []
+            _parts = ms_web.split_by_host(_cookies)
+            _key = ms_web.key_cookies(_cookies)
 
-            _key = ms_web.key_cookies(_r.get("cookies"))
+            if _r.get("status") != "valid":
+                st.warning("Verdict was **%s**, so the mailbox was never proven. "
+                           "The jar is still a real sign-in - the password was "
+                           "accepted - but treat it as unverified."
+                           % _r.get("status"))
+
             st.caption("Key cookies carried: %s"
                        % (", ".join(sorted(c.get("name") or "" for c in _key))
                           or "none"))
+            if not any(c.get("name") == "__Host-MSAAUTHP" for c in _cookies):
+                st.caption("\u26a0 no `__Host-MSAAUTHP` in this jar - the SSO "
+                           "token is missing, so a reload will ask for the "
+                           "password.")
+
+            for _n, _host in enumerate(ms_web.IMPORT_HOSTS, start=1):
+                _part = _parts.get(_host) or []
+                _hc1, _hc2 = st.columns([0.62, 0.38])
+                with _hc1:
+                    st.download_button(
+                        "%d. %s (%d cookie(s))" % (_n, _host, len(_part)),
+                        data=json.dumps(ms_web.to_cookie_editor(_part),
+                                        indent=2).encode("utf-8"),
+                        file_name="%s_import%d_%s.json" % (_slug, _n, _host),
+                        mime="application/json",
+                        key="h_%d_%d" % (_i, _n), width="stretch",
+                        disabled=not _part)
+                with _hc2:
+                    st.caption("URL field: `https://%s`%s"
+                               % (_host,
+                                  "" if _n < 3 else " - no path, no slash"))
+
+            _fc1, _fc2 = st.columns(2)
+            with _fc1:
+                st.download_button(
+                    "\u2b07 Whole jar (flat)",
+                    data=json.dumps(ms_web.to_cookie_editor(_cookies),
+                                    indent=2).encode("utf-8"),
+                    file_name="%s_cookie_editor.json" % _slug,
+                    mime="application/json", key="ce_%d" % _i, width="stretch")
+            with _fc2:
+                st.download_button(
+                    "\u2b07 Netscape cookies.txt",
+                    data=ms_web.to_netscape(_cookies).encode("utf-8"),
+                    file_name="%s_cookies.txt" % _slug,
+                    mime="text/plain", key="ns_%d" % _i, width="stretch")
+
+            _state = _r.get("storage_state")
+            st.download_button(
+                "\u2b07 storage_state.json - carries localStorage, the stronger "
+                "artefact",
+                data=json.dumps(_state or {}, indent=2).encode("utf-8"),
+                file_name="%s_storage_state.json" % _slug,
+                mime="application/json", key="ss_%d" % _i,
+                disabled=not _state, width="stretch")
+            st.caption("The MSAL token cache lives in localStorage, not in "
+                       "cookies. Cookies get a page; the cache is what stops a "
+                       "page that wants a fresh token falling back to the "
+                       "sign-in shell.")
+
+            if st.button("\U0001f50e Test SSO on this jar", key="sso_%d" % _i,
+                         width="stretch"):
+                with st.spinner("asking for a token with prompt=none"):
+                    _ok, _why = ms_web.test_sso(_r.get("storage_state") or
+                                                {"cookies": _cookies})
+                if _ok:
+                    st.success("Live end to end - %s." % _why)
+                else:
+                    st.error("Not live - %s." % _why)
+                _ledger("ms-web sso", "%s: %s" % (_email, _why))
+
             with st.expander("Preview (values are sensitive)"):
-                st.json(ms_web.to_cookie_editor(_key or _r.get("cookies")[:20]))
+                st.json(ms_web.to_cookie_editor(_key or _cookies[:20]))
 # @@END 015 DOWNLOADS
 
 # @@BLOCK 016 SESSION_REUSE deps=015
