@@ -227,7 +227,7 @@ if not (hasattr(ms_web, "run_batch") and hasattr(ms_web, "BLOCK_PASSKEY_JS")
         and hasattr(ms_web, "DEFAULT_CAPTURES") and hasattr(ms_web, "_THROTTLE")
         and hasattr(ms_web, "filter_pool") and hasattr(ms_web, "order_pool")
         and hasattr(ms_web, "score_rows") and hasattr(ms_web, "STEALTH_JS")
-        and hasattr(ms_web, "accounts_per_proxy")
+        and hasattr(ms_web, "accounts_per_proxy") and hasattr(ms_web, "_SECURE")
         and hasattr(ms_web, "geo_resolve") and hasattr(ms_web, "apply_geo")
         and hasattr(ms_web, "load_geo") and hasattr(ms_web, "save_geo")
         and hasattr(ms_web, "health_rows") and hasattr(ms_web, "pool_summary")
@@ -245,6 +245,7 @@ _HEALTH_KEY = "_mw_health"
 _INSPECT_KEY = "_mw_inspect"
 _PENDING_KEY = "_mw_clear_pending"
 _GEO_LOADED_KEY = "_mw_geo_loaded"
+_LIVE_KEY = "_mw_live"
 _TRACE_MAX = 3000
 
 # ---- durable store ------------------------------------------------------
@@ -252,6 +253,7 @@ _TRACE_MAX = 3000
 # widgets that are not rendered in a run, so navigating to another page deleted
 # every value. Each setting is mirrored into a `_sv_` shadow that no widget owns.
 _STATE_NAME = "ms_web_state.json"
+_RUN_NAME = "ms_web_run.json"
 _SV = (
     "paste", "src", "proxies", "geo", "sticky", "pool_set", "country",
     "min_score", "own_conn", "gate", "min_alive", "min_frac", "force", "workers",
@@ -280,6 +282,51 @@ def _geo_path():
         return auth.user_file("proxy_geo.json")
     except Exception:
         return "proxy_geo.json"
+
+
+def _run_path():
+    try:
+        return auth.user_file(_RUN_NAME)
+    except Exception:
+        return _RUN_NAME
+
+
+def _run_load():
+    """The unfinished-run record, or {}."""
+    path = _run_path()
+    if not path or not os.path.exists(path):
+        return {}
+    try:
+        with open(path, encoding="utf-8") as fh:
+            data = json.load(fh)
+    except Exception:
+        return {}
+    if not isinstance(data, dict) or not isinstance(data.get("combos"), list):
+        return {}
+    return data
+
+
+def _run_save(record):
+    path = _run_path()
+    if not path or not isinstance(record, dict):
+        return
+    try:
+        folder = os.path.dirname(path)
+        if folder:
+            os.makedirs(folder, exist_ok=True)
+        tmp = path + ".tmp"
+        with open(tmp, "w", encoding="utf-8") as fh:
+            json.dump(record, fh)
+        os.replace(tmp, path)
+    except Exception:
+        pass
+
+
+def _run_clear():
+    try:
+        os.remove(_run_path())
+    except Exception:
+        pass
 
 
 def _sv(key, default=None):
@@ -374,6 +421,8 @@ def _clear(which):
         # The detected country cache goes with the pool it describes.
         st.session_state[_GEO_LOADED_KEY] = False
         ms_web.save_geo(_geo_path(), {})
+    if which in ("all", "combos", "results"):
+        _run_clear()
     st.session_state.pop(_PENDING_KEY, None)
     _save_state()
 
@@ -382,7 +431,7 @@ _owner = _owner()
 if st.session_state.get(_OWNER_KEY) != _owner:
     st.session_state[_OWNER_KEY] = _owner
     for _k in (_RESULTS_KEY, _STOP_KEY, _TRACE_KEY, _PROBE_KEY, _HEALTH_KEY,
-               _INSPECT_KEY):
+               _INSPECT_KEY, _LIVE_KEY):
         st.session_state.pop(_k, None)
     st.session_state[_GEO_LOADED_KEY] = False
     _load_state()
@@ -759,10 +808,13 @@ if _per > ms_web.ACCOUNTS_PER_PROXY_WARN:
 # behind a probe that has not run yet.
 _health_summary = st.empty()
 _health_verdict = st.empty()
-_health_rows = st.empty()
-_health_census = st.empty()
-_health_dead = st.empty()
-_health_conn = st.empty()
+
+with st.expander("Probe results - every line, the country census, the HTTPS sample",
+                 expanded=True):
+    _health_rows = st.empty()
+    _health_census = st.empty()
+    _health_dead = st.empty()
+    _health_conn = st.empty()
 
 
 def _render_health():
@@ -982,6 +1034,61 @@ _inspect_cfg = {"on": _inspect_on, "capture": _inspect_caps,
                 "shot_statuses": _inspect_statuses, "max_shots": _inspect_max,
                 "only": _inspect_only, "root": _debug_root()}
 
+# ---- live inspector -----------------------------------------------------
+# The panel is created OUTSIDE the run, so it is not thrown away when the run
+# ends and the last frame stays on screen. The painter owns the writes.
+_live_host = st.empty()
+
+
+def _render_live():
+    last = st.session_state.get(_LIVE_KEY) or {}
+    with _live_host.container():
+        if not last:
+            st.caption("Inspector idle - it paints the current checkpoint while a "
+                       "run is live, and keeps the last one after it ends.")
+            return
+        st.caption("**Inspecting** `%s` - %s" % (last.get("who") or "?",
+                                                 last.get("msg") or ""))
+        shot = last.get("shot") or ""
+        if shot and os.path.isfile(shot):
+            try:
+                with open(shot, "rb") as fh:
+                    st.image(fh.read(), caption=os.path.basename(shot), width=560)
+            except Exception:
+                pass
+
+
+if _inspect_on:
+    _render_live()
+
+# ---- unfinished run -----------------------------------------------------
+_record = _run_load()
+_remaining = []
+if _record and not _record.get("finished"):
+    _done_map = _record.get("done") or {}
+    _remaining = [c for c in (_record.get("combos") or [])
+                  if isinstance(c, list) and len(c) == 2 and c[0]
+                  and c[0] not in _done_map]
+if _remaining:
+    st.warning("An unfinished run from **%s** has **%d of %d** account(s) left."
+               % (_record.get("started_at") or "earlier", len(_remaining),
+                  len(_record.get("combos") or [])))
+    _rb1, _rb2 = st.columns(2)
+    with _rb1:
+        _resume = st.button("\u25b6 Resume the %d left" % len(_remaining),
+                            type="primary", width="stretch", disabled=not _ready)
+    with _rb2:
+        _discard = st.button("Discard the record", width="stretch")
+else:
+    _resume = False
+    _discard = False
+
+if _discard:
+    _run_clear()
+    st.session_state[_RESULTS_KEY] = []
+    _save_state()
+    st.rerun()
+
 _r1, _r2 = st.columns([0.6, 0.4])
 with _r1:
     _go = st.button("\U0001f511 Check accounts", type="primary", width="stretch",
@@ -994,9 +1101,38 @@ if _stop_clicked:
     _ev = st.session_state.get(_STOP_KEY)
     if _ev is not None:
         _ev.set()
-    st.info("Stop asked. Accounts in flight finish their current step.")
+    st.info("Stop asked. Accounts in flight finish their current step; every "
+            "finished account is already in the record, so Resume picks up the "
+            "rest.")
 
-if _go:
+
+def _start_run(accounts, record=None):
+    if not accounts:
+        return
+    _resume_mode = record is not None
+    if record is None:
+        record = {"schema": 1,
+                  "started_at": datetime.now().strftime("%Y-%m-%d %H:%M:%S"),
+                  "finished": False, "combos": [list(a) for a in accounts],
+                  "done": {}}
+    else:
+        record["finished"] = False
+        record.setdefault("done", {})
+    _run_save(record)
+
+    if _resume_mode:
+        _seed = []
+        for _ce, _cp in record.get("combos") or []:
+            _cd = (record.get("done") or {}).get(_ce)
+            if not _cd:
+                continue
+            _seed.append({"email": _ce, "password": _cp,
+                          "status": _cd.get("status"),
+                          "detail": _cd.get("detail"),
+                          "node": _cd.get("node") or "", "cookies": [],
+                          "storage_state": None, "files": {}})
+        st.session_state[_RESULTS_KEY] = _seed
+
     _blocked = False
     if _gate_on and [p for p in _good_pool if not ms_web.is_direct(p)]:
         with st.spinner("gate: screening %d proxy line(s)" % len(_good_pool)):
@@ -1012,131 +1148,140 @@ if _go:
             st.error("The proxy gate blocked the run - %s." % _gate_msg)
             if _force:
                 st.warning("Start anyway is on, so the run continues.")
-    if not _blocked or _force:
-        _health = st.session_state.get(_HEALTH_KEY) or {}
-        _scores = {r[0]: (r[4] if len(r) > 4 else 0)
-                   for r in (_health.get("rows") or [])}
-        _use, _dropped, _note, _fell_back = ms_web.filter_pool(
-            _good_pool, _pool_set, _country, _min_score, _scores)
-        if _note:
-            if _fell_back:
-                st.warning(_note)
-            else:
-                st.caption(_note)
+    if _blocked and not _force:
+        return
 
-        _stop = threading.Event()
-        st.session_state[_STOP_KEY] = _stop
-        _trace = st.session_state.setdefault(_TRACE_KEY, [])
-        _tlock = st.session_state[_TRACE_LOCK]
-        _dir = _out_dir()
-        _tpath = _trace_file()
+    _health = st.session_state.get(_HEALTH_KEY) or {}
+    _scores = {r[0]: (r[4] if len(r) > 4 else 0)
+               for r in (_health.get("rows") or [])}
+    _use, _dropped, _note, _fell_back = ms_web.filter_pool(
+        _good_pool, _pool_set, _country, _min_score, _scores)
+    if _note:
+        if _fell_back:
+            st.warning(_note)
+        else:
+            st.caption(_note)
 
-        _bar = st.progress(0.0, text="starting")
-        _live = st.empty()
-        _live_inspect = st.empty()
+    _stop = threading.Event()
+    st.session_state[_STOP_KEY] = _stop
+    _trace = st.session_state.setdefault(_TRACE_KEY, [])
+    _tlock = st.session_state[_TRACE_LOCK]
+    _dir = _out_dir()
+    _tpath = _trace_file()
 
-        _events = queue.Queue()
-        _paint_stop = threading.Event()
-        _paint_state = {"last_trace": 0.0}
-        _ctx = None
-        try:
-            from streamlit.runtime.scriptrunner import (
-                get_script_run_ctx, add_script_run_ctx)
-            _ctx = get_script_run_ctx()
-        except Exception:
-            get_script_run_ctx = add_script_run_ctx = None
+    _bar = st.progress(0.0, text="starting")
+    _live = st.empty()
 
-        def _paint_loop():
-            if _ctx is not None and add_script_run_ctx is not None:
-                try:
-                    add_script_run_ctx(threading.current_thread(), _ctx)
-                except Exception:
-                    pass
-            while not _paint_stop.is_set():
-                try:
-                    item = _events.get(timeout=0.25)
-                except queue.Empty:
-                    continue
-                if item is None:
-                    break
-                kind = item[0]
-                try:
-                    if kind == "trace":
-                        now = time.time()
-                        if now - _paint_state["last_trace"] < 0.4:
-                            continue
-                        _paint_state["last_trace"] = now
-                        if _trace_on:
-                            _render_trace()
-                    elif kind == "progress":
-                        _done, _total, _text = item[1], item[2], item[3]
-                        _bar.progress(min(1.0, _done / float(_total or 1)),
-                                      text=_text)
-                        _live.caption(_text)
-                    elif kind == "inspect":
-                        _who, _msg, _shot = item[1], item[2], item[3]
-                        if _shot:
-                            try:
-                                with open(_shot, "rb") as _fh:
-                                    _live_inspect.image(
-                                        _fh.read(),
-                                        caption="%s - %s" % (_who, _msg),
-                                        width=560)
-                            except Exception:
-                                _live_inspect.caption("%s - %s" % (_who, _msg))
-                        else:
-                            _live_inspect.caption("inspecting `%s` - %s"
-                                                  % (_who, _msg))
-                except Exception:
-                    pass
+    _events = queue.Queue()
+    _paint_stop = threading.Event()
+    _paint_state = {"last_trace": 0.0}
+    _ctx = None
+    try:
+        from streamlit.runtime.scriptrunner import (
+            get_script_run_ctx, add_script_run_ctx)
+        _ctx = get_script_run_ctx()
+    except Exception:
+        get_script_run_ctx = add_script_run_ctx = None
 
-        _painter = threading.Thread(target=_paint_loop, daemon=True)
-        _painter.start()
+    def _paint_loop():
+        if _ctx is not None and add_script_run_ctx is not None:
+            try:
+                add_script_run_ctx(threading.current_thread(), _ctx)
+            except Exception:
+                pass
+        while not _paint_stop.is_set():
+            try:
+                item = _events.get(timeout=0.25)
+            except queue.Empty:
+                continue
+            if item is None:
+                break
+            kind = item[0]
+            try:
+                if kind == "trace":
+                    now = time.time()
+                    if now - _paint_state["last_trace"] < 0.4:
+                        continue
+                    _paint_state["last_trace"] = now
+                    if _trace_on:
+                        _render_trace()
+                elif kind == "progress":
+                    _done, _total, _text = item[1], item[2], item[3]
+                    _bar.progress(min(1.0, _done / float(_total or 1)),
+                                  text=_text)
+                    _live.caption(_text)
+                elif kind == "inspect":
+                    st.session_state[_LIVE_KEY] = {"who": item[1], "msg": item[2],
+                                                   "shot": item[3]}
+                    if _inspect_on:
+                        _render_live()
+            except Exception:
+                pass
 
-        def _trace_cb(level, msg, who, line):
-            with _tlock:
-                _trace.append(line)
-                if len(_trace) > _TRACE_MAX:
-                    del _trace[:len(_trace) - _TRACE_MAX]
-            _events.put(("trace",))
+    _painter = threading.Thread(target=_paint_loop, daemon=True)
+    _painter.start()
 
-        def _progress(done, total, email, status):
-            _events.put(("progress", done, total,
-                         "%d / %d - %s (%s)" % (done, total, email, status)))
+    def _trace_cb(level, msg, who, line):
+        with _tlock:
+            _trace.append(line)
+            if len(_trace) > _TRACE_MAX:
+                del _trace[:len(_trace) - _TRACE_MAX]
+        _events.put(("trace",))
 
-        def _inspect_note(email, msg, shot):
-            _events.put(("inspect", email, msg, shot))
+    def _progress(done, total, email, status):
+        _events.put(("progress", done, total,
+                     "%d / %d - %s (%s)" % (done, total, email, status)))
 
-        try:
-            _rows = ms_web.run_batch(
-                _accounts, workers=_workers, proxies=_use, mode=_mode,
-                sticky=_sticky, out_dir=_dir, progress=_progress, stop=_stop,
-                trace=_trace_cb, trace_path=_tpath, inspect=_inspect_cfg,
-                inspect_note=_inspect_note, human=_human, warm=_warm,
-                scores=_scores)
-        except Exception as _exc:
-            _rows = []
-            st.error("The run itself raised: %s: %s" % (type(_exc).__name__, _exc))
+    def _inspect_note(email, msg, shot):
+        _events.put(("inspect", email, msg, shot))
 
-        _paint_stop.set()
-        _events.put(None)
-        try:
-            _painter.join(2.0)
-        except Exception:
-            pass
-
-        st.session_state[_RESULTS_KEY] = _rows
-        _bar.progress(1.0, text="finished")
-        _counts = {}
-        for _r in _rows:
-            _counts[_r.get("status")] = _counts.get(_r.get("status"), 0) + 1
-        _ledger("ms-web", "ran %d, valid %d"
-                % (len(_rows), _counts.get("valid", 0)), n=len(_rows))
+    def _on_result(email, status, detail, node):
+        (record.get("done") or {})[email] = {"status": status,
+                                             "detail": detail, "node": node}
+        _run_save(record)
         _save_state()
-        st.success("Finished. %d account(s): %s"
-                   % (len(_rows), ", ".join("%s %d" % (k, v)
-                                            for k, v in sorted(_counts.items()))))
-        _render_trace()
+
+    try:
+        _rows = ms_web.run_batch(
+            accounts, workers=_workers, proxies=_use, mode=_mode,
+            sticky=_sticky, out_dir=_dir, progress=_progress, stop=_stop,
+            trace=_trace_cb, trace_path=_tpath, inspect=_inspect_cfg,
+            inspect_note=_inspect_note, human=_human, warm=_warm,
+            scores=_scores, on_result=_on_result)
+    except Exception as _exc:
+        _rows = []
+        st.error("The run itself raised: %s: %s" % (type(_exc).__name__, _exc))
+
+    _paint_stop.set()
+    _events.put(None)
+    try:
+        _painter.join(2.0)
+    except Exception:
+        pass
+
+    record["finished"] = True
+    _run_save(record)
+
+    st.session_state[_RESULTS_KEY] = _rows
+    _bar.progress(1.0, text="finished")
+    _counts = {}
+    for _r in _rows:
+        _counts[_r.get("status")] = _counts.get(_r.get("status"), 0) + 1
+    _ledger("ms-web", "ran %d, valid %d"
+            % (len(_rows), _counts.get("valid", 0)), n=len(_rows))
+    _save_state()
+    st.success("Finished. %d account(s): %s"
+               % (len(_rows), ", ".join("%s %d" % (k, v)
+                                        for k, v in sorted(_counts.items()))))
+    if _inspect_on:
+        _render_live()
+    _render_trace()
+
+
+if _go and _accounts:
+    _start_run(_accounts)
+if _resume and _remaining:
+    _start_run(_remaining, _record)
 # @@END 013 RUN
 
 # @@BLOCK 014 RESULTS deps=013
@@ -1309,12 +1454,14 @@ with st.expander("\u2139 What each verdict means, and what it does not"):
 st.markdown("---")
 st.markdown("### 10. Inspector (debug mode)")
 st.caption("A headless DevTools that runs DURING a normal batch, off unless you "
-           "switch it on. It records the streams you pick and screenshots only "
-           "the statuses you tick. Each account gets its own bundle, zipped.")
+           "switch it on. It records the streams you pick, screenshots only the "
+           "statuses you tick, and reports the current checkpoint live in "
+           "section 6. Each account gets its own bundle, zipped.")
 
 _dbg_on = st.toggle("Debug / inspector mode", key="_mw_debug",
                     value=bool(_sv("debug", False)),
-                    help="Attaches a recorder to every account in the run.")
+                    help="Attaches a recorder to every account in the run and "
+                         "paints its checkpoints live.")
 _sv_set("debug", _dbg_on)
 
 if _dbg_on:
@@ -1375,6 +1522,8 @@ if _dbg_on:
                 def _dt(level, msg):
                     _buf.append("%s  [%s]  %s"
                                 % (datetime.now().strftime("%H:%M:%S"), level, msg))
+                    st.session_state[_LIVE_KEY] = {"who": _dbg_email, "msg": msg,
+                                                   "shot": ""}
                     if len(_buf) % 4 == 0:
                         try:
                             _tlog.code("\n".join(_buf[-40:]), language="text")
@@ -1443,13 +1592,25 @@ if _dbg_on:
                 except Exception:
                     return ""
 
+            try:
+                _summ = json.loads(_read("summary.json") or "{}")
+            except Exception:
+                _summ = {}
+            _caps = _summ.get("capture") or []
+
             if _maps:
+                # The last checkpoint on a marketing-page timeout holds one
+                # control, so the map is pickable instead of last-only.
+                _pick = st.selectbox(
+                    "Click map at which checkpoint", _maps,
+                    index=len(_maps) - 1,
+                    key="cm_%s_%s" % (ms_web._slug(_b_email), _b_email))
                 try:
-                    _map_rows = json.loads(_read(_maps[-1], 400000) or "[]")
+                    _map_rows = json.loads(_read(_pick, 400000) or "[]")
                 except Exception:
                     _map_rows = []
-                st.markdown("**Click map** - last checkpoint, %d control(s)."
-                            % len(_map_rows))
+                st.markdown("**Click map** - `%s`, %d control(s)."
+                            % (_pick, len(_map_rows)))
                 if _map_rows:
                     st.dataframe(_map_rows, width="stretch", height=220,
                                  hide_index=True)
@@ -1464,15 +1625,21 @@ if _dbg_on:
             _cc1, _cc2 = st.columns(2)
             with _cc1:
                 st.markdown("**Console**")
-                st.code(_read("console.jsonl") or "not captured", language="text")
+                if "console" not in _caps:
+                    st.caption("not requested for this run")
+                else:
+                    st.code(_read("console.jsonl") or "empty", language="text")
             with _cc2:
                 st.markdown("**Notes**")
                 st.code(_read("notes.log") or "empty", language="text")
             with st.expander("Network"):
-                st.code(_read("network.jsonl") or "not captured", language="text")
+                if "network" not in _caps:
+                    st.caption("not requested for this run")
+                else:
+                    st.code(_read("network.jsonl") or "empty", language="text")
             with st.expander("Sources and resources"):
-                st.code(_read("sources.json") or "not captured", language="json")
-                st.code(_read("resources.json") or "not captured", language="json")
+                st.code(_read("sources.json") or "not requested", language="json")
+                st.code(_read("resources.json") or "not requested", language="json")
             with st.expander("DOM snapshots"):
                 for _hn in [n for n in _all if n.startswith("elements_")]:
                     st.download_button(_hn, data=_read(_hn).encode("utf-8"),
