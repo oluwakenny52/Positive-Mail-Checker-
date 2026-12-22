@@ -49,9 +49,19 @@ detected unusual activity", is a SECURITY-INFO GATE with a Next button. It
 carries "unusual activity", which `_LOCK` matches, so `_settle` used to return
 `locked` within half a second and never press Next - the account was recorded as
 locked while it sat one click from a proof picker. It carries "verify your
-identity" too, which `_2FA` matches, so `secure` is checked before BOTH. On that
-token the flow presses the page's own primary action and re-settles, bounded to
-SECURE_RECOVER, and only a page that stays put becomes `twofa`.
+identity" too, which `_2FA` matches, so `secure` is checked before BOTH.
+
+PRESSING IT IS NOT ENOUGH - THE PAGE HAS TO MOVE
+------------------------------------------------
+The gate carries a list of proof choices above that button, and pressing Next
+with nothing selected re-renders the same screen. Two presses in a row therefore
+looked like a dead button on madara1292004 and the account fell through to
+`twofa` with the gate untouched. `_press_secure` selects a proof option first,
+presses the page's own primary action, then judges the press by a FINGERPRINT of
+the page - URL and body length - instead of by whether the click call returned.
+Only a page that changes counts as progress. A page that holds after
+SECURE_RECOVER rounds is a real factor and becomes `twofa`, with a detail that
+says it did not advance.
 
 THE THROTTLE PAGE IS NOT A WRONG PASSWORD
 -----------------------------------------
@@ -156,9 +166,26 @@ A FIELD THAT IS NOT THERE MUST NOT COST A MINUTE
 ------------------------------------------------
 `_visible` waited the FULL timeout on EACH selector in turn - three selectors at
 20 s meant 60 s to conclude "no email field", and the transport retry multiplied
-that by three. It polls all selectors inside ONE budget now and bails the moment
-a terminal page (throttle, lock, no-account) is on screen, so the same
-conclusion costs 20 s worst case and usually under two.
+that by three. `_await_email` polls all three inside ONE 12 s budget, bails the
+moment a terminal page (throttle, lock, no-account) is on screen, and exits in
+about 1.6 s on a blank page, because no field is coming.
+
+THE BOUNCE TO account.live.com/ar/cancel IS THE WARM PROFILE
+------------------------------------------------------------
+A bundle showed the login page loading and then, one second later, navigating
+itself to `account.live.com/ar/cancel?...&ru=login.live.com/login.srf`. That
+shell is account recovery: it paints nothing, has no email field and no
+resources, so the address wait burned its whole budget on it - three transport
+attempts in a row, on three different nodes, for 68 seconds an account. The node
+was never at fault; the constant was the warm profile. A stale `__Host-MSAAUTHP`
+or `amsc` replayed into `login.live.com` makes it judge the session state
+inconsistent and hand you to recovery.
+
+`_await_email` therefore watches the URL as well as the field. On the shell it
+clears the context's cookies, returns to the login page ONCE and carries on; a
+blank page is reported as a transport problem after 1.6 s instead of 12; and a
+transport retry starts COLD, because a retry that replays the same stale cookies
+is not a retry at all.
 
 POOL SCORING AND FILTERING
 --------------------------
@@ -463,6 +490,15 @@ MAIL_INTERSTITIAL_RETRY = 1
 MAIL_BUDGET_TWOFA = 10.0
 MAIL_BUDGET = 30.0
 ESCAPE_WAIT = 4.0
+# The address field is the first thing painted. A page that has not painted it
+# in this long is a transport problem, not a slow page.
+EMAIL_BUDGET = 12.0
+# login.live.com hands over to this shell when the state it was given is stale.
+AR_SHELLS = ("account.live.com/ar/", "/ar/cancel")
+AR_RECOVER = 1
+# How long a security-check press is given to move the page before it counts as
+# a press that did nothing.
+SECURE_STEP_BUDGET = 6.0
 
 HUMAN_FILL = (0.18, 0.45)
 HUMAN_SUBMIT = (0.35, 0.9)
@@ -1405,7 +1441,8 @@ def _visible(page, selectors, timeout=20.0, stop_on=None):
     with no email field cost three times the budget and the transport retry
     multiplied that again. This polls them together and returns the moment a
     terminal page (throttle / lock / no-account) is on screen, because no field
-    is coming.
+    is coming. `_await_email` is the address-step caller and adds the exits for
+    the recovery shell and a blank page.
     """
     end = time.time() + max(0.5, float(timeout or 20.0))
     signals = _EARLY_STOP if stop_on is None else tuple(stop_on)
@@ -1504,7 +1541,8 @@ def _wait_escape(page, t, budget=ESCAPE_WAIT):
 
 def _press_primary(page, t, budget_ms=4000):
     """Press the page's own primary action - the security-check 'Next'."""
-    for sel in SEL_SUBMIT + ("#iLandingViewAction", "button:has-text('Next')"):
+    for sel in (SEL_SUBMIT + ("#iLandingViewAction", "input[type='submit']",
+                              "button:has-text('Next')")):
         try:
             page.click(sel, timeout=budget_ms)
             t("CLICK", "primary pressed via %s" % sel)
@@ -1527,6 +1565,173 @@ def _body(page):
         return (page.inner_text("body") or "").lower()
     except Exception:
         return ""
+
+
+def _ar_shell(url):
+    """True on the account.live.com recovery shell - a page that paints nothing."""
+    u = str(url or "").lower()
+    return any(sig in u for sig in AR_SHELLS)
+
+
+def _page_blank(page):
+    """True when the document has neither text nor a single control."""
+    try:
+        if page.evaluate(
+                "() => document.body ? document.body.innerText.trim().length : 0"):
+            return False
+    except Exception:
+        pass
+    for sel in ("input", "button", "a[href]", "[role='button']"):
+        try:
+            if page.locator(sel).count():
+                return False
+        except Exception:
+            continue
+    return True
+
+
+def _drop_cookies(page):
+    """Clear the context's cookies - the warm profile has gone stale."""
+    try:
+        page.context.clear_cookies()
+    except Exception:
+        pass
+
+
+def _await_email(page, t, budget=EMAIL_BUDGET):
+    """The email field, with the recovery-shell and blank-page exits.
+
+    Returns (selector, why) - `why` is `terminal`, `blank`, `shell` or ''.
+
+    login.live.com bounces to account.live.com/ar/cancel when the cookies it was
+    handed are inconsistent, and that shell paints nothing. Waiting the full
+    budget on it was 20 s an attempt, three attempts an account, on every node.
+    Here the shell is recognised, the warm cookies are dropped and the login page
+    is taken back ONCE; a blank page gives up in about 1.6 s.
+    """
+    end = time.time() + max(3.0, float(budget or EMAIL_BUDGET))
+    recoveries = 0
+    blank = 0
+    while True:
+        for sel in SEL_EMAIL:
+            try:
+                loc = page.locator(sel).first
+                if loc.count() and loc.is_visible():
+                    return sel, ""
+            except Exception:
+                continue
+        body = _body(page)
+        if any(sig in body for sig in _EARLY_STOP):
+            return None, "terminal"
+        url = page.url or ""
+        if _ar_shell(url) and recoveries < AR_RECOVER:
+            recoveries += 1
+            t("WARN", "landed on the account.live.com recovery shell - the warm "
+                      "cookies are stale, clearing them and going back to the "
+                      "login page (%d/%d)" % (recoveries, AR_RECOVER))
+            _probe(page, "recovery-shell", kind="signal", shot=True)
+            _drop_cookies(page)
+            try:
+                page.goto(MS_LOGIN_URL, wait_until="domcontentloaded",
+                          timeout=30000)
+            except Exception as exc:
+                t("WARN", "return to the login page failed: %s"
+                  % type(exc).__name__)
+            time.sleep(0.8)
+            blank = 0
+            continue
+        if _page_blank(page):
+            blank += 1
+            if blank >= 4:
+                t("WARN", "the login page is blank - nothing painted at all")
+                _probe(page, "blank-landing", kind="signal", shot=True)
+                return None, "blank"
+        else:
+            blank = 0
+        if time.time() >= end:
+            return None, "shell" if _ar_shell(url) else ""
+        time.sleep(0.4)
+
+
+def _fingerprint(page):
+    """(url, body length) - what a security-check press is judged by."""
+    try:
+        url = page.url or ""
+    except Exception:
+        url = ""
+    body = _body(page)
+    return url, len(body)
+
+
+def _pick_proof(page, t):
+    """Select a proof option on the security page so Next has something to do.
+
+    "Help us secure your account" presents radio choices - email a code, use the
+    authenticator - above its button. With nothing selected the page's own Next
+    re-renders itself and looks exactly like a dead button, which is why two
+    presses in a row left madara1292004 on the same screen.
+    """
+    for sel in ("input[type='radio']:not([disabled])", "[role='radio']"):
+        try:
+            loc = page.locator(sel)
+            count = min(loc.count(), 8)
+        except Exception:
+            continue
+        for i in range(count):
+            try:
+                item = loc.nth(i)
+                if not item.is_visible():
+                    continue
+                checked = False
+                try:
+                    checked = bool(item.evaluate("el => !!el.checked"))
+                except Exception:
+                    pass
+                if checked:
+                    return True
+                item.click(timeout=2500)
+                t("CLICK", "proof option %d selected" % (i + 1))
+                time.sleep(0.4)
+                return True
+            except Exception:
+                continue
+    return False
+
+
+def _press_secure(page, t):
+    """Press the security page forward, then report whether the page moved.
+
+    A click that returns is not progress: the gate re-renders itself when it has
+    nothing selected. Select a proof, press, then compare a fingerprint of the
+    page and wait for it to change. Only a changed page counts.
+    """
+    before = _fingerprint(page)
+    picked = _pick_proof(page, t)
+    pressed = _press_primary(page, t)
+    if not pressed:
+        try:
+            page.evaluate(
+                "() => { const f = document.querySelector('form');"
+                " if (f) { if (f.requestSubmit) f.requestSubmit();"
+                " else f.submit(); } }")
+            t("CLICK", "security page form submitted from JS")
+            pressed = True
+        except Exception:
+            pass
+    if not pressed:
+        t("WARN", "no primary control on the security page (proof picked: %s)"
+          % picked)
+        return False
+    end = time.time() + SECURE_STEP_BUDGET
+    while time.time() < end:
+        time.sleep(0.5)
+        now = _fingerprint(page)
+        if now[0] != before[0] or abs(now[1] - before[1]) > 40:
+            t("STEP", "security page moved (%d -> %d chars of body)"
+              % (before[1], now[1]))
+            return True
+    t("WARN", "security page did not move after the press")
+    return False
 
 
 def _fill(page, selector, value, t, human=True):
@@ -1817,10 +2022,10 @@ def _login_once(page, email, password, mode, t, human=True):
         ok = _virtual_authenticator(page.context, page)
         t("STEP", "virtual authenticator: %s" % ("registered" if ok else "FAILED"))
 
-    email_sel = _visible(page, SEL_EMAIL, 20)
+    email_sel, why = _await_email(page, t, EMAIL_BUDGET)
     if not email_sel:
         body = _body(page)
-        t("WARN", "no email field; url=%s" % page.url)
+        t("WARN", "no email field (%s); url=%s" % (why or "timeout", page.url))
         if any(sig in body for sig in _NOACCT):
             return "invalid", "no such account"
         if any(sig in body for sig in _THROTTLE):
@@ -1832,8 +2037,13 @@ def _login_once(page, email, password, mode, t, human=True):
             if not _wait_password(page, t, 15):
                 return "twofa", "passkey screen, no password field"
             email_sel = None
+        elif why == "blank":
+            return "error", "blank login page - nothing painted (url=%s)" % page.url
+        elif why == "shell":
+            return "error", ("stuck on the account.live.com recovery shell "
+                             "(url=%s)" % page.url)
         else:
-            return "error", "email field never appeared"
+            return "error", "email field never appeared (url=%s)" % page.url
     if email_sel:
         t("DOM", "email field: %s" % email_sel)
         if not _fill(page, email_sel, email, t, human):
@@ -1919,14 +2129,24 @@ def _login_once(page, email, password, mode, t, human=True):
             break
         token = _settle(page, t, 30)
 
-    # The security-info gate is one click from a proof picker. Take the click.
+    # The security-info gate is one click from a proof picker - but the click has
+    # to actually move the page. _press_secure selects a proof, presses, and
+    # judges the press by a fingerprint, so a gate that re-renders itself is not
+    # mistaken for progress.
     secure_rounds = 0
+    secure_held = False
     while token == "secure" and secure_rounds < SECURE_RECOVER:
         secure_rounds += 1
         t("WARN", "security check page - pressing through %d/%d"
           % (secure_rounds, SECURE_RECOVER))
-        if not _press_primary(page, t):
-            t("WARN", "no primary button on the security check page")
+        if not _press_secure(page, t):
+            if secure_rounds < SECURE_RECOVER:
+                # The first press may only have rendered the proof list.
+                t("STEP", "another go from the same screen")
+                time.sleep(1.0)
+                continue
+            secure_held = True
+            t("WARN", "the security page held after %d press(es)" % secure_rounds)
             break
         token = _settle(page, t, 30)
         t("STEP", "after the security check: %s" % token)
@@ -1947,7 +2167,11 @@ def _login_once(page, email, password, mode, t, human=True):
     status, detail = _read_outcome(page, t)
     if status == "secure":
         status = "twofa"
-        detail = "security check held - identity verification demanded"
+        if secure_held:
+            detail = ("security check held - identity verification demanded and "
+                      "the page did not advance")
+        else:
+            detail = "security check held - identity verification demanded"
     t("STEP", "read as %s (%s)" % (status, detail))
     _probe(page, "outcome-%s" % status, kind="outcome")
 
@@ -2101,8 +2325,9 @@ def run_batch(accounts, workers=2, proxies=None, mode="block", sticky=True,
     `sticky` pins a node per account and is the default because rotating a proxy
     mid-flow is the strongest bot signal there is. A transport retry still steps
     to the NEXT node, so a dead node is never retried on itself. `warm` reloads
-    the account's own saved device profile first. `scores` (line -> 0-100)
-    orders the pool best-first.
+    the account's own saved device profile first - on the FIRST attempt only: a
+    retry that replays the same stale cookies is not a retry. `scores`
+    (line -> 0-100) orders the pool best-first.
 
     Workers PULL from a shared cursor instead of taking a fixed slice, so four
     workers really do mean four accounts in flight and a fast worker takes the
@@ -2217,14 +2442,26 @@ def run_batch(accounts, workers=2, proxies=None, mode="block", sticky=True,
                 try:
                     browser = _launch(pw, parse_proxy(line) if line else None)
                     ctx = _context(browser, mode)
-                    if warm:
+                    # A retry must change a condition, and here the condition
+                    # most likely to be at fault IS the warm profile: a stale
+                    # __Host-MSAAUTHP or amsc is what pushes the login page onto
+                    # the recovery shell. Attempt 1 keeps it, a retry goes cold.
+                    if warm and n == 1:
                         prior = load_state(email, out_dir)
                         if prior:
                             try:
-                                ctx.add_cookies(prior.get("cookies") or [])
-                                t("STEP", "warm profile loaded", email)
+                                _prior = prior.get("cookies") or []
+                                ctx.add_cookies(_prior)
+                                t("STEP", "warm profile loaded: %d cookie(s)%s"
+                                  % (len(_prior),
+                                     ", SSO token present"
+                                     if any(c.get("name") == "__Host-MSAAUTHP"
+                                            for c in _prior) else ""), email)
                             except Exception:
                                 t("WARN", "warm profile rejected", email)
+                    elif warm:
+                        t("STEP", "transport retry - starting cold, no warm "
+                                  "profile", email)
                     page = ctx.new_page()
                     if rec is not None:
                         rec.attach(page)
