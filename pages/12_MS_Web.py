@@ -232,7 +232,9 @@ if not (hasattr(ms_web, "run_batch") and hasattr(ms_web, "BLOCK_PASSKEY_JS")
         and hasattr(ms_web, "load_geo") and hasattr(ms_web, "save_geo")
         and hasattr(ms_web, "health_rows") and hasattr(ms_web, "pool_summary")
         and hasattr(ms_web, "dead_endpoints") and hasattr(ms_web, "country_census")
-        and hasattr(ms_web, "_tagged_country") and hasattr(ms_web, "_strip_tag")):
+        and hasattr(ms_web, "_tagged_country") and hasattr(ms_web, "_strip_tag")
+        and hasattr(ms_web, "_await_email") and hasattr(ms_web, "_page_blank")
+        and hasattr(ms_web, "AR_SHELLS")):
     ms_web = importlib.reload(ms_web)
 
 _OWNER_KEY = "_mw_owner"
@@ -327,6 +329,35 @@ def _run_clear():
         os.remove(_run_path())
     except Exception:
         pass
+
+
+def _seed_results_from_record():
+    """Rebuild the results table from the run record.
+
+    The record is the only thing that outlives a script run. Without this, a
+    Stop left an empty screen: the finished accounts were on disk and nowhere
+    on the page. Now they are painted again, marked `partial`, with the
+    remainder still resumable above them.
+    """
+    if st.session_state.get(_RESULTS_KEY):
+        return
+    rec = _run_load()
+    done = rec.get("done") or {}
+    if not done:
+        return
+    seed = []
+    for combo in rec.get("combos") or []:
+        if not isinstance(combo, list) or len(combo) != 2 or not combo[0]:
+            continue
+        hit = done.get(combo[0])
+        if not hit:
+            continue
+        seed.append({"email": combo[0], "password": combo[1],
+                     "status": hit.get("status"), "detail": hit.get("detail"),
+                     "node": hit.get("node") or "", "cookies": [],
+                     "storage_state": None, "files": {}, "partial": True})
+    if seed:
+        st.session_state[_RESULTS_KEY] = seed
 
 
 def _sv(key, default=None):
@@ -435,6 +466,9 @@ if st.session_state.get(_OWNER_KEY) != _owner:
         st.session_state.pop(_k, None)
     st.session_state[_GEO_LOADED_KEY] = False
     _load_state()
+
+# A stopped run, or a reload mid-run, must still show what finished.
+_seed_results_from_record()
 
 if not isinstance(st.session_state.get(_TRACE_KEY), list):
     st.session_state[_TRACE_KEY] = []
@@ -1070,9 +1104,11 @@ if _record and not _record.get("finished"):
                   if isinstance(c, list) and len(c) == 2 and c[0]
                   and c[0] not in _done_map]
 if _remaining:
-    st.warning("An unfinished run from **%s** has **%d of %d** account(s) left."
+    st.warning("An unfinished run from **%s** has **%d of %d** account(s) left. "
+               "The %d that finished are in section 7."
                % (_record.get("started_at") or "earlier", len(_remaining),
-                  len(_record.get("combos") or [])))
+                  len(_record.get("combos") or []),
+                  len(_record.get("done") or {})))
     _rb1, _rb2 = st.columns(2)
     with _rb1:
         _resume = st.button("\u25b6 Resume the %d left" % len(_remaining),
@@ -1101,9 +1137,9 @@ if _stop_clicked:
     _ev = st.session_state.get(_STOP_KEY)
     if _ev is not None:
         _ev.set()
-    st.info("Stop asked. Accounts in flight finish their current step; every "
-            "finished account is already in the record, so Resume picks up the "
-            "rest.")
+    st.info("Stop asked. Accounts in flight finish their current step. Every "
+            "finished account is already in section 7 and in the run record, so "
+            "the rest can be resumed.")
 
 
 def _start_run(accounts, record=None):
@@ -1115,6 +1151,7 @@ def _start_run(accounts, record=None):
                   "started_at": datetime.now().strftime("%Y-%m-%d %H:%M:%S"),
                   "finished": False, "combos": [list(a) for a in accounts],
                   "done": {}}
+        st.session_state[_RESULTS_KEY] = []
     else:
         record["finished"] = False
         record.setdefault("done", {})
@@ -1130,7 +1167,7 @@ def _start_run(accounts, record=None):
                           "status": _cd.get("status"),
                           "detail": _cd.get("detail"),
                           "node": _cd.get("node") or "", "cookies": [],
-                          "storage_state": None, "files": {}})
+                          "storage_state": None, "files": {}, "partial": True})
         st.session_state[_RESULTS_KEY] = _seed
 
     _blocked = False
@@ -1236,9 +1273,23 @@ def _start_run(accounts, record=None):
         _events.put(("inspect", email, msg, shot))
 
     def _on_result(email, status, detail, node):
-        (record.get("done") or {})[email] = {"status": status,
-                                             "detail": detail, "node": node}
+        """Write the account the moment it lands - record AND results list.
+
+        The results list used to be assigned only after run_batch returned, so a
+        Stop threw away everything that had already finished. It is appended to
+        here instead, which is also what a rerun reads.
+        """
+        record.setdefault("done", {})[email] = {"status": status,
+                                                "detail": detail, "node": node}
         _run_save(record)
+        live = st.session_state.get(_RESULTS_KEY)
+        if not isinstance(live, list):
+            live = []
+        live = [r for r in live if r.get("email") != email]
+        live.append({"email": email, "password": "", "status": status,
+                     "detail": detail, "node": node, "cookies": [],
+                     "storage_state": None, "files": {}, "partial": True})
+        st.session_state[_RESULTS_KEY] = live
         _save_state()
 
     try:
@@ -1259,20 +1310,27 @@ def _start_run(accounts, record=None):
     except Exception:
         pass
 
-    record["finished"] = True
+    # A stopped run is NOT finished: the remainder must stay resumable.
+    record["finished"] = not _stop.is_set()
     _run_save(record)
 
     st.session_state[_RESULTS_KEY] = _rows
-    _bar.progress(1.0, text="finished")
+    _bar.progress(1.0, text="stopped" if _stop.is_set() else "finished")
     _counts = {}
     for _r in _rows:
         _counts[_r.get("status")] = _counts.get(_r.get("status"), 0) + 1
     _ledger("ms-web", "ran %d, valid %d"
             % (len(_rows), _counts.get("valid", 0)), n=len(_rows))
     _save_state()
-    st.success("Finished. %d account(s): %s"
-               % (len(_rows), ", ".join("%s %d" % (k, v)
-                                        for k, v in sorted(_counts.items()))))
+    if _stop.is_set():
+        st.warning("Stopped. %d account(s) resolved: %s. The rest are in the run "
+                   "record - press Resume."
+                   % (len(_rows), ", ".join("%s %d" % (k, v)
+                                            for k, v in sorted(_counts.items()))))
+    else:
+        st.success("Finished. %d account(s): %s"
+                   % (len(_rows), ", ".join("%s %d" % (k, v)
+                                            for k, v in sorted(_counts.items()))))
     if _inspect_on:
         _render_live()
     _render_trace()
@@ -1289,6 +1347,13 @@ _rows = st.session_state.get(_RESULTS_KEY) or []
 
 st.markdown("### 7. Results")
 if _rows:
+    _partial = [r for r in _rows if r.get("partial")]
+    if _partial:
+        st.warning("This run was **stopped**. The **%d** account(s) below "
+                   "finished before the stop and are kept; the remainder is in "
+                   "the run record in section 6 and can be resumed."
+                   % len(_partial))
+
     _n = {}
     for _r in _rows:
         _n[_r.get("status")] = _n.get(_r.get("status"), 0) + 1
@@ -1325,7 +1390,9 @@ if _rows:
     if _e:
         with st.expander("\u26a0 %d account(s) did not resolve" % len(_e)):
             st.caption("An `error` is a transport, timeout, browser or proxy "
-                       "problem - not a fact about the account.")
+                       "problem - not a fact about the account. `blank login "
+                       "page` and `recovery shell` mean the page never painted "
+                       "the form, so the retry steps to another node.")
             for r in _e[:40]:
                 st.caption("`%s` - %s" % (r.get("email"), r.get("detail")))
 
