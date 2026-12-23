@@ -261,16 +261,6 @@ _RUN_NAME = "ms_web_run.json"
 _PARTIAL_NAME = "ms_web_partial.jsonl"
 _RUN_LOCK = threading.Lock()
 # RESOLVED ON THE MAIN THREAD, ONCE. THIS IS THE STOP FIX.
-#
-# auth.user_file() asks st.session_state for the passkey hash. A worker thread
-# has no script-run context, so that read raises, _anon_id() catches it and falls
-# back to "anonlocal". Every _partial_append and _run_save fired from on_result
-# therefore wrote anonlocal_ms_web_partial.jsonl and anonlocal_ms_web_run.json,
-# while the page read <hash>_ms_web_partial.jsonl. Two different files, both
-# wrapped in try/except, so nothing complained: the results were written and the
-# page never saw them, the record's `done` was empty so the banner said 26 of 26,
-# and the record itself (written at run start on the main thread) kept the Resume
-# offer up. A path is bound here now and no thread resolves one again.
 _PATHS = {}
 _SV = (
     "paste", "src", "proxies", "geo", "sticky", "pool_set", "country",
@@ -375,15 +365,7 @@ def _run_clear():
 
 
 def _partial_append(row):
-    """One JSON line per finished account, written from the worker thread.
-
-    The record is rewritten whole, so it is only ever as fresh as its last
-    successful write - and that write used to resolve its path through
-    session_state, which a bare worker thread does not own. The path is bound
-    now, and this is append-only and needs no Streamlit at all: even if a record
-    write is lost, the accounts that finished are still on disk and can be
-    painted again.
-    """
+    """One JSON line per finished account, written from the worker thread."""
     path = _partial_path()
     if not path:
         return
@@ -434,15 +416,16 @@ def _partial_clear():
 def _seed_results_from_record():
     """Rebuild the results table from what finished, before the next paint.
 
-    The record and the partial file are the only things that outlive a script
-    run, and a worker thread cannot reach session_state at all - so on a stop
-    they are the ONLY record of what happened. Every account they name is put
-    back on the page, marked `partial`, with the remainder still resumable.
-
-    Rows already on screen win on cookies: a reload after a finished run must not
-    throw away a jar it already holds.
+    ONLY for an UNFINISHED run. A completed run has ms_web_run.json and
+    ms_web_partial.jsonl cleared at the end of _start_run and its rows saved in
+    ms_web_state.json, so this must return early on a finished record -
+    otherwise every rerun after a completed run re-seeds all combos with
+    partial=True and paints the 'This run was stopped' banner over 26 finished
+    accounts.
     """
     rec = _run_load()
+    if not rec or rec.get("finished"):
+        return
     done = dict(rec.get("done") or {})
     for email, hit in _partial_read().items():
         done.setdefault(email, hit)
@@ -489,8 +472,6 @@ def _save_state():
         blob = {k: st.session_state.get("_sv_" + k) for k in _SV
                 if ("_sv_" + k) in st.session_state}
     except Exception:
-        # A bare worker thread has no session to read. Return instead of writing
-        # an empty blob over a good file.
         return
     res = st.session_state.get(_RESULTS_KEY)
     if isinstance(res, list):
@@ -566,7 +547,6 @@ def _clear(which):
         if which == "inspector":
             st.session_state.pop(_INSPECT_KEY, None)
     if which in ("all", "proxies"):
-        # The detected country cache goes with the pool it describes.
         st.session_state[_GEO_LOADED_KEY] = False
         ms_web.save_geo(_geo_path(), {})
     if which in ("all", "combos", "results"):
@@ -1191,8 +1171,6 @@ _inspect_cfg = {"on": _inspect_on, "capture": _inspect_caps,
                 "only": _inspect_only, "root": _debug_root()}
 
 # ---- live inspector -----------------------------------------------------
-# The panel is created OUTSIDE the run, so it is not thrown away when the run
-# ends and the last frame stays on screen. The painter owns the writes.
 _live_host = st.empty()
 
 
@@ -1218,8 +1196,6 @@ if _inspect_on:
     _render_live()
 
 # ---- unfinished run -----------------------------------------------------
-# `done` comes from the record AND the append-only partial file AND the rows
-# already on screen, because a stopped run must still know what it has.
 _record = _run_load()
 _done_map = dict(_record.get("done") or {}) if _record else {}
 for _pe, _ph in _partial_read().items():
@@ -1271,14 +1247,8 @@ if _stop_clicked:
             "rest can be resumed.")
 
 # ---- results ------------------------------------------------------------
-# Created BEFORE the run, because the main script blocks inside run_batch and
-# nothing below this point is rendered until it returns. The painter fills this
-# per account, so a stop can never leave an empty screen.
 _results_host = st.empty()
 
-# The download button needs a key that is unique for the WHOLE process, not per
-# paint: the painter paints repeatedly inside one script run, so a key derived
-# from the row count repeats and Streamlit raises DuplicateElementKey.
 _RES_SEQ = [0]
 
 
@@ -1363,12 +1333,12 @@ def _start_run(accounts, record=None):
     if not accounts:
         return
     _resume_mode = record is not None
+    _seed = []
     if record is None:
         record = {"schema": 1,
                   "started_at": datetime.now().strftime("%Y-%m-%d %H:%M:%S"),
                   "finished": False, "combos": [list(a) for a in accounts],
                   "done": {}}
-        # A fresh run starts from nothing: no old rows, no old partial lines.
         st.session_state[_RESULTS_KEY] = []
         _partial_clear()
     else:
@@ -1377,7 +1347,6 @@ def _start_run(accounts, record=None):
     _run_save(record)
 
     if _resume_mode:
-        _seed = []
         _have = dict(record.get("done") or {})
         for _pe, _ph in _partial_read().items():
             _have.setdefault(_pe, _ph)
@@ -1430,7 +1399,7 @@ def _start_run(accounts, record=None):
 
     _bar = st.progress(0.0, text="starting")
     _live = st.empty()
-    _live_rows = []
+    _live_rows = list(_seed) if _resume_mode else []
     _res_lock = threading.Lock()
 
     _events = queue.Queue()
@@ -1501,13 +1470,6 @@ def _start_run(accounts, record=None):
         _events.put(("inspect", email, msg, shot))
 
     def _on_result(email, status, detail, node):
-        """Record the account the moment it lands - file first, screen second.
-
-        This runs on a bare worker thread. session_state is NOT reachable from
-        there, so nothing here reads or writes it: the paths were bound on the
-        main thread at load, the two file writes come before anything else, and
-        the only handover to the page is the queue put.
-        """
         entry = {"status": status, "detail": detail, "node": node}
         _partial_append({"email": email, "status": status, "detail": detail,
                          "node": node})
@@ -1538,16 +1500,50 @@ def _start_run(accounts, record=None):
     except Exception:
         pass
 
-    # A run that did not cover every combo is NOT finished: the remainder must
-    # stay resumable. Judged by the record, not only by the event, because a
-    # toolbar Stop kills the script run without ever setting our event - and then
-    # the record would say "finished" with accounts still missing.
+    # ---- merge resume results ----
+    # run_batch(_remaining) only returned the newly finished accounts. The
+    # previously done accounts live in _seed; without this merge, assigning
+    # _rows to _RESULTS_KEY dropped them and the next rerun re-seeded everything
+    # as partial=True, painting "This run was stopped" over a finished run.
+    if _resume_mode and _seed:
+        _by_email = {}
+        for _r in _seed:
+            if isinstance(_r, dict) and _r.get("email"):
+                _by_email[_r["email"]] = _r
+        for _r in _rows:
+            if isinstance(_r, dict) and _r.get("email"):
+                _by_email[_r["email"]] = _r
+        _merged = []
+        _seen_em = set()
+        for _c in record.get("combos") or []:
+            if isinstance(_c, list) and len(_c) == 2 and _c[0]:
+                _em = _c[0]
+                if _em in _by_email and _em not in _seen_em:
+                    _merged.append(_by_email[_em])
+                    _seen_em.add(_em)
+        for _r in _rows:
+            if isinstance(_r, dict) and _r.get("email") and _r["email"] not in _seen_em:
+                _merged.append(_r)
+                _seen_em.add(_r["email"])
+        _rows = _merged
+
     _combos_n = len(record.get("combos") or [])
     _done_n = len(record.get("done") or {})
     _was_stopped = _stop.is_set() or _done_n < _combos_n
     record["finished"] = not _was_stopped
-    # File work FIRST: a StopException can end the run at the very next st call.
-    _run_save(record)
+    if _was_stopped:
+        _run_save(record)
+        for _r in _rows:
+            if isinstance(_r, dict):
+                _r["partial"] = True
+    else:
+        # Completed: clear the record and partial file so no rerun can re-seed
+        # this run as unfinished.
+        _run_clear()
+        _partial_clear()
+        for _r in _rows:
+            if isinstance(_r, dict):
+                _r.pop("partial", None)
 
     try:
         st.session_state[_RESULTS_KEY] = _rows
@@ -1560,8 +1556,13 @@ def _start_run(accounts, record=None):
         _save_state()
         _paint_results(_rows)
         if _was_stopped:
-            st.warning("Stopped. %d account(s) resolved: %s. The rest are in the "
-                       "run record - press Resume."
+            st.warning("Stopped. %d of %d account(s) resolved: %s. The rest are "
+                       "in the run record - press Resume."
+                       % (len(_rows), _combos_n,
+                          ", ".join("%s %d" % (k, v)
+                                    for k, v in sorted(_counts.items()))))
+        elif _resume_mode:
+            st.success("Resumed and finished. All %d account(s) complete: %s"
                        % (len(_rows), ", ".join("%s %d" % (k, v)
                                                 for k, v in sorted(_counts.items()))))
         else:
@@ -1571,12 +1572,9 @@ def _start_run(accounts, record=None):
         if _inspect_on:
             _render_live()
         _render_trace()
-        # Stop greys out once the run is over.
         if not _was_stopped:
             st.session_state[_STOP_KEY] = None
     except BaseException:
-        # StopException is a BaseException, and it fires on the first st call
-        # after a toolbar Stop. Everything above already reached the files.
         pass
 
 
