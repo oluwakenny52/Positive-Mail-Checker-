@@ -1224,6 +1224,16 @@ if _stop_clicked:
 # per account, so a stop can never leave an empty screen.
 _results_host = st.empty()
 
+# The download button needs a key that is unique for the WHOLE process, not per
+# paint: the painter paints repeatedly inside one script run, so a key derived
+# from the row count repeats and Streamlit raises DuplicateElementKey.
+_RES_SEQ = [0]
+
+
+def _res_key():
+    _RES_SEQ[0] += 1
+    return "dl_%d" % _RES_SEQ[0]
+
 
 def _paint_results(rows, live=False):
     """The results table. Painted by the painter during a run, and again after."""
@@ -1233,10 +1243,9 @@ def _paint_results(rows, live=False):
             st.caption("Waiting for the first account..." if live
                        else "Nothing yet. Paste combos and press Check accounts.")
             return
-        _done_n = len(rows)
         if live:
             st.info("Run in progress - **%d** account(s) resolved so far. Press "
-                    "Stop and they stay here." % _done_n)
+                    "Stop and they stay here." % len(rows))
         _part = [r for r in rows if r.get("partial")]
         if _part and not live:
             st.warning("This run was **stopped**. The **%d** account(s) below "
@@ -1295,7 +1304,7 @@ def _paint_results(rows, live=False):
                            file_name="ms_web_%s.json"
                                      % datetime.now().strftime("%Y%m%d_%H%M%S"),
                            mime="application/json", width="stretch",
-                           key="dl_%d" % _done_n)
+                           key=_res_key())
 
 
 def _start_run(accounts, record=None):
@@ -1508,8 +1517,7 @@ def _start_run(accounts, record=None):
     if _inspect_on:
         _render_live()
     _render_trace()
-    # Stop greys out once the run is over; the event itself is kept so the
-    # rerun that set it can still read it.
+    # Stop greys out once the run is over.
     if not _was_stopped:
         st.session_state[_STOP_KEY] = None
 
