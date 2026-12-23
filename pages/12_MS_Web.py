@@ -1862,14 +1862,57 @@ if _dbg_on:
 
     st.markdown("#### Bundles")
     _bundles = []
+    _seen_dirs = set()
+
+    def _add_bundle(email, path, status):
+        if not path:
+            return
+        try:
+            key = os.path.abspath(str(path))
+        except Exception:
+            key = str(path)
+        if key in _seen_dirs:
+            return
+        _seen_dirs.add(key)
+        _bundles.append((email, path, status))
+
+    # 1) Rows that survived a COMPLETED run (run_batch returns them with the
+    #    inspect path on each row).
     for _r in (st.session_state.get(_RESULTS_KEY) or []):
         if _r.get("inspect"):
-            _bundles.append((_r.get("email"), _r.get("inspect"),
-                             _r.get("status")))
+            _add_bundle(_r.get("email"), _r.get("inspect"), _r.get("status"))
+
+    # 2) The single-account run from this section.
     _single = st.session_state.get(_INSPECT_KEY)
     if _single and _single.get("dir"):
-        _bundles.insert(0, (_single.get("email"), _single.get("dir"),
-                            _single.get("status")))
+        _add_bundle(_single.get("email"), _single.get("dir"),
+                    _single.get("status"))
+
+    # 3) A STOPPED run never writes the inspect path to the record, so a stop
+    #    or a reload loses the row's "inspect" field and this section read
+    #    "No bundle yet" while the folders were on disk. Discover them by
+    #    scanning the debug root, using summary.json for the email and status.
+    try:
+        _root = _debug_root()
+        if os.path.isdir(_root):
+            for _name in sorted(os.listdir(_root)):
+                _path = os.path.join(_root, _name)
+                if not os.path.isdir(_path):
+                    continue
+                _b_email = _name
+                _b_status = ""
+                try:
+                    with open(os.path.join(_path, "summary.json"),
+                              encoding="utf-8") as _fh:
+                        _summ = json.load(_fh)
+                    if isinstance(_summ, dict):
+                        _b_email = _summ.get("email") or _b_email
+                        _b_status = _summ.get("status") or _b_status
+                except Exception:
+                    pass
+                _add_bundle(_b_email, _path, _b_status)
+    except Exception:
+        pass
 
     if not _bundles:
         st.caption("No bundle yet. Run a batch with this on, or use the single "
