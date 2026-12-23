@@ -1020,6 +1020,10 @@ def filter_pool(lines, pool_set="all", country="", min_score=MIN_SCORE,
     An untagged pool under `us_only`/`country` drops EVERY line, which would
     silently send the run direct. When the filter empties the pool it falls back
     to the whole pool and says so.
+
+    The note names what it KEPT and what it dropped, by country. "28 line(s)
+    dropped: no 'us' tag" was accurate on a 112-US pool and still read as a
+    failure, because it never said 112 were kept.
     """
     lines = list(lines or [])
     if pool_set == "us_only":
@@ -1043,6 +1047,7 @@ def filter_pool(lines, pool_set="all", country="", min_score=MIN_SCORE,
     note = ""
     fell_back = False
     real_kept = [l for l in kept if not is_direct(l)]
+    real_total = len([l for l in lines if not is_direct(l)])
     if want and dropped and not real_kept:
         kept = list(lines)
         dropped = []
@@ -1050,9 +1055,19 @@ def filter_pool(lines, pool_set="all", country="", min_score=MIN_SCORE,
         note = ("no line carries a '%s' tag - fell back to the whole pool"
                 % want)
     elif want and dropped:
-        note = "%d line(s) dropped: no '%s' tag" % (len(dropped), want)
+        census = {}
+        for line in dropped:
+            cc = _tagged_country(line)
+            if cc == want:
+                cc = "under the score floor"
+            cc = cc or "untagged"
+            census[cc] = census.get(cc, 0) + 1
+        bits = ", ".join("%d %s" % (n, cc) for cc, n
+                         in sorted(census.items(), key=lambda kv: (-kv[1], kv[0])))
+        note = ("%d of %d line(s) kept for '%s'; %d dropped (%s)"
+                % (len(real_kept), real_total, want, len(dropped), bits))
     elif want and real_kept:
-        note = "%d line(s) carry a '%s' tag" % (len(real_kept), want)
+        note = "every line carries a '%s' tag - all %d kept" % (want, len(real_kept))
     elif want:
         note = "no country tag on the pool - every line kept"
     return kept, dropped, note, fell_back
