@@ -1166,8 +1166,8 @@ if _inspect_on:
     _render_live()
 
 # ---- unfinished run -----------------------------------------------------
-# `done` comes from the record AND from the append-only partial file, because a
-# stopped run must still know which accounts it already has.
+# `done` comes from the record AND the append-only partial file AND the rows
+# already on screen, because a stopped run must still know what it has.
 _record = _run_load()
 _done_map = dict(_record.get("done") or {}) if _record else {}
 for _pe, _ph in _partial_read().items():
@@ -1218,6 +1218,85 @@ if _stop_clicked:
             "finished account is already in section 7 and in the record, so the "
             "rest can be resumed.")
 
+# ---- results ------------------------------------------------------------
+# Created BEFORE the run, because the main script blocks inside run_batch and
+# nothing below this point is rendered until it returns. The painter fills this
+# per account, so a stop can never leave an empty screen.
+_results_host = st.empty()
+
+
+def _paint_results(rows, live=False):
+    """The results table. Painted by the painter during a run, and again after."""
+    with _results_host.container():
+        st.markdown("### 7. Results")
+        if not rows:
+            st.caption("Waiting for the first account..." if live
+                       else "Nothing yet. Paste combos and press Check accounts.")
+            return
+        _done_n = len(rows)
+        if live:
+            st.info("Run in progress - **%d** account(s) resolved so far. Press "
+                    "Stop and they stay here." % _done_n)
+        _part = [r for r in rows if r.get("partial")]
+        if _part and not live:
+            st.warning("This run was **stopped**. The **%d** account(s) below "
+                       "finished before the stop and are kept; the remainder is "
+                       "in the run record in section 6 and can be resumed."
+                       % len(_part))
+
+        _n = {}
+        for _r in rows:
+            _n[_r.get("status")] = _n.get(_r.get("status"), 0) + 1
+        _m = st.columns(6)
+        _m[0].metric("Valid", _n.get("valid", 0))
+        _m[1].metric("2FA", _n.get("twofa", 0))
+        _m[2].metric("Invalid", _n.get("invalid", 0))
+        _m[3].metric("Locked", _n.get("locked", 0))
+        _m[4].metric("Throttled", _n.get("throttle", 0))
+        _m[5].metric("Error", _n.get("error", 0) + _n.get("unknown", 0))
+
+        st.dataframe(
+            [{"email": r.get("email"), "status": r.get("status"),
+              "detail": r.get("detail"), "node": r.get("node"),
+              "cookies": len(r.get("cookies") or []),
+              "key": len(ms_web.key_cookies(r.get("cookies")))}
+             for r in rows],
+            width="stretch", height=280, hide_index=True)
+
+        _th = [r for r in rows if r.get("status") == "throttle"]
+        if _th:
+            st.warning("%d account(s) were THROTTLED - too many attempts, not a "
+                       "password verdict. Let them rest, then re-run alone on one "
+                       "worker." % len(_th))
+        _jar = [r for r in rows if r.get("cookies") or r.get("storage_state")]
+        if _jar:
+            st.success("%d account(s) produced a session. `valid` is proven on "
+                       "the mailbox; a `2FA` jar is still a real sign-in and "
+                       "still exportable. Downloads are in section 8." % len(_jar))
+        _v = [r for r in rows if r.get("status") == "valid"]
+        if _v:
+            st.info("%d of those opened the mailbox outright." % len(_v))
+        _e = [r for r in rows if r.get("status") in ("error", "unknown")]
+        if _e:
+            with st.expander("\u26a0 %d account(s) did not resolve" % len(_e)):
+                st.caption("An `error` is a transport, timeout, browser or proxy "
+                           "problem - not a fact about the account. `blank login "
+                           "page` and `recovery shell` mean the page never "
+                           "painted the form, so the retry steps to another node "
+                           "without the warm profile.")
+                for r in _e[:40]:
+                    st.caption("`%s` - %s" % (r.get("email"), r.get("detail")))
+
+        st.download_button("\u2b07 Download the run so far as JSON",
+                           data=json.dumps(
+                               [{k: v for k, v in r.items()
+                                 if k != "storage_state"} for r in rows],
+                               indent=2).encode("utf-8"),
+                           file_name="ms_web_%s.json"
+                                     % datetime.now().strftime("%Y%m%d_%H%M%S"),
+                           mime="application/json", width="stretch",
+                           key="dl_%d" % _done_n)
+
 
 def _start_run(accounts, record=None):
     if not accounts:
@@ -1238,8 +1317,11 @@ def _start_run(accounts, record=None):
 
     if _resume_mode:
         _seed = []
+        _have = dict(record.get("done") or {})
+        for _pe, _ph in _partial_read().items():
+            _have.setdefault(_pe, _ph)
         for _ce, _cp in record.get("combos") or []:
-            _cd = (record.get("done") or {}).get(_ce) or _partial_read().get(_ce)
+            _cd = _have.get(_ce)
             if not _cd:
                 continue
             _seed.append({"email": _ce, "password": _cp,
@@ -1287,6 +1369,8 @@ def _start_run(accounts, record=None):
 
     _bar = st.progress(0.0, text="starting")
     _live = st.empty()
+    _live_rows = []
+    _res_lock = threading.Lock()
 
     _events = queue.Queue()
     _paint_stop = threading.Event()
@@ -1326,6 +1410,10 @@ def _start_run(accounts, record=None):
                     _bar.progress(min(1.0, _done / float(_total or 1)),
                                   text=_text)
                     _live.caption(_text)
+                elif kind == "results":
+                    with _res_lock:
+                        _snap = list(_live_rows)
+                    _paint_results(_snap, live=True)
                 elif kind == "inspect":
                     st.session_state[_LIVE_KEY] = {"who": item[1], "msg": item[2],
                                                    "shot": item[3]}
@@ -1352,27 +1440,29 @@ def _start_run(accounts, record=None):
         _events.put(("inspect", email, msg, shot))
 
     def _on_result(email, status, detail, node):
-        """Write the account the moment it lands - file first, session second.
+        """Record the account the moment it lands - file first, screen second.
 
-        This runs on a worker thread, and a bare thread does not reliably own
-        session_state, so the append-only line file is written BEFORE anything
-        Streamlit touches. Even if the session write is dropped, the account is
-        on disk and the next paint reads it back.
+        This runs on a worker thread, so the two file writes come BEFORE
+        anything Streamlit touches and the Streamlit part has its own guard: if
+        session_state is not owned by this thread, the account is still on disk
+        and the painter still has it.
         """
         entry = {"status": status, "detail": detail, "node": node}
         _partial_append({"email": email, "status": status, "detail": detail,
                          "node": node})
         record.setdefault("done", {})[email] = entry
         _run_save(record)
-        live = st.session_state.get(_RESULTS_KEY)
-        if not isinstance(live, list):
-            live = []
-        live = [r for r in live if r.get("email") != email]
-        live.append({"email": email, "password": "", "status": status,
-                     "detail": detail, "node": node, "cookies": [],
-                     "storage_state": None, "files": {}, "partial": True})
-        st.session_state[_RESULTS_KEY] = live
-        _save_state()
+        with _res_lock:
+            _live_rows[:] = [r for r in _live_rows if r.get("email") != email]
+            _live_rows.append({"email": email, "status": status,
+                               "detail": detail, "node": node,
+                               "cookies": [], "partial": True})
+        _events.put(("results",))
+        try:
+            st.session_state[_RESULTS_KEY] = list(_live_rows)
+            _save_state()
+        except Exception:
+            pass
 
     try:
         _rows = ms_web.run_batch(
@@ -1393,18 +1483,20 @@ def _start_run(accounts, record=None):
         pass
 
     # A stopped run is NOT finished: the remainder must stay resumable.
-    record["finished"] = not _stop.is_set()
+    _was_stopped = _stop.is_set()
+    record["finished"] = not _was_stopped
     _run_save(record)
 
     st.session_state[_RESULTS_KEY] = _rows
-    _bar.progress(1.0, text="stopped" if _stop.is_set() else "finished")
+    _bar.progress(1.0, text="stopped" if _was_stopped else "finished")
     _counts = {}
     for _r in _rows:
         _counts[_r.get("status")] = _counts.get(_r.get("status"), 0) + 1
     _ledger("ms-web", "ran %d, valid %d"
             % (len(_rows), _counts.get("valid", 0)), n=len(_rows))
     _save_state()
-    if _stop.is_set():
+    _paint_results(_rows)
+    if _was_stopped:
         st.warning("Stopped. %d account(s) resolved: %s. The rest are in the run "
                    "record - press Resume."
                    % (len(_rows), ", ".join("%s %d" % (k, v)
@@ -1416,6 +1508,10 @@ def _start_run(accounts, record=None):
     if _inspect_on:
         _render_live()
     _render_trace()
+    # Stop greys out once the run is over; the event itself is kept so the
+    # rerun that set it can still read it.
+    if not _was_stopped:
+        st.session_state[_STOP_KEY] = None
 
 
 if _go and _accounts:
@@ -1426,68 +1522,7 @@ if _resume and _remaining:
 
 # @@BLOCK 014 RESULTS deps=013
 _rows = st.session_state.get(_RESULTS_KEY) or []
-
-st.markdown("### 7. Results")
-if _rows:
-    _partial = [r for r in _rows if r.get("partial")]
-    if _partial:
-        st.warning("This run was **stopped**. The **%d** account(s) below "
-                   "finished before the stop and are kept; the remainder is in "
-                   "the run record in section 6 and can be resumed."
-                   % len(_partial))
-
-    _n = {}
-    for _r in _rows:
-        _n[_r.get("status")] = _n.get(_r.get("status"), 0) + 1
-    _m = st.columns(6)
-    _m[0].metric("Valid", _n.get("valid", 0))
-    _m[1].metric("2FA", _n.get("twofa", 0))
-    _m[2].metric("Invalid", _n.get("invalid", 0))
-    _m[3].metric("Locked", _n.get("locked", 0))
-    _m[4].metric("Throttled", _n.get("throttle", 0))
-    _m[5].metric("Error", _n.get("error", 0) + _n.get("unknown", 0))
-
-    st.dataframe(
-        [{"email": r.get("email"), "status": r.get("status"),
-          "detail": r.get("detail"), "node": r.get("node"),
-          "cookies": len(r.get("cookies") or []),
-          "key": len(ms_web.key_cookies(r.get("cookies")))}
-         for r in _rows],
-        width="stretch", height=280, hide_index=True)
-
-    _th = [r for r in _rows if r.get("status") == "throttle"]
-    if _th:
-        st.warning("%d account(s) were THROTTLED - too many attempts, not a "
-                   "password verdict. Let them rest, then re-run alone on one "
-                   "worker." % len(_th))
-    _jar = [r for r in _rows if r.get("cookies") or r.get("storage_state")]
-    if _jar:
-        st.success("%d account(s) produced a session. `valid` is proven on the "
-                   "mailbox; a `2FA` jar is still a real sign-in and still "
-                   "exportable. Downloads are in section 8." % len(_jar))
-    _v = [r for r in _rows if r.get("status") == "valid"]
-    if _v:
-        st.info("%d of those opened the mailbox outright." % len(_v))
-    _e = [r for r in _rows if r.get("status") in ("error", "unknown")]
-    if _e:
-        with st.expander("\u26a0 %d account(s) did not resolve" % len(_e)):
-            st.caption("An `error` is a transport, timeout, browser or proxy "
-                       "problem - not a fact about the account. `blank login "
-                       "page` and `recovery shell` mean the page never painted "
-                       "the form, so the retry steps to another node without the "
-                       "warm profile.")
-            for r in _e[:40]:
-                st.caption("`%s` - %s" % (r.get("email"), r.get("detail")))
-
-    st.download_button("\u2b07 Download the whole run as JSON",
-                       data=json.dumps(
-                           [{k: v for k, v in r.items() if k != "storage_state"}
-                            for r in _rows], indent=2).encode("utf-8"),
-                       file_name="ms_web_%s.json"
-                                 % datetime.now().strftime("%Y%m%d_%H%M%S"),
-                       mime="application/json", width="stretch")
-else:
-    st.caption("Nothing yet. Paste combos and press Check accounts.")
+_paint_results(_rows)
 # @@END 014 RESULTS
 
 # @@BLOCK 015 DOWNLOADS deps=014
