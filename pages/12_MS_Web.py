@@ -2000,12 +2000,167 @@ if _dbg_on:
 # @@END 018 INSPECTOR
 
 # @@BLOCK 019 FOOTER deps=018
+import shutil
+
 _save_state()
 
 st.markdown("---")
 st.markdown("### 11. Saved state")
 st.caption("Kept under your own prefix; survives a reload AND a page change. "
            "Clear only what you mean to.")
+
+_FLASH_KEY = "_mw_flash"
+_GROUP_LABELS = {
+    "combos": "Combos", "proxies": "Proxies", "settings": "Settings",
+    "inspector": "Inspector", "bundles": "Bundles", "results": "Results",
+    "trace": "Trace", "all": "EVERYTHING",
+}
+
+_flash = st.session_state.pop(_FLASH_KEY, None)
+if _flash:
+    st.success("✅ Successfully deleted: %s" % _flash)
+
+
+def _fmt_list(items, max_show=4):
+    items = [str(x) for x in (items or []) if x]
+    if not items:
+        return "none"
+    if len(items) <= max_show:
+        return ", ".join(items)
+    return ", ".join(items[:max_show]) + " (+%d more)" % (len(items) - max_show)
+
+
+def _delete_bundles():
+    """Delete every inspector bundle under the debug root.
+
+    Returns (removed_names, failed_names). Uses os.listdir instead of
+    ms_web.list_bundles because that helper caps at 60 folders; a wipe must
+    remove every bundle, not just the newest 60.
+    """
+    root = _debug_root()
+    removed, failed = [], []
+    if not root or not os.path.isdir(root):
+        return removed, failed
+    try:
+        names = sorted(os.listdir(root))
+    except Exception:
+        return removed, failed
+    for name in names:
+        path = os.path.join(root, name)
+        try:
+            if os.path.isdir(path):
+                shutil.rmtree(path)
+                if not os.path.exists(path):
+                    removed.append(name)
+                else:
+                    failed.append(name)
+            elif os.path.isfile(path):
+                os.remove(path)
+                removed.append(name)
+        except Exception:
+            try:
+                if os.path.isdir(path):
+                    shutil.rmtree(path, ignore_errors=True)
+                if not os.path.exists(path):
+                    removed.append(name)
+                else:
+                    failed.append(name)
+            except Exception:
+                failed.append(name)
+    return removed, failed
+
+
+def _clear(which):
+    """Clear one saved group, or everything. Returns a summary of what went.
+
+    Overrides the version in block 006 for the section 11 buttons so every
+    action reports its counts and names, and so `bundles` is a first-class
+    group that deletes the debug folders on disk as well as the rows that point
+    at them.
+    """
+    parts = []
+
+    if which == "all":
+        removed_b, failed_b = _delete_bundles()
+        n_res = len(st.session_state.get(_RESULTS_KEY) or [])
+        n_tr = len(st.session_state.get(_TRACE_KEY) or [])
+        n_combos = len(_parse(_sv("paste", "") or ""))
+        for k in _SV:
+            st.session_state.pop("_sv_" + k, None)
+        st.session_state.pop(_RESULTS_KEY, None)
+        st.session_state.pop(_TRACE_KEY, None)
+        st.session_state.pop(_HEALTH_KEY, None)
+        st.session_state.pop(_INSPECT_KEY, None)
+        parts.append("combos (%d), proxies, geo, settings, inspector, "
+                     "results (%d), trace (%d)" % (n_combos, n_res, n_tr))
+        if removed_b:
+            parts.append("%d bundle folder(s): %s"
+                         % (len(removed_b), _fmt_list(removed_b)))
+        elif failed_b:
+            parts.append("bundles failed: %s" % _fmt_list(failed_b))
+        else:
+            parts.append("bundles (none on disk)")
+    elif which == "bundles":
+        removed_b, failed_b = _delete_bundles()
+        st.session_state.pop(_INSPECT_KEY, None)
+        _res = st.session_state.get(_RESULTS_KEY)
+        if isinstance(_res, list):
+            for _r in _res:
+                if isinstance(_r, dict) and _r.get("inspect"):
+                    _r["inspect"] = ""
+        if removed_b:
+            parts.append("%d bundle folder(s): %s"
+                         % (len(removed_b), _fmt_list(removed_b)))
+        else:
+            parts.append("no bundle folder(s) on disk")
+        if failed_b:
+            parts.append("could not remove: %s" % _fmt_list(failed_b))
+    else:
+        if which == "combos":
+            _acc = _parse(_sv("paste", "") or "")
+            _emails = [a[0] for a in _acc]
+            parts.append("%d combo(s)%s"
+                         % (len(_acc),
+                            (": " + _fmt_list(_emails)) if _emails else ""))
+        elif which == "proxies":
+            _plines = [l for l in (_sv("proxies", "") or "").splitlines() if l.strip()]
+            _n_geo = len(_sv("geo") or {})
+            parts.append("pasted proxy lines (%d), cached countries (%d)"
+                         % (len(_plines), _n_geo))
+        elif which == "settings":
+            parts.append("run settings (%s)"
+                         % ", ".join(_SV_CLEAR.get("settings", ())))
+        elif which == "inspector":
+            parts.append("inspector settings (%s)"
+                         % ", ".join(_SV_CLEAR.get("inspector", ())))
+        elif which == "results":
+            n_res = len(st.session_state.get(_RESULTS_KEY) or [])
+            parts.append("%d result row(s), run record, partial file" % n_res)
+        elif which == "trace":
+            n_tr = len(st.session_state.get(_TRACE_KEY) or [])
+            parts.append("%d trace line(s)" % n_tr)
+
+        for k in _SV_CLEAR.get(which, ()):
+            st.session_state.pop("_sv_" + k, None)
+        if which == "proxies":
+            st.session_state.pop(_HEALTH_KEY, None)
+        if which == "results":
+            st.session_state.pop(_RESULTS_KEY, None)
+        if which == "trace":
+            st.session_state.pop(_TRACE_KEY, None)
+        if which == "inspector":
+            st.session_state.pop(_INSPECT_KEY, None)
+
+    if which in ("all", "proxies"):
+        st.session_state[_GEO_LOADED_KEY] = False
+        ms_web.save_geo(_geo_path(), {})
+    if which in ("all", "combos", "results"):
+        _run_clear()
+        _partial_clear()
+    st.session_state.pop(_PENDING_KEY, None)
+    _save_state()
+    return "; ".join(parts) if parts else which
+
 
 _confirm = st.toggle("Confirm before clearing", key="_mw_confirm_clear",
                      value=bool(_sv("confirm_clear", True)),
@@ -2019,18 +2174,18 @@ def _clear_btn(label, group, width="stretch", kind="secondary"):
     if _confirm and _pending == group:
         if st.button("Confirm %s" % label, key="cf_%s" % group, width=width,
                      type="primary"):
-            _clear(group)
+            st.session_state[_FLASH_KEY] = _clear(group)
             st.rerun()
     else:
         if st.button(label, key="cl_%s" % group, width=width, type=kind):
             if _confirm:
                 st.session_state[_PENDING_KEY] = group
                 st.rerun()
-            _clear(group)
+            st.session_state[_FLASH_KEY] = _clear(group)
             st.rerun()
 
 
-_c1, _c2, _c3, _c4, _c5, _c6, _c7 = st.columns(7)
+_c1, _c2, _c3, _c4, _c5, _c6, _c7, _c8 = st.columns(8)
 with _c1:
     _clear_btn("Combos", "combos")
 with _c2:
@@ -2040,15 +2195,20 @@ with _c3:
 with _c4:
     _clear_btn("Inspector", "inspector")
 with _c5:
-    _clear_btn("Results", "results")
+    _clear_btn("Bundles", "bundles")
 with _c6:
-    _clear_btn("Trace", "trace")
+    _clear_btn("Results", "results")
 with _c7:
+    _clear_btn("Trace", "trace")
+with _c8:
     _clear_btn("EVERYTHING", "all", kind="primary")
 
 if _pending:
-    st.caption("Pending: **%s**. Press the confirm button, or press another "
-               "group to switch." % _pending)
+    _plabel = _GROUP_LABELS.get(_pending, _pending)
+    st.warning(
+        "⏳ **Pending delete: %s** — click **Confirm %s** a second time to delete, "
+        "or press another group to switch." % (_plabel, _plabel)
+    )
 
 st.markdown("---")
 _f1, _f2, _f3 = st.columns(3)
