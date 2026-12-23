@@ -234,7 +234,8 @@ if not (hasattr(ms_web, "run_batch") and hasattr(ms_web, "BLOCK_PASSKEY_JS")
         and hasattr(ms_web, "dead_endpoints") and hasattr(ms_web, "country_census")
         and hasattr(ms_web, "_tagged_country") and hasattr(ms_web, "_strip_tag")
         and hasattr(ms_web, "_await_email") and hasattr(ms_web, "_page_blank")
-        and hasattr(ms_web, "AR_SHELLS")):
+        and hasattr(ms_web, "_press_secure") and hasattr(ms_web, "_settle_secure")
+        and hasattr(ms_web, "_nudge_forward") and hasattr(ms_web, "AR_SHELLS")):
     ms_web = importlib.reload(ms_web)
 
 _OWNER_KEY = "_mw_owner"
@@ -256,6 +257,8 @@ _TRACE_MAX = 3000
 # every value. Each setting is mirrored into a `_sv_` shadow that no widget owns.
 _STATE_NAME = "ms_web_state.json"
 _RUN_NAME = "ms_web_run.json"
+_PARTIAL_NAME = "ms_web_partial.jsonl"
+_RUN_LOCK = threading.Lock()
 _SV = (
     "paste", "src", "proxies", "geo", "sticky", "pool_set", "country",
     "min_score", "own_conn", "gate", "min_alive", "min_frac", "force", "workers",
@@ -293,6 +296,13 @@ def _run_path():
         return _RUN_NAME
 
 
+def _partial_path():
+    try:
+        return auth.user_file(_PARTIAL_NAME)
+    except Exception:
+        return _PARTIAL_NAME
+
+
 def _run_load():
     """The unfinished-run record, or {}."""
     path = _run_path()
@@ -316,10 +326,11 @@ def _run_save(record):
         folder = os.path.dirname(path)
         if folder:
             os.makedirs(folder, exist_ok=True)
-        tmp = path + ".tmp"
-        with open(tmp, "w", encoding="utf-8") as fh:
-            json.dump(record, fh)
-        os.replace(tmp, path)
+        with _RUN_LOCK:
+            tmp = path + ".tmp"
+            with open(tmp, "w", encoding="utf-8") as fh:
+                json.dump(record, fh)
+            os.replace(tmp, path)
     except Exception:
         pass
 
@@ -331,18 +342,76 @@ def _run_clear():
         pass
 
 
-def _seed_results_from_record():
-    """Rebuild the results table from the run record.
+def _partial_append(row):
+    """One JSON line per finished account, written from the worker thread.
 
-    The record is the only thing that outlives a script run. Without this, a
-    Stop left an empty screen: the finished accounts were on disk and nowhere
-    on the page. Now they are painted again, marked `partial`, with the
-    remainder still resumable above them.
+    The record is rewritten whole, so it is only ever as fresh as its last
+    successful write - and that write ran through session_state, which a bare
+    worker thread does not reliably own. This is append-only and needs no
+    Streamlit at all: even if a record write is lost, the accounts that finished
+    are still on disk and can be painted again.
+    """
+    path = _partial_path()
+    if not path:
+        return
+    try:
+        folder = os.path.dirname(path)
+        if folder:
+            os.makedirs(folder, exist_ok=True)
+        with _RUN_LOCK:
+            with open(path, "a", encoding="utf-8") as fh:
+                fh.write(json.dumps({"email": row.get("email"),
+                                     "status": row.get("status"),
+                                     "detail": row.get("detail"),
+                                     "node": row.get("node") or ""}) + "\n")
+    except Exception:
+        pass
+
+
+def _partial_read():
+    """{email: entry} from the append-only file. Later lines win."""
+    path = _partial_path()
+    out = {}
+    if not path or not os.path.exists(path):
+        return out
+    try:
+        with open(path, encoding="utf-8") as fh:
+            for line in fh:
+                line = line.strip()
+                if not line:
+                    continue
+                try:
+                    item = json.loads(line)
+                except Exception:
+                    continue
+                if isinstance(item, dict) and item.get("email"):
+                    out[item["email"]] = item
+    except Exception:
+        return out
+    return out
+
+
+def _partial_clear():
+    try:
+        os.remove(_partial_path())
+    except Exception:
+        pass
+
+
+def _seed_results_from_record():
+    """Rebuild the results table from what finished, before the next paint.
+
+    The record and the partial file are the only things that outlive a script
+    run. Without this, a Stop left an empty screen: the finished accounts were
+    on disk and nowhere on the page. They are painted again, marked `partial`,
+    with the remainder still resumable above them.
     """
     if st.session_state.get(_RESULTS_KEY):
         return
     rec = _run_load()
-    done = rec.get("done") or {}
+    done = dict(rec.get("done") or {})
+    for email, hit in _partial_read().items():
+        done.setdefault(email, hit)
     if not done:
         return
     seed = []
@@ -454,6 +523,7 @@ def _clear(which):
         ms_web.save_geo(_geo_path(), {})
     if which in ("all", "combos", "results"):
         _run_clear()
+        _partial_clear()
     st.session_state.pop(_PENDING_KEY, None)
     _save_state()
 
@@ -1096,10 +1166,17 @@ if _inspect_on:
     _render_live()
 
 # ---- unfinished run -----------------------------------------------------
+# `done` comes from the record AND from the append-only partial file, because a
+# stopped run must still know which accounts it already has.
 _record = _run_load()
+_done_map = dict(_record.get("done") or {}) if _record else {}
+for _pe, _ph in _partial_read().items():
+    _done_map.setdefault(_pe, _ph)
+for _r in (st.session_state.get(_RESULTS_KEY) or []):
+    if _r.get("email"):
+        _done_map.setdefault(_r.get("email"), {"status": _r.get("status")})
 _remaining = []
 if _record and not _record.get("finished"):
-    _done_map = _record.get("done") or {}
     _remaining = [c for c in (_record.get("combos") or [])
                   if isinstance(c, list) and len(c) == 2 and c[0]
                   and c[0] not in _done_map]
@@ -1107,8 +1184,7 @@ if _remaining:
     st.warning("An unfinished run from **%s** has **%d of %d** account(s) left. "
                "The %d that finished are in section 7."
                % (_record.get("started_at") or "earlier", len(_remaining),
-                  len(_record.get("combos") or []),
-                  len(_record.get("done") or {})))
+                  len(_record.get("combos") or []), len(_done_map)))
     _rb1, _rb2 = st.columns(2)
     with _rb1:
         _resume = st.button("\u25b6 Resume the %d left" % len(_remaining),
@@ -1121,6 +1197,7 @@ else:
 
 if _discard:
     _run_clear()
+    _partial_clear()
     st.session_state[_RESULTS_KEY] = []
     _save_state()
     st.rerun()
@@ -1138,8 +1215,8 @@ if _stop_clicked:
     if _ev is not None:
         _ev.set()
     st.info("Stop asked. Accounts in flight finish their current step. Every "
-            "finished account is already in section 7 and in the run record, so "
-            "the rest can be resumed.")
+            "finished account is already in section 7 and in the record, so the "
+            "rest can be resumed.")
 
 
 def _start_run(accounts, record=None):
@@ -1151,7 +1228,9 @@ def _start_run(accounts, record=None):
                   "started_at": datetime.now().strftime("%Y-%m-%d %H:%M:%S"),
                   "finished": False, "combos": [list(a) for a in accounts],
                   "done": {}}
+        # A fresh run starts from nothing: no old rows, no old partial lines.
         st.session_state[_RESULTS_KEY] = []
+        _partial_clear()
     else:
         record["finished"] = False
         record.setdefault("done", {})
@@ -1160,7 +1239,7 @@ def _start_run(accounts, record=None):
     if _resume_mode:
         _seed = []
         for _ce, _cp in record.get("combos") or []:
-            _cd = (record.get("done") or {}).get(_ce)
+            _cd = (record.get("done") or {}).get(_ce) or _partial_read().get(_ce)
             if not _cd:
                 continue
             _seed.append({"email": _ce, "password": _cp,
@@ -1273,14 +1352,17 @@ def _start_run(accounts, record=None):
         _events.put(("inspect", email, msg, shot))
 
     def _on_result(email, status, detail, node):
-        """Write the account the moment it lands - record AND results list.
+        """Write the account the moment it lands - file first, session second.
 
-        The results list used to be assigned only after run_batch returned, so a
-        Stop threw away everything that had already finished. It is appended to
-        here instead, which is also what a rerun reads.
+        This runs on a worker thread, and a bare thread does not reliably own
+        session_state, so the append-only line file is written BEFORE anything
+        Streamlit touches. Even if the session write is dropped, the account is
+        on disk and the next paint reads it back.
         """
-        record.setdefault("done", {})[email] = {"status": status,
-                                                "detail": detail, "node": node}
+        entry = {"status": status, "detail": detail, "node": node}
+        _partial_append({"email": email, "status": status, "detail": detail,
+                         "node": node})
+        record.setdefault("done", {})[email] = entry
         _run_save(record)
         live = st.session_state.get(_RESULTS_KEY)
         if not isinstance(live, list):
@@ -1392,7 +1474,8 @@ if _rows:
             st.caption("An `error` is a transport, timeout, browser or proxy "
                        "problem - not a fact about the account. `blank login "
                        "page` and `recovery shell` mean the page never painted "
-                       "the form, so the retry steps to another node.")
+                       "the form, so the retry steps to another node without the "
+                       "warm profile.")
             for r in _e[:40]:
                 st.caption("`%s` - %s" % (r.get("email"), r.get("detail")))
 
