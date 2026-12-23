@@ -2072,6 +2072,13 @@ def _read_outcome(page, t):
         return "valid", "password accepted (stay-signed-in shown)"
     if any(h in url for h in _SUCCESS_HOSTS) and not _on_login_host(url):
         return "valid", "password accepted, left the login host"
+    # account.live.com/recover ("Recover your account") is a recovery/security
+    # gate, not a lock. It carries "unusual activity" in its body, which _LOCK
+    # matches - so after a passkey recovery failed and the page moved to
+    # Recover your account, _LOCK read it as `locked`. Check the shell URL
+    # BEFORE _LOCK and _2FA.
+    if _ar_shell(url):
+        return "twofa", "account recovery gate demanded (url)"
     for sig in _NOACCT:
         if sig in body:
             return "invalid", "no such account"
