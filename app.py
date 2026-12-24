@@ -3744,7 +3744,7 @@ if str_lit.session_state.get(_RES_STATE_OWNER_KEY) != _res_state_owner:
                # in this tab opened onto the previous user's credentials in the
                # Keyword Hits bucket, in the reader and in the summary count.
                "kw_hits_results", "bb_kw_hits", "kw_trace", "kw_counts",
-               "report_entries", "log_lines",
+               "report_entries", "log_lines", "_live_stream_path",
                "startup_entries", "pre_dns_failed", "pre_smtp_failed",
                "bb_reader_msgs", "bb_reader_for", "bb_reader_note",
                "_dbg_log", "_dbg_target", "_dbg_sel", "_bb_prefilter_cache",
@@ -3818,6 +3818,18 @@ RUN_BUCKET_FILES = (
 RE_RUN_STAMP = re.compile(r"^(.*)_(\d{8}_\d{6})\.txt$")
 
 
+_LIVE_STREAM_KEEP = 1500
+
+
+def _live_stream_tail(path, limit=_LIVE_STREAM_KEEP):
+    try:
+        with open(path, encoding="utf-8", errors="ignore") as stream:
+            return list(deque((line.rstrip("\n") for line in stream
+                               if line.strip()), maxlen=max(1, int(limit))))
+    except FileNotFoundError:
+        return []
+
+
 def _rehydrate_last_run(force: bool = False):
     """Reload the newest complete run stamp from mail_results/ into session_state."""
     try:
@@ -3829,6 +3841,12 @@ def _rehydrate_last_run(force: bool = False):
         if not stamps:
             return 0
         stamp = sorted(stamps)[-1]
+        stream_path = os.path.join(
+            user_file("mail_results"), f"live_stream_{stamp}.txt")
+        stream_tail = _live_stream_tail(stream_path)
+        if stream_tail and not str_lit.session_state.get("log_lines"):
+            str_lit.session_state["log_lines"] = stream_tail
+        str_lit.session_state["_live_stream_path"] = stream_path
         loaded = 0
         for key, tag in RUN_BUCKET_FILES:
             if str_lit.session_state.get(key) and not force:
@@ -12735,6 +12753,52 @@ def live_journal_close(scope=None):
                 except Exception:
                     pass
             _JOURNAL.pop(_k, None)
+
+def _live_stream_begin(stamp):
+    try:
+        folder = user_file("mail_results")
+        os.makedirs(folder, exist_ok=True)
+        path = os.path.join(folder, f"live_stream_{stamp}.txt")
+        _atomic_write_text(path, "")
+        str_lit.session_state["_live_stream_path"] = path
+        return path
+    except Exception as exc:
+        str_lit.session_state.pop("_live_stream_path", None)
+        warnings.warn(f"Live execution stream could not be persisted: {exc}")
+        return ""
+
+def _live_stream_append(line):
+    path = str(str_lit.session_state.get("_live_stream_path") or "")
+    if not path:
+        return
+    try:
+        with open(path, "a", encoding="utf-8") as stream:
+            stream.write(str(line).rstrip("\n") + "\n")
+            stream.flush()
+        if os.path.getsize(path) > 512_000:
+            _atomic_write_text(path, "\n".join(_live_stream_tail(path)) + "\n")
+    except Exception as exc:
+        warnings.warn(f"Live execution stream could not be saved: {exc}")
+
+_LIVE_PANEL_OPTIONS = (
+    "⚡ Live Execution Stream",
+    "📊 Live Report Log & Analytics",
+    "🔎 Live Keywords Hit",
+)
+
+def _live_panel_slots():
+    selected = str_lit.radio(
+        "Live results panel", _LIVE_PANEL_OPTIONS, horizontal=True,
+        key="bb_live_panel_active", label_visibility="collapsed",
+    )
+    for name in ("_kw_live", "_kw_live_rescan", "_kw_trace_slot"):
+        slot = globals().get(name)
+        if slot is not None:
+            try:
+                slot.empty()
+            except Exception:
+                pass
+    return selected, *(str_lit.container() for _ in _LIVE_PANEL_OPTIONS)
 # @@END 083 UNFINISHED_IO
 
 # @@BLOCK 084 DOMAIN_RESOLVE deps=039,052,058
@@ -24911,6 +24975,10 @@ def _kw_filter_set(kind, values):
 def render_kw_panel():
     if not str_lit.session_state.get("bb_kw_panel_show"):
         return
+    _active_live_panel = str_lit.session_state.get("bb_live_panel_active")
+    if (_active_live_panel in _LIVE_PANEL_OPTIONS
+            and _active_live_panel != _LIVE_PANEL_OPTIONS[2]):
+        return
     global _KW_PANEL_RENDER_ID
     _KW_PANEL_RENDER_ID += 1
     render_id = _KW_PANEL_RENDER_ID
@@ -25314,31 +25382,28 @@ _rescan_active = float(str_lit.session_state.get("_kw_rescan_until") or 0.0) > t
 if not start_engine_btn and (_rescan_active 
                              or str_lit.session_state.get("kw_hits_results")
                              or str_lit.session_state.get("kw_trace")
-                             or str_lit.session_state.get("kw_hits_detail")):
-    exec_tab1, exec_tab2, exec_tab3 = str_lit.tabs(
-        ["⚡ Live Execution Stream", "📊 Live Report Log & Analytics",
-         "🔎 Live Keywords Hit"])
-    with exec_tab1:
-        log_container = str_lit.empty()
+                             or str_lit.session_state.get("kw_hits_detail")
+                             or str_lit.session_state.get("log_lines")
+                             or str_lit.session_state.get("report_entries")
+                             or str_lit.session_state.get("engine_has_run")):
+    _live_active, exec_tab1, exec_tab2, exec_tab3 = _live_panel_slots()
+    log_container = exec_tab1.empty()
+    report_metrics_placeholder = exec_tab2.empty()
+    bucket_placeholders = {}
+    report_log_container = exec_tab2.empty()
+    report_archive_container = exec_tab2.empty()
+    if _live_active == _LIVE_PANEL_OPTIONS[0]:
         _tail = list(str_lit.session_state.get("log_lines") or [])[-150:]
         if _tail:
-            try:
-                if str_lit.session_state.get("colorize_logs", True):
-                    log_container.markdown(colorize_logs(_tail), unsafe_allow_html=True)
-                else:
-                    log_container.code("\n".join(_tail), language="text")
-            except Exception:
-                pass
+            if str_lit.session_state.get("colorize_logs", True):
+                log_container.markdown(colorize_logs(_tail), unsafe_allow_html=True)
+            else:
+                log_container.code("\n".join(_tail), language="text")
         else:
-            log_container.caption(
-                "The live log is not kept across a reload. The queue is intact - "
-                "press Start to continue, or pick Resume Unfinished above.")
-    with exec_tab2:
-        report_metrics_placeholder = str_lit.empty()
+            log_container.caption("No saved execution-stream lines for this run yet.")
+    elif _live_active == _LIVE_PANEL_OPTIONS[1]:
         report_metrics_placeholder.caption(
-            "Metrics are live-only. The counters rebuild as accounts finish once "
-            "the run is restarted; what is already checked is listed below.")
-        bucket_placeholders = {}
+            "Run metrics and result buckets are restored from the latest run.")
         BUCKET_SPEC = [
             ("valid_results", "✅ Valid Accounts Found"),
             ("wrong_results", "❌ Wrong Password Found"),
@@ -25355,37 +25420,24 @@ if not start_engine_btn and (_rescan_active
             ("kw_hits_results", "🔎 Keyword Hits"),
         ]
         for _key, _title in BUCKET_SPEC:
-            with str_lit.expander(f"{_title}", expanded=False):
+            with exec_tab2.expander(f"{_title}", expanded=False):
                 _bph = str_lit.empty()
                 bucket_placeholders[_key] = _bph
                 _items = list(str_lit.session_state.get(_key) or [])[-BUCKET_LIVE_TAIL:]
                 if _items:
                     _bcol = TAG_COLORS.get(BUCKET_TAGS.get(_key, ""), "#cbd5e1")
-                    try:
-                        _bph.markdown(
-                            "<div style='max-width:100%;overflow-x:hidden'>"
-                            + "".join(_bucket_combo_html(_ln, _bcol) for _ln in _items)
-                            + "</div>", unsafe_allow_html=True)
-                    except Exception:
-                        pass
-        report_log_container = str_lit.empty()
-    with exec_tab3:
+                    _bph.markdown(
+                        "<div style='max-width:100%;overflow-x:hidden'>"
+                        + "".join(_bucket_combo_html(_ln, _bcol) for _ln in _items)
+                        + "</div>", unsafe_allow_html=True)
+    elif _live_active == _LIVE_PANEL_OPTIONS[2]:
         str_lit.caption(
-            "Every keyword hit as it lands: the account, the folder, the email "
-            "date, how many times the keyword hit, the headers and a window of "
-            "the body around it. The box scrolls. The Keyword Hits bucket and the "
-            "ZIP carry the full set, and the bodies are on disk under "
-            "mail_results/kw_hits_*. Accounts that never opened are listed as "
-            "UNSCANNED above the rows - they are not zero hits.")
-        _kw_panel["head"] = str_lit.empty()
-        _kw_panel["trace"] = str_lit.empty()
-        _kw_panel["rescan"] = str_lit.empty()
-        try:
-            _kw_live.empty()
-            _kw_live_rescan.empty()
-            _kw_trace_slot.empty()
-        except Exception:
-            pass
+            "Every keyword hit as it lands: the account, folder, email date, "
+            "keyword counts, headers and a body excerpt. Accounts that never "
+            "opened are listed as UNSCANNED, not zero hits.")
+        _kw_panel["head"] = exec_tab3.empty()
+        _kw_panel["trace"] = exec_tab3.empty()
+        _kw_panel["rescan"] = exec_tab3.empty()
         render_kw_panel()
 
 if start_engine_btn:
@@ -25609,47 +25661,45 @@ if start_engine_btn:
             str_lit.session_state.run_completion_status = "Unfinished"
         start_dt = datetime.now()
         _run_stamp = start_dt.strftime("%Y%m%d_%H%M%S")
+        _live_stream_begin(_run_stamp)
         str_lit.session_state.start_timestamp = start_dt.strftime("%Y-%m-%d %H:%M:%S")
         str_lit.session_state.end_timestamp = None
         str_lit.session_state.total_duration = None
-        exec_tab1, exec_tab2, exec_tab3 = str_lit.tabs(
-            ["⚡ Live Execution Stream", "📊 Live Report Log & Analytics",
-             "🔎 Live Keywords Hit"])
-        with exec_tab1:
-            log_container = str_lit.empty()
-        with exec_tab2:
-            report_metrics_placeholder = str_lit.empty()
-            bucket_placeholders = {}
-            BUCKET_SPEC = [
-                ("valid_results", "✅ Valid Accounts Found"),
-                ("wrong_results", "❌ Wrong Password Found"),
-                ("login_drop_results", "🚪 Login Dropped (* BYE)"),
-                ("conn_results", "🔌 Connection Failed Found"),
-                ("proxy_results", "🩹 Proxy Unhealthy Found"),
-                ("need_app_results", "🔐 App Password / 2FA Found"),
-                ("retry_results", "🕓 RETRY_LATER Found"),
-                ("rbl_results", "🚫 RBL Blocked Found"),
-                ("smtp_results", "📮 SMTP Failed (pre-check)"),
-                ("dns_results", "🛰 DNS Failed (pre-check)"),
-                ("skip_results", "⏭ Skipped / Filtered"),
-                ("unknown_results", "❓ Unclassified"),
-                ("kw_hits_results", "🔎 Keyword Hits"),
-            ]
-            for _key, _title in BUCKET_SPEC:
-                with str_lit.expander(f"{_title}", expanded=False):
+        _live_active, exec_tab1, exec_tab2, exec_tab3 = _live_panel_slots()
+        log_container = exec_tab1.empty()
+        report_metrics_placeholder = exec_tab2.empty()
+        report_log_container = exec_tab2.empty()
+        report_archive_container = exec_tab2.empty()
+        bucket_placeholders = {}
+        BUCKET_SPEC = [
+            ("valid_results", "✅ Valid Accounts Found"),
+            ("wrong_results", "❌ Wrong Password Found"),
+            ("login_drop_results", "🚪 Login Dropped (* BYE)"),
+            ("conn_results", "🔌 Connection Failed Found"),
+            ("proxy_results", "🩹 Proxy Unhealthy Found"),
+            ("need_app_results", "🔐 App Password / 2FA Found"),
+            ("retry_results", "🕓 RETRY_LATER Found"),
+            ("rbl_results", "🚫 RBL Blocked Found"),
+            ("smtp_results", "📮 SMTP Failed (pre-check)"),
+            ("dns_results", "🛰 DNS Failed (pre-check)"),
+            ("skip_results", "⏭ Skipped / Filtered"),
+            ("unknown_results", "❓ Unclassified"),
+            ("kw_hits_results", "🔎 Keyword Hits"),
+        ]
+        for _key, _title in BUCKET_SPEC:
+            if _live_active == _LIVE_PANEL_OPTIONS[1]:
+                with exec_tab2.expander(f"{_title}", expanded=False):
                     bucket_placeholders[_key] = str_lit.empty()
-            report_log_container = str_lit.empty()
-        with exec_tab3:
+            else:
+                bucket_placeholders[_key] = exec_tab2.empty()
+        if _live_active == _LIVE_PANEL_OPTIONS[2]:
             str_lit.caption(
-                "Every keyword hit as it lands: the account, the folder, the email "
-                "date, how many times the keyword hit, the headers and a window of "
-                "the body around it. The box scrolls. The Keyword Hits bucket and the "
-                "ZIP carry the full set, and the bodies are on disk under "
-                "mail_results/kw_hits_*. Accounts that never opened are listed as "
-                "UNSCANNED above the rows - they are not zero hits.")
-            _kw_panel["head"] = str_lit.empty()
-            _kw_panel["trace"] = str_lit.empty()
-            _kw_panel["rescan"] = str_lit.empty()
+                "Every keyword hit as it lands: account, folder, email date, "
+                "keyword counts, headers and a body excerpt. Accounts that never "
+                "opened are listed as UNSCANNED, not zero hits.")
+            _kw_panel["head"] = exec_tab3.empty()
+            _kw_panel["trace"] = exec_tab3.empty()
+            _kw_panel["rescan"] = exec_tab3.empty()
             try:
                 _kw_live.empty()
                 _kw_live_rescan.empty()
@@ -25797,8 +25847,12 @@ if start_engine_btn:
                 "⏭ Skipped", "❓ Unclassified", "📋 Checked",
                 "📚 Queue",
             ]
-            with report_metrics_placeholder.container():
-                _metric_phs = [c.empty() for c in metric_grid(_metric_labels, per_row=3)]
+            if _live_active == _LIVE_PANEL_OPTIONS[1]:
+                with report_metrics_placeholder.container():
+                    _metric_phs = [
+                        c.empty() for c in metric_grid(_metric_labels, per_row=3)]
+            else:
+                _metric_phs = []
 
             _run_pool_box = []
             _run_pool_box.extend(active_proxy_pool)
@@ -25898,9 +25952,11 @@ if start_engine_btn:
                                     live_journal_append(_jtag, res["line"],
                                                         _journal_scope)
 
-                                str_lit.session_state.log_lines.append(
+                                _stream_line = (
                                     f"[{st_val.upper()}] {res.get('email', '')} -> "
                                     f"{res.get('detail', '')}")
+                                str_lit.session_state.log_lines.append(_stream_line)
+                                _live_stream_append(_stream_line)
                                 
                                 if not isinstance(str_lit.session_state.log_lines, deque):
                                     try:
@@ -26005,7 +26061,7 @@ if start_engine_btn:
                             except Exception:
                                 pass
 
-                            if _tick:
+                            if _tick and _live_active == _LIVE_PANEL_OPTIONS[0]:
                                 _last_ui_ts = _now_ui
                                 try:
                                     try:
@@ -26019,27 +26075,26 @@ if start_engine_btn:
                                     except Exception:
                                         pass
 
-                                    _vals = [valid_len, wrong_len, need_len, login_drop_len,
-                                             conn_len, proxy_len, retry_len, rbl_len,
-                                             smtp_len, skip_len, unknown_len,
-                                             checked_count, total_accs]
-                                    for _ph, _ml, _mv in zip(_metric_phs, _metric_labels, _vals):
-                                        try:
-                                            _ph.metric(_ml, _mv)
-                                        except Exception:
-                                            pass
-
-                                    if _bucket_tick:
-                                        _last_bucket_ts = _now_ui
-                                        render_buckets(bucket_snapshot)
-
-                                    if _df_tick:
-                                        _last_df_ts = _now_ui
-                                        report_log_container.dataframe(
-                                            pd.DataFrame(current_reports[::-1]),
-                                            width="stretch", height=320)
                                 except Exception as _ui_err:
                                     log_probe_event(f"live repaint skipped: {_ui_err}")
+                            if (_live_active == _LIVE_PANEL_OPTIONS[1]
+                                    and (_tick or _bucket_tick or _df_tick)):
+                                _last_ui_ts = _now_ui
+                                _vals = [valid_len, wrong_len, need_len, login_drop_len,
+                                         conn_len, proxy_len, retry_len, rbl_len,
+                                         smtp_len, skip_len, unknown_len,
+                                         checked_count, total_accs]
+                                for _ph, _ml, _mv in zip(
+                                        _metric_phs, _metric_labels, _vals):
+                                    _ph.metric(_ml, _mv)
+                                if _bucket_tick:
+                                    _last_bucket_ts = _now_ui
+                                    render_buckets(bucket_snapshot)
+                                if _df_tick:
+                                    _last_df_ts = _now_ui
+                                    report_log_container.dataframe(
+                                        pd.DataFrame(current_reports[::-1]),
+                                        width="stretch", height=320)
 
                     except Exception as ex:
                         if res is None and isinstance(ex, _FutTimeout):
@@ -26053,6 +26108,7 @@ if start_engine_btn:
                                 f"stays in the queue for Resume.")
                             with session_state_lock:
                                 str_lit.session_state.log_lines.append(_to_msg)
+                                _live_stream_append(_to_msg)
                                 str_lit.session_state.report_entries.append({
                                     "Time": datetime.now().strftime("%H:%M:%S"),
                                     "Email:Password": _to_combo,
@@ -26065,16 +26121,17 @@ if start_engine_btn:
                                         "will re-run it",
                                 })
                                 _to_logs = list(str_lit.session_state.log_lines)
-                            try:
-                                if str_lit.session_state.get("colorize_logs", True):
-                                    log_container.markdown(
-                                        colorize_logs(_to_logs[-150:]),
-                                        unsafe_allow_html=True)
-                                else:
-                                    log_container.code("\n".join(_to_logs[-150:]),
-                                                       language="text")
-                            except Exception:
-                                pass
+                            if _live_active == _LIVE_PANEL_OPTIONS[0]:
+                                try:
+                                    if str_lit.session_state.get("colorize_logs", True):
+                                        log_container.markdown(
+                                            colorize_logs(_to_logs[-150:]),
+                                            unsafe_allow_html=True)
+                                    else:
+                                        log_container.code("\n".join(_to_logs[-150:]),
+                                                           language="text")
+                                except Exception:
+                                    pass
                             continue
 
                         err_msg = f"[EXCEPTION] {str(ex)}"
@@ -26082,6 +26139,7 @@ if start_engine_btn:
                         with session_state_lock:
                             str_lit.session_state.conn_results.append(err_msg)
                             str_lit.session_state.log_lines.append(err_msg)
+                            _live_stream_append(err_msg)
                             str_lit.session_state.report_entries.append({
                                 "Time": datetime.now().strftime("%H:%M:%S"),
                                 "Email:Password": _ex_combo,
@@ -26092,15 +26150,16 @@ if start_engine_btn:
                                     f"verdict was returned",
                             })
                             current_logs = list(str_lit.session_state.log_lines)
-                        try:
-                            if str_lit.session_state.get("colorize_logs", True):
-                                log_container.markdown(colorize_logs(current_logs[-150:]),
-                                                       unsafe_allow_html=True)
-                            else:
-                                log_container.code("\n".join(current_logs[-150:]),
-                                                   language="text")
-                        except Exception:
-                            pass
+                        if _live_active == _LIVE_PANEL_OPTIONS[0]:
+                            try:
+                                if str_lit.session_state.get("colorize_logs", True):
+                                    log_container.markdown(colorize_logs(current_logs[-150:]),
+                                                           unsafe_allow_html=True)
+                                else:
+                                    log_container.code("\n".join(current_logs[-150:]),
+                                                       language="text")
+                            except Exception:
+                                pass
 
                     _now_ck = time.time()
                     if ((checked_count % 100 == 0) or (checked_count == total_accs)
@@ -26754,58 +26813,67 @@ if str_lit.session_state.engine_has_run or _persisted_valid:
                 str_lit.caption(f"{len(items)} line(s) - download above, or turn on "
                                 f"'Show full bucket contents inline'.")
 
-    exec_tab1_p, exec_tab2_p = str_lit.tabs(["⚡ Live Execution Stream",
-                                             "📊 Live Report Log & Analytics"])
-    with exec_tab1_p:
-        if log_lines_copy:
-            render_logs(log_lines_copy)
+    if "exec_tab1" not in locals():
+        _live_active, exec_tab1, exec_tab2, exec_tab3 = _live_panel_slots()
+        log_container = exec_tab1.empty()
+        report_metrics_placeholder = exec_tab2.empty()
+        report_log_container = exec_tab2.empty()
+        report_archive_container = exec_tab2.empty()
+    if _live_active == _LIVE_PANEL_OPTIONS[0]:
+        _tail = log_lines_copy[-150:]
+        if _tail:
+            if str_lit.session_state.get("colorize_logs", True):
+                log_container.markdown(colorize_logs(_tail), unsafe_allow_html=True)
+            else:
+                log_container.code("\n".join(_tail), language="text")
         else:
-            str_lit.info("No logs available from previous run.")
-    with exec_tab2_p:
-        try:
-            _all_rep = list(str_lit.session_state.report_entries)
-        except Exception:
-            _all_rep = []
-        _full_n = len(_all_rep)
-        if _full_n:
+            log_container.caption("No saved execution-stream lines for this run yet.")
+    elif _live_active == _LIVE_PANEL_OPTIONS[1]:
+        with report_archive_container.container():
             try:
-                import csv as _csv_mod
-                import io as _cio_csv
-                _cbuf = _cio_csv.StringIO()
-                _fields = ["Time", "Email:Password", "Status",
-                           "Under-The-Hood Background Trace"]
-                _writer = _csv_mod.DictWriter(
-                    _cbuf, fieldnames=_fields, extrasaction="ignore")
-                _writer.writeheader()
-                for _row in _all_rep:
-                    if isinstance(_row, dict):
-                        _writer.writerow(_row)
-                _csv_bytes = _cbuf.getvalue().encode("utf-8")
-            except Exception as _csv_ui_err:
-                _csv_bytes = None
-                str_lit.caption(f"Full CSV build failed: {_csv_ui_err}")
-            if _csv_bytes:
-                str_lit.download_button(
-                    f"⬇️ Download FULL results CSV — {_full_n} row(s), no cap",
-                    data=_csv_bytes,
-                    file_name=f"results_full_{datetime.now().strftime('%Y%m%d_%H%M%S')}.csv",
-                    mime="text/csv",
-                    key="dl_full_results_csv",
-                    width="stretch",
-                )
-                str_lit.caption(
-                    "Use this button for every traced account. The small download "
-                    "icon on the table only saves the on-screen slice "
-                    f"(newest {_DF_TAIL}).")
-        if report_entries_copy:
-            if _report_total > _DF_TAIL:
-                str_lit.caption(
-                    f"Table preview: newest **{_DF_TAIL}** of **{_report_total}** "
-                    f"(screen only).")
-            str_lit.dataframe(pd.DataFrame(report_entries_copy[::-1]),
-                              width="stretch", height=320)
-        else:
-            str_lit.info("No report logs available.")
+                _all_rep = list(str_lit.session_state.report_entries)
+            except Exception:
+                _all_rep = []
+            _full_n = len(_all_rep)
+            if _full_n:
+                try:
+                    import csv as _csv_mod
+                    import io as _cio_csv
+                    _cbuf = _cio_csv.StringIO()
+                    _fields = ["Time", "Email:Password", "Status",
+                               "Under-The-Hood Background Trace"]
+                    _writer = _csv_mod.DictWriter(
+                        _cbuf, fieldnames=_fields, extrasaction="ignore")
+                    _writer.writeheader()
+                    for _row in _all_rep:
+                        if isinstance(_row, dict):
+                            _writer.writerow(_row)
+                    _csv_bytes = _cbuf.getvalue().encode("utf-8")
+                except Exception as _csv_ui_err:
+                    _csv_bytes = None
+                    str_lit.caption(f"Full CSV build failed: {_csv_ui_err}")
+                if _csv_bytes:
+                    str_lit.download_button(
+                        f"⬇️ Download FULL results CSV — {_full_n} row(s), no cap",
+                        data=_csv_bytes,
+                        file_name=f"results_full_{datetime.now().strftime('%Y%m%d_%H%M%S')}.csv",
+                        mime="text/csv",
+                        key="dl_full_results_csv",
+                        width="stretch",
+                    )
+                    str_lit.caption(
+                        "Use this button for every traced account. The small download "
+                        "icon on the table only saves the on-screen slice "
+                        f"(newest {_DF_TAIL}).")
+            if report_entries_copy:
+                if _report_total > _DF_TAIL:
+                    str_lit.caption(
+                        f"Table preview: newest **{_DF_TAIL}** of **{_report_total}** "
+                        f"(screen only).")
+                str_lit.dataframe(pd.DataFrame(report_entries_copy[::-1]),
+                                  width="stretch", height=320)
+            else:
+                str_lit.info("No report logs available.")
 
     try:
         _all_rep2 = list(str_lit.session_state.report_entries)
@@ -26869,7 +26937,7 @@ _READER_CACHE_NAME = "reader_cache.json"
 _READER_CACHE_BYTES = 8000000
 _READER_OWNER_KEY = "_reader_owner"
 _READER_DEFAULTS = {
-    "acct": "", "max": 10, "remote": False, "auto": True,
+    "acct": "", "max": 10, "remote": False, "auto": True, "view": "HTML",
     "html_contrast": "Balanced", "html_brightness": 100,
     "html_weight": 400, "html_sharpness": 0,
 }
@@ -26997,6 +27065,7 @@ def _on_reader_change():
                       "max": int(str_lit.session_state.get("bb_reader_max") or 10),
                       "remote": bool(str_lit.session_state.get("bb_reader_remote")),
                       "auto": bool(str_lit.session_state.get("bb_reader_auto", True)),
+                      "view": str(str_lit.session_state.get("bb_reader_view") or "HTML"),
                       "html_contrast": str(str_lit.session_state.get("bb_reader_html_contrast") or "Balanced"),
                       "html_brightness": int(str_lit.session_state.get("bb_reader_html_brightness") or 100),
                       "html_weight": int(str_lit.session_state.get("bb_reader_html_weight") or 400),
@@ -27008,6 +27077,7 @@ def _on_reader_change():
 _reader_owner = _cache_owner()
 if str_lit.session_state.get(_READER_OWNER_KEY) != _reader_owner:
     for _k in ("bb_reader_acct", "bb_reader_max", "bb_reader_remote", "bb_reader_auto",
+               "bb_reader_view",
                "bb_reader_html_contrast", "bb_reader_html_brightness",
                "bb_reader_html_weight", "bb_reader_html_sharpness",
                "bb_reader_msgs", "bb_reader_for", "bb_reader_note",
@@ -27024,6 +27094,10 @@ if "bb_reader_remote" not in str_lit.session_state:
     str_lit.session_state["bb_reader_remote"] = bool(_rdr_state.get("remote"))
 if "bb_reader_auto" not in str_lit.session_state:
     str_lit.session_state["bb_reader_auto"] = bool(_rdr_state.get("auto", True))
+if str_lit.session_state.get("bb_reader_view") not in ("Text", "HTML"):
+    _reader_view = str(_rdr_state.get("view") or "HTML")
+    str_lit.session_state["bb_reader_view"] = (
+        _reader_view if _reader_view in ("Text", "HTML") else "HTML")
 if "bb_reader_html_contrast" not in str_lit.session_state:
     _html_contrast = str(_rdr_state.get("html_contrast") or "Balanced")
     str_lit.session_state["bb_reader_html_contrast"] = (
@@ -27102,32 +27176,42 @@ else:
         max_msgs = str_lit.slider("Number of Recent Messages to Fetch", 1, 50,
                                   key="bb_reader_max", on_change=_on_reader_change)
 
-        allow_remote = str_lit.checkbox(
-            "Load remote images in HTML view (tracking pixels fire)", key="bb_reader_remote",
-            on_change=_on_reader_change,
-            help="Inline cid: images are always shown - they are embedded in the message. "
-                 "This switch is only about images hosted on the sender's server.")
-
-        bb_html_contrast = str_lit.selectbox(
-            "HTML text contrast",
-            ["Balanced", "Maximum", "Original"],
-            key="bb_reader_html_contrast",
-            on_change=_on_reader_change,
-            help="Maximum forces fully black, opaque text and blue links to remove sender washout.",
+        bb_reader_view = str_lit.radio(
+            "Message view", ["Text", "HTML"], horizontal=True,
+            key="bb_reader_view", on_change=_on_reader_change,
         )
-        bb_html_brightness = str_lit.slider(
-            "HTML email brightness", 50, 100, step=5,
-            key="bb_reader_html_brightness", on_change=_on_reader_change,
-        )
-        bb_html_weight = str_lit.slider(
-            "HTML text boldness", 300, 700, step=50,
-            key="bb_reader_html_weight", on_change=_on_reader_change,
-        )
-        bb_html_sharpness = str_lit.slider(
-            "HTML text sharpness", 0, 50, step=5,
-            key="bb_reader_html_sharpness", on_change=_on_reader_change,
-            help="Edge strength for Maximum text contrast.",
-        )
+        allow_remote = False
+        bb_html_contrast, bb_html_brightness = "Original", 100
+        bb_html_weight, bb_html_sharpness = 400, 0
+        if bb_reader_view == "HTML":
+            allow_remote = str_lit.checkbox(
+                "Load remote images in HTML view (tracking pixels fire)",
+                key="bb_reader_remote", on_change=_on_reader_change,
+                help="Inline cid: images are always shown - they are embedded in "
+                     "the message. This switch is only about images hosted on the "
+                     "sender's server.")
+            with str_lit.expander("🎨 HTML display settings", expanded=False):
+                bb_html_contrast = str_lit.selectbox(
+                    "HTML text contrast",
+                    ["Balanced", "Maximum", "Original"],
+                    key="bb_reader_html_contrast",
+                    on_change=_on_reader_change,
+                    help="Maximum forces fully black, opaque text and blue links to "
+                         "remove sender washout.",
+                )
+                bb_html_brightness = str_lit.slider(
+                    "HTML email brightness", 50, 100, step=5,
+                    key="bb_reader_html_brightness", on_change=_on_reader_change,
+                )
+                bb_html_weight = str_lit.slider(
+                    "HTML text boldness", 300, 700, step=50,
+                    key="bb_reader_html_weight", on_change=_on_reader_change,
+                )
+                bb_html_sharpness = str_lit.slider(
+                    "HTML text sharpness", 0, 50, step=5,
+                    key="bb_reader_html_sharpness", on_change=_on_reader_change,
+                    help="Edge strength for Maximum text contrast.",
+                )
 
         allow_auto = str_lit.checkbox(
             "Re-open this inbox automatically after a reload", key="bb_reader_auto",
@@ -27284,7 +27368,7 @@ else:
                         try:
                             mailview.render(str_lit, m.get("raw") or b"", _mv_key,
                                             allow_remote=allow_remote,
-                                            view="HTML",
+                                            view=bb_reader_view,
                                             brightness=bb_html_brightness,
                                             contrast=bb_html_contrast,
                                             text_weight=bb_html_weight,
