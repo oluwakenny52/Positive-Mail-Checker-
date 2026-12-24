@@ -25379,13 +25379,37 @@ if not start_engine_btn:
         # REMOVED str_lit.rerun() HERE so the script finishes and defines get_servers
 
 _rescan_active = float(str_lit.session_state.get("_kw_rescan_until") or 0.0) > time.time()
-if not start_engine_btn and (_rescan_active 
-                             or str_lit.session_state.get("kw_hits_results")
-                             or str_lit.session_state.get("kw_trace")
-                             or str_lit.session_state.get("kw_hits_detail")
-                             or str_lit.session_state.get("log_lines")
-                             or str_lit.session_state.get("report_entries")
-                             or str_lit.session_state.get("engine_has_run")):
+
+# v13.86 FIX KW-PANEL-FRAG: THE LIVE PANEL DROVE A FULL-PAGE RERUN.
+#
+# Every tick was a whole script pass, so the paste box and the uploader in Block
+# 087.P2 were re-mounted once a second while a drain ran, and a keystroke landing
+# between two ticks was redrawn from the last committed value. Switching a panel
+# was a whole pass too, which is why it felt like the run stopped.
+#
+# The panel subtree is a fragment now. A tick and a panel switch redraw only this
+# function, so Block 087.P2 is not entered and the inputs are left alone. The
+# radio lives inside it, which is what makes the switch cheap.
+#
+# The tick is self-driving: rerun(scope="fragment") at the end restarts only this
+# function, and it stops asking once nothing is pending, so an idle panel does no
+# work at all. Nothing here is required for correctness - when the runtime has no
+# fragment support the wrapper returns the function untouched, the tick is skipped
+# and Block 110 keeps its old page rerun, which is exactly the previous behaviour.
+_FRAG_OK = callable(getattr(str_lit, "fragment", None))
+
+def _live_fragment(fn):
+    """Fragment when the runtime has one, plain function when it does not."""
+    if not _FRAG_OK:
+        return fn
+    try:
+        return str_lit.fragment(fn)
+    except Exception:
+        return fn
+
+
+@_live_fragment
+def _live_panel_body():
     _live_active, exec_tab1, exec_tab2, exec_tab3 = _live_panel_slots()
     log_container = exec_tab1.empty()
     report_metrics_placeholder = exec_tab2.empty()
@@ -25439,6 +25463,35 @@ if not start_engine_btn and (_rescan_active
         _kw_panel["trace"] = exec_tab3.empty()
         _kw_panel["rescan"] = exec_tab3.empty()
         render_kw_panel()
+
+    # ---- the tick ---------------------------------------------------------
+    # Only while a drain is live AND the runtime can restart this subtree on its
+    # own. Without fragment support Block 110 owns the tick.
+    if _FRAG_OK:
+        try:
+            _tick_until = float(str_lit.session_state.get("_kw_rescan_until") or 0.0)
+        except Exception:
+            _tick_until = 0.0
+        if _tick_until and time.time() < _tick_until and kw_pending() > 0:
+            try:
+                kw_drain(0.0)
+            except Exception:
+                pass
+            time.sleep(1.0)
+            try:
+                str_lit.rerun(scope="fragment")
+            except TypeError:
+                str_lit.rerun()
+
+
+if not start_engine_btn and (_rescan_active
+                             or str_lit.session_state.get("kw_hits_results")
+                             or str_lit.session_state.get("kw_trace")
+                             or str_lit.session_state.get("kw_hits_detail")
+                             or str_lit.session_state.get("log_lines")
+                             or str_lit.session_state.get("report_entries")
+                             or str_lit.session_state.get("engine_has_run")):
+    _live_panel_body()
 
 if start_engine_btn:
     if _AI is not None:
@@ -27446,6 +27499,12 @@ str_lit.caption(
 # v13.86 FIX KW-UI-LOOP: Auto-refresh at the very end of the script.
 # This allows the script to reach Block 093 (where get_servers is defined)
 # before it sleeps and refreshes the page, so the background workers succeed.
+#
+# v13.86 FIX KW-PANEL-FRAG: THE PAGE TICK IS NOW THE FALLBACK ONLY.
+# When Block 105 could register a fragment, the live panel restarts itself and
+# every page pass would only re-mount the paste box and the uploader for nothing,
+# so the sleep and the page rerun are skipped. Without fragment support the
+# globals().get() is falsy and this is byte-for-byte the old behaviour.
 if not STATE.get("run_active"):
     try:
         _rescan_until = float(str_lit.session_state.get("_kw_rescan_until") or 0.0)
@@ -27454,8 +27513,9 @@ if not STATE.get("run_active"):
     if _rescan_until and time.time() < _rescan_until:
         if kw_pending() > 0:
             kw_drain(0.0)  # Flush any new logs to the screen right before sleeping
-            time.sleep(1.0)
-            str_lit.rerun()
+            if not globals().get("_FRAG_OK"):
+                time.sleep(1.0)
+                str_lit.rerun()
         else:
             try:
                 str_lit.session_state.pop("_kw_rescan_until", None)
