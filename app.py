@@ -17140,7 +17140,9 @@ def _kw_scan_pure(combo, cfg, out):
             if _px1 and _px1 not in _seen:
                 proxies.append(_px1)
                 _seen.add(_px1)
-    trace("INFO", "proxy", " -> ".join(px_tag(p) if p else "direct" for p in proxies))
+    trace("INFO", "proxy", "scan setting=%s; routes=%s"
+          % ("enabled" if cfg.get("use_proxy") else "disabled",
+             " -> ".join(px_tag(p) if p else "direct" for p in proxies)))
 
     mail = None
     folders = [KW_FOLDER_INBOX]
@@ -17582,9 +17584,10 @@ if _kw_valid_on:
     str_lit.caption(
         "Runs the keyword pass over accounts you already have. Nothing is "
         "verified again and no verdict is written back, so the scan cannot "
-        "demote a good account. It starts on the endpoint that already worked "
-        "for that account where one is known. A failed open is counted as "
-        "unscanned and the account stays in its bucket.")
+        "demote a good account. It prioritizes a saved mail host where one is "
+        "known, but uses the scan's current network settings; a successful "
+        "credential check does not guarantee the mailbox can be reopened. A "
+        "failed open is counted as unscanned and the account stays in its bucket.")
     _kwv1, _kwv2 = str_lit.columns([0.5, 0.5])
     with _kwv1:
         _kw_valid_src = str_lit.selectbox(
@@ -24012,6 +24015,33 @@ def _kw_render_account_groups(rows, compact, render_id):
                 str_lit.markdown(_kw_hit_html(row, include_account=False),
                                  unsafe_allow_html=True)
 
+def _kw_unscanned_display_identity(combo):
+    identity = str(combo or "").split(":", 1)[0].strip()
+    return identity or "(account unavailable)"
+
+def _kw_unscanned_notice_html(combos):
+    items = list(combos or [])
+    if not items:
+        return ""
+    shown = items[:40]
+    more = len(items) - len(shown)
+    identities = [_kw_unscanned_display_identity(item) for item in shown]
+    return (
+        "<div style='border-left:3px solid #f59e0b;background:"
+        "rgba(245,158,11,.09);padding:6px 9px;border-radius:6px;"
+        "margin:0 0 8px 0;font-size:11.5px'>"
+        "<b>Never opened - these are NOT zero hits.</b> The mailbox could not "
+        "be reached, so nothing was read for them. Press <b>Re-scan</b> below "
+        "to queue them again using the current scan settings and available "
+        "network routes. A successful credential check does not guarantee the "
+        "mailbox can be reopened through the scan connection."
+        "<div style='font-family:ui-monospace,monospace;white-space:pre-wrap;"
+        "word-break:break-word;overflow-wrap:anywhere;margin-top:4px'>"
+        + html.escape("\n".join(identities))
+        + ("\n… and " + str(more) + " more" if more > 0 else "")
+        + "</div></div>"
+    )
+
 def _kw_hits_html(rows, counts, draw_rows=True):
     _occ = (sum(int(v or 0) for v in counts.values())
             or sum(int(r.get("total") or 0) for r in rows))
@@ -24071,23 +24101,7 @@ def _kw_hits_html(rows, counts, draw_rows=True):
             _ul = list(str_lit.session_state.get("kw_unscanned") or [])
         except Exception:
             _ul = []
-        _shown = _ul[:40]
-        _more = len(_ul) - len(_shown)
-        out.append(
-            "<div style='border-left:3px solid #f59e0b;background:"
-            "rgba(245,158,11,.09);padding:6px 9px;border-radius:6px;"
-            "margin:0 0 8px 0;font-size:11.5px'>"
-            "<b>Never opened - these are NOT zero hits.</b> The mailbox could not "
-            "be reached, so nothing was read for them. Press <b>Re-scan</b> below to "
-            "queue exactly these again - the retry opens the endpoint that already "
-            "worked for the verdict, then the endpoint another account on this "
-            "domain already opened, then 143/110 plaintext, so it is not the same "
-            "wall again.<div style="
-            "'font-family:ui-monospace,monospace;white-space:pre-wrap;"
-            "word-break:break-word;overflow-wrap:anywhere;margin-top:4px'>"
-            + html.escape("\n".join(_shown))
-            + ("\n… and " + str(_more) + " more" if _more > 0 else "")
-            + "</div></div>")
+        out.append(_kw_unscanned_notice_html(_ul))
     if counts:
         _top = sorted(counts.items(), key=lambda kv: -int(kv[1] or 0))
         _cells = "".join(
