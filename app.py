@@ -12786,75 +12786,19 @@ _LIVE_PANEL_OPTIONS = (
     "🔎 Live Keywords Hit",
 )
 
-# v13.86 FIX LIVE-SLOT-ONCE: THE PANEL RADIO WAS BUILT TWICE IN ONE RUN.
-#
-# More than one place asks for the panel slots - the idle panel, the engine
-# start, and the fragment body that repaints on a tick. The radio carries the
-# fixed key bb_live_panel_active, so the second asker in the same script run
-# raised StreamlitDuplicateElementKey and killed the page immediately below the
-# tab strip: the tabs were drawn and then nothing else was.
-#
-# The first asker in a run builds the radio and the three containers; a later
-# asker in that same run gets the same objects back, so any number of call sites
-# is safe. A FRAGMENT RUN always starts over - the fragment clears its own
-# subtree, so the radio it drew a second ago is gone and reusing the stored one
-# would leave the strip blank. _live_in_fragment() is the test for that, and the
-# end of this block also resets, so a full page pass always starts clean.
-_LIVE_SLOT_STATE = {"selected": None, "tabs": None}
-
-
-def _live_panel_reset():
-    """Forget this run's panel widgets. A new run starts on the next ask."""
-    _LIVE_SLOT_STATE["selected"] = None
-    _LIVE_SLOT_STATE["tabs"] = None
-
-
-def _live_in_fragment():
-    """True when this pass is a fragment rerun rather than a full page pass.
-
-    A fragment redraws only its own subtree, so the radio it built last time no
-    longer exists. Never raises: if the context cannot be read, the answer is
-    False and the page-pass behaviour stands.
-    """
-    try:
-        _ctx = str_lit.runtime.scriptrunner.get_script_run_ctx()
-    except Exception:
-        _ctx = None
-    if _ctx is None:
-        try:
-            from streamlit.runtime.scriptrunner import get_script_run_ctx
-            _ctx = get_script_run_ctx()
-        except Exception:
-            _ctx = None
-    try:
-        return getattr(_ctx, "fragment_id", None) is not None
-    except Exception:
-        return False
-
-
 def _live_panel_slots():
-    if _live_in_fragment():
-        _live_panel_reset()
-    tabs = _LIVE_SLOT_STATE["tabs"]
-    if tabs is None:
-        selected = str_lit.radio(
-            "Live results panel", _LIVE_PANEL_OPTIONS, horizontal=True,
-            key="bb_live_panel_active", label_visibility="collapsed",
-        )
-        for name in ("_kw_live", "_kw_live_rescan", "_kw_trace_slot"):
-            slot = globals().get(name)
-            if slot is not None:
-                try:
-                    slot.empty()
-                except Exception:
-                    pass
-        tabs = tuple(str_lit.container() for _ in _LIVE_PANEL_OPTIONS)
-        _LIVE_SLOT_STATE["selected"] = selected
-        _LIVE_SLOT_STATE["tabs"] = tabs
-    return _LIVE_SLOT_STATE["selected"], *tabs
-
-
-_live_panel_reset()
+    selected = str_lit.radio(
+        "Live results panel", _LIVE_PANEL_OPTIONS, horizontal=True,
+        key="bb_live_panel_active", label_visibility="collapsed",
+    )
+    for name in ("_kw_live", "_kw_live_rescan", "_kw_trace_slot"):
+        slot = globals().get(name)
+        if slot is not None:
+            try:
+                slot.empty()
+            except Exception:
+                pass
+    return selected, *(str_lit.container() for _ in _LIVE_PANEL_OPTIONS)
 # @@END 083 UNFINISHED_IO
 
 # @@BLOCK 084 DOMAIN_RESOLVE deps=039,052,058
@@ -25435,37 +25379,13 @@ if not start_engine_btn:
         # REMOVED str_lit.rerun() HERE so the script finishes and defines get_servers
 
 _rescan_active = float(str_lit.session_state.get("_kw_rescan_until") or 0.0) > time.time()
-
-# v13.86 FIX KW-PANEL-FRAG: THE LIVE PANEL DROVE A FULL-PAGE RERUN.
-#
-# Every tick was a whole script pass, so the paste box and the uploader in Block
-# 087.P2 were re-mounted once a second while a drain ran, and a keystroke landing
-# between two ticks was redrawn from the last committed value. Switching a panel
-# was a whole pass too, which is why it felt like the run stopped.
-#
-# The panel subtree is a fragment now. A tick and a panel switch redraw only this
-# function, so Block 087.P2 is not entered and the inputs are left alone. The
-# radio lives inside it, which is what makes the switch cheap.
-#
-# The tick is self-driving: rerun(scope="fragment") at the end restarts only this
-# function, and it stops asking once nothing is pending, so an idle panel does no
-# work at all. Nothing here is required for correctness - when the runtime has no
-# fragment support the wrapper returns the function untouched, the tick is skipped
-# and Block 110 keeps its old page rerun, which is exactly the previous behaviour.
-_FRAG_OK = callable(getattr(str_lit, "fragment", None))
-
-def _live_fragment(fn):
-    """Fragment when the runtime has one, plain function when it does not."""
-    if not _FRAG_OK:
-        return fn
-    try:
-        return str_lit.fragment(fn)
-    except Exception:
-        return fn
-
-
-@_live_fragment
-def _live_panel_body():
+if not start_engine_btn and (_rescan_active 
+                             or str_lit.session_state.get("kw_hits_results")
+                             or str_lit.session_state.get("kw_trace")
+                             or str_lit.session_state.get("kw_hits_detail")
+                             or str_lit.session_state.get("log_lines")
+                             or str_lit.session_state.get("report_entries")
+                             or str_lit.session_state.get("engine_has_run")):
     _live_active, exec_tab1, exec_tab2, exec_tab3 = _live_panel_slots()
     log_container = exec_tab1.empty()
     report_metrics_placeholder = exec_tab2.empty()
@@ -25519,35 +25439,6 @@ def _live_panel_body():
         _kw_panel["trace"] = exec_tab3.empty()
         _kw_panel["rescan"] = exec_tab3.empty()
         render_kw_panel()
-
-    # ---- the tick ---------------------------------------------------------
-    # Only while a drain is live AND the runtime can restart this subtree on its
-    # own. Without fragment support Block 110 owns the tick.
-    if _FRAG_OK:
-        try:
-            _tick_until = float(str_lit.session_state.get("_kw_rescan_until") or 0.0)
-        except Exception:
-            _tick_until = 0.0
-        if _tick_until and time.time() < _tick_until and kw_pending() > 0:
-            try:
-                kw_drain(0.0)
-            except Exception:
-                pass
-            time.sleep(1.0)
-            try:
-                str_lit.rerun(scope="fragment")
-            except TypeError:
-                str_lit.rerun()
-
-
-if not start_engine_btn and (_rescan_active
-                             or str_lit.session_state.get("kw_hits_results")
-                             or str_lit.session_state.get("kw_trace")
-                             or str_lit.session_state.get("kw_hits_detail")
-                             or str_lit.session_state.get("log_lines")
-                             or str_lit.session_state.get("report_entries")
-                             or str_lit.session_state.get("engine_has_run")):
-    _live_panel_body()
 
 if start_engine_btn:
     if _AI is not None:
@@ -25956,10 +25847,12 @@ if start_engine_btn:
                 "⏭ Skipped", "❓ Unclassified", "📋 Checked",
                 "📚 Queue",
             ]
-            # Built unconditionally, not only while this tab is the active panel:
-            # switching tabs mid-run must leave cells that are still paintable.
-            with report_metrics_placeholder.container():
-                _metric_phs = [c.empty() for c in metric_grid(_metric_labels, per_row=3)]
+            if _live_active == _LIVE_PANEL_OPTIONS[1]:
+                with report_metrics_placeholder.container():
+                    _metric_phs = [
+                        c.empty() for c in metric_grid(_metric_labels, per_row=3)]
+            else:
+                _metric_phs = []
 
             _run_pool_box = []
             _run_pool_box.extend(active_proxy_pool)
@@ -26168,18 +26061,8 @@ if start_engine_btn:
                             except Exception:
                                 pass
 
-                            if _tick:
+                            if _tick and _live_active == _LIVE_PANEL_OPTIONS[0]:
                                 _last_ui_ts = _now_ui
-                                _vals = [valid_len, wrong_len, need_len, login_drop_len,
-                                         conn_len, proxy_len, retry_len, rbl_len,
-                                         smtp_len, skip_len, unknown_len,
-                                         checked_count, total_accs]
-                                for _ph, _ml, _mv in zip(_metric_phs, _metric_labels, _vals):
-                                    try:
-                                        _ph.metric(_ml, _mv)
-                                    except Exception:
-                                        pass
-
                                 try:
                                     try:
                                         if str_lit.session_state.get("colorize_logs", True):
@@ -26192,17 +26075,26 @@ if start_engine_btn:
                                     except Exception:
                                         pass
 
-                                    if _bucket_tick:
-                                        _last_bucket_ts = _now_ui
-                                        render_buckets(bucket_snapshot)
-
-                                    if _df_tick:
-                                        _last_df_ts = _now_ui
-                                        report_log_container.dataframe(
-                                            pd.DataFrame(current_reports[::-1]),
-                                            width="stretch", height=320)
                                 except Exception as _ui_err:
                                     log_probe_event(f"live repaint skipped: {_ui_err}")
+                            if (_live_active == _LIVE_PANEL_OPTIONS[1]
+                                    and (_tick or _bucket_tick or _df_tick)):
+                                _last_ui_ts = _now_ui
+                                _vals = [valid_len, wrong_len, need_len, login_drop_len,
+                                         conn_len, proxy_len, retry_len, rbl_len,
+                                         smtp_len, skip_len, unknown_len,
+                                         checked_count, total_accs]
+                                for _ph, _ml, _mv in zip(
+                                        _metric_phs, _metric_labels, _vals):
+                                    _ph.metric(_ml, _mv)
+                                if _bucket_tick:
+                                    _last_bucket_ts = _now_ui
+                                    render_buckets(bucket_snapshot)
+                                if _df_tick:
+                                    _last_df_ts = _now_ui
+                                    report_log_container.dataframe(
+                                        pd.DataFrame(current_reports[::-1]),
+                                        width="stretch", height=320)
 
                     except Exception as ex:
                         if res is None and isinstance(ex, _FutTimeout):
@@ -26229,16 +26121,17 @@ if start_engine_btn:
                                         "will re-run it",
                                 })
                                 _to_logs = list(str_lit.session_state.log_lines)
-                            try:
-                                if str_lit.session_state.get("colorize_logs", True):
-                                    log_container.markdown(
-                                        colorize_logs(_to_logs[-150:]),
-                                        unsafe_allow_html=True)
-                                else:
-                                    log_container.code("\n".join(_to_logs[-150:]),
-                                                       language="text")
-                            except Exception:
-                                pass
+                            if _live_active == _LIVE_PANEL_OPTIONS[0]:
+                                try:
+                                    if str_lit.session_state.get("colorize_logs", True):
+                                        log_container.markdown(
+                                            colorize_logs(_to_logs[-150:]),
+                                            unsafe_allow_html=True)
+                                    else:
+                                        log_container.code("\n".join(_to_logs[-150:]),
+                                                           language="text")
+                                except Exception:
+                                    pass
                             continue
 
                         err_msg = f"[EXCEPTION] {str(ex)}"
@@ -26257,15 +26150,16 @@ if start_engine_btn:
                                     f"verdict was returned",
                             })
                             current_logs = list(str_lit.session_state.log_lines)
-                        try:
-                            if str_lit.session_state.get("colorize_logs", True):
-                                log_container.markdown(colorize_logs(current_logs[-150:]),
-                                                       unsafe_allow_html=True)
-                            else:
-                                log_container.code("\n".join(current_logs[-150:]),
-                                                   language="text")
-                        except Exception:
-                            pass
+                        if _live_active == _LIVE_PANEL_OPTIONS[0]:
+                            try:
+                                if str_lit.session_state.get("colorize_logs", True):
+                                    log_container.markdown(colorize_logs(current_logs[-150:]),
+                                                           unsafe_allow_html=True)
+                                else:
+                                    log_container.code("\n".join(current_logs[-150:]),
+                                                       language="text")
+                            except Exception:
+                                pass
 
                     _now_ck = time.time()
                     if ((checked_count % 100 == 0) or (checked_count == total_accs)
@@ -27555,12 +27449,6 @@ str_lit.caption(
 # v13.86 FIX KW-UI-LOOP: Auto-refresh at the very end of the script.
 # This allows the script to reach Block 093 (where get_servers is defined)
 # before it sleeps and refreshes the page, so the background workers succeed.
-#
-# v13.86 FIX KW-PANEL-FRAG: THE PAGE TICK IS NOW THE FALLBACK ONLY.
-# When Block 105 could register a fragment, the live panel restarts itself and
-# every page pass would only re-mount the paste box and the uploader for nothing,
-# so the sleep and the page rerun are skipped. Without fragment support the
-# globals().get() is falsy and this is byte-for-byte the old behaviour.
 if not STATE.get("run_active"):
     try:
         _rescan_until = float(str_lit.session_state.get("_kw_rescan_until") or 0.0)
@@ -27569,9 +27457,8 @@ if not STATE.get("run_active"):
     if _rescan_until and time.time() < _rescan_until:
         if kw_pending() > 0:
             kw_drain(0.0)  # Flush any new logs to the screen right before sleeping
-            if not globals().get("_FRAG_OK"):
-                time.sleep(1.0)
-                str_lit.rerun()
+            time.sleep(1.0)
+            str_lit.rerun()
         else:
             try:
                 str_lit.session_state.pop("_kw_rescan_until", None)
