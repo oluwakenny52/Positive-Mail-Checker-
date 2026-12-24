@@ -12794,11 +12794,12 @@ _LIVE_PANEL_OPTIONS = (
 # raised StreamlitDuplicateElementKey and killed the page immediately below the
 # tab strip: the tabs were drawn and then nothing else was.
 #
-# The first asker now builds the radio and the three containers; every later
-# asker in the same run gets those same objects back, so any number of call
-# sites is safe. _live_panel_reset() opens a new run and is called at the end of
-# this block, which runs on every page pass - and again by the fragment body, so
-# a tick redraws the radio inside the fragment instead of reusing a dead one.
+# The first asker in a run builds the radio and the three containers; a later
+# asker in that same run gets the same objects back, so any number of call sites
+# is safe. A FRAGMENT RUN always starts over - the fragment clears its own
+# subtree, so the radio it drew a second ago is gone and reusing the stored one
+# would leave the strip blank. _live_in_fragment() is the test for that, and the
+# end of this block also resets, so a full page pass always starts clean.
 _LIVE_SLOT_STATE = {"selected": None, "tabs": None}
 
 
@@ -12808,7 +12809,32 @@ def _live_panel_reset():
     _LIVE_SLOT_STATE["tabs"] = None
 
 
+def _live_in_fragment():
+    """True when this pass is a fragment rerun rather than a full page pass.
+
+    A fragment redraws only its own subtree, so the radio it built last time no
+    longer exists. Never raises: if the context cannot be read, the answer is
+    False and the page-pass behaviour stands.
+    """
+    try:
+        _ctx = str_lit.runtime.scriptrunner.get_script_run_ctx()
+    except Exception:
+        _ctx = None
+    if _ctx is None:
+        try:
+            from streamlit.runtime.scriptrunner import get_script_run_ctx
+            _ctx = get_script_run_ctx()
+        except Exception:
+            _ctx = None
+    try:
+        return getattr(_ctx, "fragment_id", None) is not None
+    except Exception:
+        return False
+
+
 def _live_panel_slots():
+    if _live_in_fragment():
+        _live_panel_reset()
     tabs = _LIVE_SLOT_STATE["tabs"]
     if tabs is None:
         selected = str_lit.radio(
