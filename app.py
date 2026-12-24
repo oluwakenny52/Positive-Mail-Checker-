@@ -25847,12 +25847,10 @@ if start_engine_btn:
                 "⏭ Skipped", "❓ Unclassified", "📋 Checked",
                 "📚 Queue",
             ]
-            if _live_active == _LIVE_PANEL_OPTIONS[1]:
-                with report_metrics_placeholder.container():
-                    _metric_phs = [
-                        c.empty() for c in metric_grid(_metric_labels, per_row=3)]
-            else:
-                _metric_phs = []
+            # Built unconditionally, not only while this tab is the active panel:
+            # switching tabs mid-run must leave cells that are still paintable.
+            with report_metrics_placeholder.container():
+                _metric_phs = [c.empty() for c in metric_grid(_metric_labels, per_row=3)]
 
             _run_pool_box = []
             _run_pool_box.extend(active_proxy_pool)
@@ -26061,7 +26059,7 @@ if start_engine_btn:
                             except Exception:
                                 pass
 
-                            if _tick and _live_active == _LIVE_PANEL_OPTIONS[0]:
+                            if _tick:
                                 _last_ui_ts = _now_ui
                                 try:
                                     try:
@@ -26075,26 +26073,27 @@ if start_engine_btn:
                                     except Exception:
                                         pass
 
+                                    _vals = [valid_len, wrong_len, need_len, login_drop_len,
+                                             conn_len, proxy_len, retry_len, rbl_len,
+                                             smtp_len, skip_len, unknown_len,
+                                             checked_count, total_accs]
+                                    for _ph, _ml, _mv in zip(_metric_phs, _metric_labels, _vals):
+                                        try:
+                                            _ph.metric(_ml, _mv)
+                                        except Exception:
+                                            pass
+
+                                    if _bucket_tick:
+                                        _last_bucket_ts = _now_ui
+                                        render_buckets(bucket_snapshot)
+
+                                    if _df_tick:
+                                        _last_df_ts = _now_ui
+                                        report_log_container.dataframe(
+                                            pd.DataFrame(current_reports[::-1]),
+                                            width="stretch", height=320)
                                 except Exception as _ui_err:
                                     log_probe_event(f"live repaint skipped: {_ui_err}")
-                            if (_live_active == _LIVE_PANEL_OPTIONS[1]
-                                    and (_tick or _bucket_tick or _df_tick)):
-                                _last_ui_ts = _now_ui
-                                _vals = [valid_len, wrong_len, need_len, login_drop_len,
-                                         conn_len, proxy_len, retry_len, rbl_len,
-                                         smtp_len, skip_len, unknown_len,
-                                         checked_count, total_accs]
-                                for _ph, _ml, _mv in zip(
-                                        _metric_phs, _metric_labels, _vals):
-                                    _ph.metric(_ml, _mv)
-                                if _bucket_tick:
-                                    _last_bucket_ts = _now_ui
-                                    render_buckets(bucket_snapshot)
-                                if _df_tick:
-                                    _last_df_ts = _now_ui
-                                    report_log_container.dataframe(
-                                        pd.DataFrame(current_reports[::-1]),
-                                        width="stretch", height=320)
 
                     except Exception as ex:
                         if res is None and isinstance(ex, _FutTimeout):
@@ -26121,17 +26120,16 @@ if start_engine_btn:
                                         "will re-run it",
                                 })
                                 _to_logs = list(str_lit.session_state.log_lines)
-                            if _live_active == _LIVE_PANEL_OPTIONS[0]:
-                                try:
-                                    if str_lit.session_state.get("colorize_logs", True):
-                                        log_container.markdown(
-                                            colorize_logs(_to_logs[-150:]),
-                                            unsafe_allow_html=True)
-                                    else:
-                                        log_container.code("\n".join(_to_logs[-150:]),
-                                                           language="text")
-                                except Exception:
-                                    pass
+                            try:
+                                if str_lit.session_state.get("colorize_logs", True):
+                                    log_container.markdown(
+                                        colorize_logs(_to_logs[-150:]),
+                                        unsafe_allow_html=True)
+                                else:
+                                    log_container.code("\n".join(_to_logs[-150:]),
+                                                       language="text")
+                            except Exception:
+                                pass
                             continue
 
                         err_msg = f"[EXCEPTION] {str(ex)}"
@@ -26150,16 +26148,15 @@ if start_engine_btn:
                                     f"verdict was returned",
                             })
                             current_logs = list(str_lit.session_state.log_lines)
-                        if _live_active == _LIVE_PANEL_OPTIONS[0]:
-                            try:
-                                if str_lit.session_state.get("colorize_logs", True):
-                                    log_container.markdown(colorize_logs(current_logs[-150:]),
-                                                           unsafe_allow_html=True)
-                                else:
-                                    log_container.code("\n".join(current_logs[-150:]),
-                                                       language="text")
-                            except Exception:
-                                pass
+                        try:
+                            if str_lit.session_state.get("colorize_logs", True):
+                                log_container.markdown(colorize_logs(current_logs[-150:]),
+                                                       unsafe_allow_html=True)
+                            else:
+                                log_container.code("\n".join(current_logs[-150:]),
+                                                   language="text")
+                        except Exception:
+                            pass
 
                     _now_ck = time.time()
                     if ((checked_count % 100 == 0) or (checked_count == total_accs)
