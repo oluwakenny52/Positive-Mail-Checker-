@@ -12786,19 +12786,49 @@ _LIVE_PANEL_OPTIONS = (
     "🔎 Live Keywords Hit",
 )
 
+# v13.86 FIX LIVE-SLOT-ONCE: THE PANEL RADIO WAS BUILT TWICE IN ONE RUN.
+#
+# More than one place asks for the panel slots - the idle panel, the engine
+# start, and the fragment body that repaints on a tick. The radio carries the
+# fixed key bb_live_panel_active, so the second asker in the same script run
+# raised StreamlitDuplicateElementKey and killed the page immediately below the
+# tab strip: the tabs were drawn and then nothing else was.
+#
+# The first asker now builds the radio and the three containers; every later
+# asker in the same run gets those same objects back, so any number of call
+# sites is safe. _live_panel_reset() opens a new run and is called at the end of
+# this block, which runs on every page pass - and again by the fragment body, so
+# a tick redraws the radio inside the fragment instead of reusing a dead one.
+_LIVE_SLOT_STATE = {"selected": None, "tabs": None}
+
+
+def _live_panel_reset():
+    """Forget this run's panel widgets. A new run starts on the next ask."""
+    _LIVE_SLOT_STATE["selected"] = None
+    _LIVE_SLOT_STATE["tabs"] = None
+
+
 def _live_panel_slots():
-    selected = str_lit.radio(
-        "Live results panel", _LIVE_PANEL_OPTIONS, horizontal=True,
-        key="bb_live_panel_active", label_visibility="collapsed",
-    )
-    for name in ("_kw_live", "_kw_live_rescan", "_kw_trace_slot"):
-        slot = globals().get(name)
-        if slot is not None:
-            try:
-                slot.empty()
-            except Exception:
-                pass
-    return selected, *(str_lit.container() for _ in _LIVE_PANEL_OPTIONS)
+    tabs = _LIVE_SLOT_STATE["tabs"]
+    if tabs is None:
+        selected = str_lit.radio(
+            "Live results panel", _LIVE_PANEL_OPTIONS, horizontal=True,
+            key="bb_live_panel_active", label_visibility="collapsed",
+        )
+        for name in ("_kw_live", "_kw_live_rescan", "_kw_trace_slot"):
+            slot = globals().get(name)
+            if slot is not None:
+                try:
+                    slot.empty()
+                except Exception:
+                    pass
+        tabs = tuple(str_lit.container() for _ in _LIVE_PANEL_OPTIONS)
+        _LIVE_SLOT_STATE["selected"] = selected
+        _LIVE_SLOT_STATE["tabs"] = tabs
+    return _LIVE_SLOT_STATE["selected"], *tabs
+
+
+_live_panel_reset()
 # @@END 083 UNFINISHED_IO
 
 # @@BLOCK 084 DOMAIN_RESOLVE deps=039,052,058
