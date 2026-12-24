@@ -26061,6 +26061,16 @@ if start_engine_btn:
 
                             if _tick:
                                 _last_ui_ts = _now_ui
+                                _vals = [valid_len, wrong_len, need_len, login_drop_len,
+                                         conn_len, proxy_len, retry_len, rbl_len,
+                                         smtp_len, skip_len, unknown_len,
+                                         checked_count, total_accs]
+                                for _ph, _ml, _mv in zip(_metric_phs, _metric_labels, _vals):
+                                    try:
+                                        _ph.metric(_ml, _mv)
+                                    except Exception:
+                                        pass
+
                                 try:
                                     try:
                                         if str_lit.session_state.get("colorize_logs", True):
@@ -26072,16 +26082,6 @@ if start_engine_btn:
                                                                language="text")
                                     except Exception:
                                         pass
-
-                                    _vals = [valid_len, wrong_len, need_len, login_drop_len,
-                                             conn_len, proxy_len, retry_len, rbl_len,
-                                             smtp_len, skip_len, unknown_len,
-                                             checked_count, total_accs]
-                                    for _ph, _ml, _mv in zip(_metric_phs, _metric_labels, _vals):
-                                        try:
-                                            _ph.metric(_ml, _mv)
-                                        except Exception:
-                                            pass
 
                                     if _bucket_tick:
                                         _last_bucket_ts = _now_ui
